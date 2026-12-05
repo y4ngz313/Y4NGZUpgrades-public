@@ -46,6 +46,10 @@ internal sealed class MenuScrollRect : ScrollRect
                 $"overflow={(content != null && viewport != null ? content.rect.height - viewport.rect.height : 0f)}");
     }
 
+    /// <summary>A wheel delta as notches, for an area that scrolls without a ScrollRect (the UPGRADES grid).</summary>
+    internal static float WheelTicks(float delta) =>
+        MenuScrollMath.Ticks(delta, GetEventUnitsPerTick(EventSystem.current?.currentInputModule));
+
     private static float GetEventUnitsPerTick(BaseInputModule module)
     {
         // The legacy module already delivers one unit per notch.

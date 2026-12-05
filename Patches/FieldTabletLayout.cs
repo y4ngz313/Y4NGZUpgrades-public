@@ -10,17 +10,28 @@ namespace Y4NGZUpgrades.Patches
     }
 
     /// <summary>
-    /// The tablet screens a layout check walks. The tab bar is part of every one of them.
+    /// The tablet screens. FieldTabletScreenRuntime maps its mode onto one of them to find the lit tab.
     /// </summary>
     internal enum FieldTabletView
     {
         Boot,
-        Scan,
-        Hack,
         Map,
+        Ops,
+        Crew,
+        Facility,
+        FacilityLink,
+        FacilityLinking,
         Drone,
-        DroneCommands,
-        Mainframe
+        Target
+    }
+
+    /// <summary>Optional tabs follow MAP and OPS without moving an existing tab.</summary>
+    internal enum FieldTabletTab
+    {
+        Map,
+        Ops,
+        Facility,
+        Drone
     }
 
     /// <summary>
@@ -61,15 +72,14 @@ namespace Y4NGZUpgrades.Patches
         internal float Right => Left + Width;
         internal float Bottom => AnchorY * FieldTabletLayout.ScreenHeight - Height * 0.5f;
         internal float Top => Bottom + Height;
-
-        internal FieldTabletTextBox AtRow(string name, int slot)
-            => new FieldTabletTextBox(name, AnchorX, FieldTabletLayout.RowY(slot), Width, Height, FontSize, Align, Bold, Overflow);
     }
 
     /// <summary>
-    /// Every text box on the Field Tablet screen, as data. FieldTabletScreenRuntime builds its
-    /// TextMeshPro elements from these entries, and verification/FieldTabletChecks proves from the
-    /// same entries that no two boxes on one screen intersect. Unity-free on purpose.
+    /// The tablet's canvas size, tab sets and text budget, as data. The screen itself is the authored
+    /// FieldTabletScreen prefab; what stays here is what code still reads: the canvas size, the
+    /// visible row count, the tab sets, the text budget (the facility camera label column) and the
+    /// code-built calibration overlay boxes. verification/FieldTabletChecks proves the budget from
+    /// the same entries. Unity-free on purpose.
     /// </summary>
     internal static class FieldTabletLayout
     {
@@ -90,12 +100,9 @@ namespace Y4NGZUpgrades.Patches
         // tablet screen goes below 80 - if a string does not fit at 80, cut the string. The
         // aperture correction narrowed the canvas from 2048 to 1844 units without touching these
         // sizes, so every string now costs 11% more of the width than it did.
-        internal const float TitleFontSize = 132f;    // 12.0 real px of cap height
-        internal const float TabFontSize = 112f;      // 10.2
         internal const float RowFontSize = 104f;      //  9.4
         internal const float ValueFontSize = 88f;     //  8.0
         internal const float HintFontSize = 80f;      //  7.3, hard floor
-        internal const float ReadoutFontSize = 140f;  // 12.7, single big readouts
         internal const float MinFontSize = HintFontSize;
 
         // Width budget per character. The vanilla HUD font (IBM 3270, monospaced) advances 0.54 em
@@ -117,95 +124,102 @@ namespace Y4NGZUpgrades.Patches
         internal static void SetEllipsisGlyphSupported(bool supported)
             => EllipsisSuffix = supported ? EllipsisGlyph : AsciiEllipsis;
 
-        // Density budget. 1280 units tall, less a ~150-unit header band and a ~130-unit footer
-        // band, leaves 1000 usable; at fontSize 104 a row needs a 140-unit pitch, or 164 with a
-        // selection band you can actually see. That is five content rows per screen.
-        internal const int VisibleRows = 5;
-        internal const float RowPitch = 0.128f;       // 164 canvas units
-        internal const float RowHalfBand = 0.062f;
+        // The C3 prefab has four row slots per list, so every list shows four rows and scrolls one
+        // row at a time with its counter (S6b ruling 2). A longer list, such as FACILITY's fifth
+        // row, is reached by scrolling.
+        internal const int VisibleRows = 4;
         internal const float FirstRowY = 0.70f;
-        internal const float StatusY = 0.815f;
-        internal const float FooterY = 0.05f;
-        // The selection band, and the span every full-width line has to stay inside.
-        internal const float BandMinX = 0.045f;
-        internal const float BandMaxX = 0.955f;
-        // Any line meant to be seen needs 2 real pixels, and 1 real pixel is 7.7 canvas units.
-        internal const float DividerThickness = 0.0125f;  // 16 canvas units
-        internal const float HeaderDividerY = 0.895f;
-
-        // Row columns: a one-glyph selection marker, the label, and a right-aligned status. The
-        // selected row keeps the row font and weight, so nothing reflows when the selection moves.
-        internal const float RowMarkerX = 0.05f;
         internal const float RowLabelX = 0.10f;
-        internal const float RowDetailX = 0.935f;
-        internal const string RowMarkerText = ">";
 
-        // Four tabs share the band in equal, disjoint slots. The selected one is marked by colour,
-        // weight and an underline sitting just above the header divider, never by a prefix. A slot
-        // holds six characters at fontSize 112, so MAINFRAME is abbreviated rather than shrunk.
-        internal static readonly string[] TabNames = { "SCAN", "MAP", "DRONE", "MFRM" };
-        internal const float TabY = 0.9545f;
-        internal const float TabSlotWidth = (BandMaxX - BandMinX) * ScreenWidth / 4f;  // 419.51
-        internal const float TabUnderlineMinY = 0.9095f;  // 16 units, 2.6 above the divider
-        internal const float TabUnderlineMaxY = 0.922f;
-        internal const float TabUnderlineWidthFraction = 0.70f;
+        private static readonly FieldTabletTab[][] TabSets =
+        {
+            new[] { FieldTabletTab.Map, FieldTabletTab.Ops },
+            new[] { FieldTabletTab.Map, FieldTabletTab.Ops, FieldTabletTab.Drone },
+            new[] { FieldTabletTab.Map, FieldTabletTab.Ops, FieldTabletTab.Facility },
+            new[] { FieldTabletTab.Map, FieldTabletTab.Ops, FieldTabletTab.Facility, FieldTabletTab.Drone }
+        };
 
-        // The drone camera feed; its fallback text is centred in it.
-        internal const float DroneFeedMinX = 0.045f;
-        internal const float DroneFeedMaxX = 0.60f;
-        internal const float DroneFeedMinY = 0.30f;
-        internal const float DroneFeedMaxY = 0.86f;
+        internal static FieldTabletTab[] TabsFor(bool facility, bool drone) => TabSets[TabSetIndex(facility, drone)];
 
-        private const float FullLineWidth = 1678f;
+        internal static FieldTabletTab ResolveTab(FieldTabletTab current, FieldTabletTab[] tabs)
+        {
+            for (int i = 0; i < tabs.Length; i++)
+                if (tabs[i] == current)
+                    return current;
+            return FieldTabletTab.Map;
+        }
 
-        internal static float RowY(int slot) => FirstRowY - slot * RowPitch;
+        internal static string TabName(FieldTabletTab tab)
+        {
+            switch (tab)
+            {
+                case FieldTabletTab.Map: return "MAP";
+                case FieldTabletTab.Drone: return "DRONE";
+                case FieldTabletTab.Ops: return "OPS";
+                case FieldTabletTab.Facility: return "FACILITY";
+                default: throw new ArgumentOutOfRangeException(nameof(tab), tab, "No name for this tab.");
+            }
+        }
 
-        internal static float TabAnchorX(int index) => BandMinX + (BandMaxX - BandMinX) * (index + 0.5f) / TabNames.Length;
+        // The lit tab is amber, the others dim; weight and the underline follow the same selection.
+        internal static FieldTabletColorRole TabRole(bool selected)
+            => selected ? FieldTabletColorRole.Amber : FieldTabletColorRole.Dim;
 
-        internal static float TabUnderlineMinX(int index) => TabAnchorX(index) - (BandMaxX - BandMinX) * TabUnderlineWidthFraction * 0.5f / TabNames.Length;
+        /// <summary>Boot has no tab; Target keeps the caller's underlying tab instead of owning one.</summary>
+        internal static bool TryGetTab(FieldTabletView view, out FieldTabletTab tab)
+        {
+            switch (view)
+            {
+                case FieldTabletView.Facility:
+                case FieldTabletView.FacilityLink:
+                case FieldTabletView.FacilityLinking:
+                    tab = FieldTabletTab.Facility;
+                    return true;
+                case FieldTabletView.Map:
+                    tab = FieldTabletTab.Map;
+                    return true;
+                case FieldTabletView.Drone:
+                    tab = FieldTabletTab.Drone;
+                    return true;
+                case FieldTabletView.Ops:
+                case FieldTabletView.Crew:
+                    tab = FieldTabletTab.Ops;
+                    return true;
+                default:
+                    tab = default;
+                    return false;
+            }
+        }
 
-        internal static float TabUnderlineMaxX(int index) => TabAnchorX(index) + (BandMaxX - BandMinX) * TabUnderlineWidthFraction * 0.5f / TabNames.Length;
+        /// <summary>The index of the screen's tab in <paramref name="tabs"/>; -1 when it has no tab or the tab is absent.</summary>
+        internal static int TabIndexFor(FieldTabletView view, FieldTabletTab[] tabs)
+        {
+            if (!TryGetTab(view, out FieldTabletTab tab))
+                return -1;
+            // A plain loop: Array.IndexOf on an enum array can box through the default comparer.
+            for (int i = 0; i < tabs.Length; i++)
+            {
+                if (tabs[i] == tab)
+                    return i;
+            }
+            return -1;
+        }
 
-        internal static readonly FieldTabletTextBox[] Tabs = BuildTabs();
+        /// <summary>The screen a tab switch lands on.</summary>
+        internal static FieldTabletView ViewForTab(FieldTabletTab tab)
+        {
+            switch (tab)
+            {
+                case FieldTabletTab.Map: return FieldTabletView.Map;
+                case FieldTabletTab.Drone: return FieldTabletView.Drone;
+                case FieldTabletTab.Ops: return FieldTabletView.Ops;
+                case FieldTabletTab.Facility: return FieldTabletView.Facility;
+                default: throw new ArgumentOutOfRangeException(nameof(tab), tab, "No screen for this tab.");
+            }
+        }
 
-        internal static readonly FieldTabletTextBox BootTitle = new FieldTabletTextBox("BootTitle", 0.5f, 0.58f, 1700f, 185f, TitleFontSize, FieldTabletTextAlign.Center);
-
-        internal static readonly FieldTabletTextBox ScanStatus = new FieldTabletTextBox("ScanStatus", BandMinX, StatusY, FullLineWidth, 146f, RowFontSize, FieldTabletTextAlign.Left);
-        // Raised from 0.30 when the boxes grew to 1.4 em, so it clears SPLICE READY below it.
-        internal static readonly FieldTabletTextBox ScanTarget = new FieldTabletTextBox("ScanTarget", 0.5f, 0.31f, FullLineWidth, 146f, RowFontSize, FieldTabletTextAlign.Center);
-        internal static readonly FieldTabletTextBox ScanLinkReady = new FieldTabletTextBox("ScanLinkReady", 0.5f, 0.195f, FullLineWidth, 146f, RowFontSize, FieldTabletTextAlign.Center);
-
-        internal static readonly FieldTabletTextBox RadarStatus = new FieldTabletTextBox("RadarStatus", BandMaxX, 0.845f, 810f, 124f, ValueFontSize, FieldTabletTextAlign.Right);
-        internal static readonly FieldTabletTextBox RadarZoomHint = new FieldTabletTextBox("RadarZoomHint", 0.5f, FooterY, 1080f, 112f, HintFontSize, FieldTabletTextAlign.Center);
-
-        internal static readonly FieldTabletTextBox DroneFeedFallback = new FieldTabletTextBox("DroneFeedFallback", (DroneFeedMinX + DroneFeedMaxX) * 0.5f, (DroneFeedMinY + DroneFeedMaxY) * 0.5f, 900f, 146f, RowFontSize, FieldTabletTextAlign.Center);
-        internal static readonly FieldTabletTextBox DroneHpLabel = new FieldTabletTextBox("DroneHpLabel", 0.66f, 0.82f, 540f, 124f, ValueFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox DroneCargoLabel = new FieldTabletTextBox("DroneCargoLabel", 0.66f, 0.64f, 540f, 124f, ValueFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox DroneStatusLabel = new FieldTabletTextBox("DroneStatusLabel", BandMinX, 0.185f, 300f, 124f, ValueFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox DroneStatusValue = new FieldTabletTextBox("DroneStatusValue", 0.22f, 0.185f, 1355f, 124f, ValueFontSize, FieldTabletTextAlign.Left);
-
-        // Row column templates; AtRow places them on a slot.
-        internal static readonly FieldTabletTextBox RowMarker = new FieldTabletTextBox("RowMarker", RowMarkerX, FirstRowY, 80f, 146f, RowFontSize, FieldTabletTextAlign.Left);
+        // The facility camera row label column: FieldTabletFacilityPlan.BuildCameras cuts camera names to it.
         internal static readonly FieldTabletTextBox RowLabel = new FieldTabletTextBox("RowLabel", RowLabelX, FirstRowY, 920f, 146f, RowFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox RowDetail = new FieldTabletTextBox("RowDetail", RowDetailX, FirstRowY, 600f, 124f, ValueFontSize, FieldTabletTextAlign.Right);
-
-        internal static readonly FieldTabletTextBox CommandTelemetry = new FieldTabletTextBox("CommandTelemetry", BandMinX, StatusY, FullLineWidth, 124f, ValueFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox[] CommandMarkers = BuildRows(RowMarker, "CommandMarker");
-        internal static readonly FieldTabletTextBox[] CommandLabels = BuildRows(RowLabel, "CommandLabel");
-        internal static readonly FieldTabletTextBox[] CommandReasons = BuildRows(RowDetail, "CommandReason");
-        internal static readonly FieldTabletTextBox CommandHint = new FieldTabletTextBox("CommandHint", BandMinX, FooterY, 1261f, 112f, HintFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox CommandPage = new FieldTabletTextBox("CommandPage", BandMaxX, FooterY, 378f, 112f, HintFontSize, FieldTabletTextAlign.Right);
-
-        internal static readonly FieldTabletTextBox HackStatus = new FieldTabletTextBox("HackStatus", BandMinX, StatusY, FullLineWidth, 124f, ValueFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox HackTarget = new FieldTabletTextBox("HackTarget", 0.5f, 0.60f, FullLineWidth, 146f, RowFontSize, FieldTabletTextAlign.Center);
-        internal static readonly FieldTabletTextBox HackPercent = new FieldTabletTextBox("HackPercent", 0.5f, 0.27f, FullLineWidth, 196f, ReadoutFontSize, FieldTabletTextAlign.Center, bold: true);
-        internal static readonly FieldTabletTextBox HackHint = new FieldTabletTextBox("HackHint", 0.5f, 0.105f, 1170f, 112f, HintFontSize, FieldTabletTextAlign.Center);
-
-        internal static readonly FieldTabletTextBox MainframeStatus = new FieldTabletTextBox("MainframeStatus", BandMinX, StatusY, FullLineWidth, 124f, ValueFontSize, FieldTabletTextAlign.Left);
-        internal static readonly FieldTabletTextBox[] MainframeMarkers = BuildRows(RowMarker, "MainframeMarker");
-        internal static readonly FieldTabletTextBox[] MainframeLabels = BuildRows(RowLabel, "MainframeLabel");
-        internal static readonly FieldTabletTextBox[] MainframeDetails = BuildRows(RowDetail, "MainframeDetail");
-        internal static readonly FieldTabletTextBox MainframePage = new FieldTabletTextBox("MainframePage", BandMaxX, FooterY, 378f, 112f, HintFontSize, FieldTabletTextAlign.Right);
 
         // Dev aperture-calibration overlay: drawn over every screen on its own panel, so it is
         // held to the bounds and font floor but belongs to no view. Its three 1.4 em boxes are
@@ -214,15 +228,6 @@ namespace Y4NGZUpgrades.Patches
         internal static readonly FieldTabletTextBox CalOffset = new FieldTabletTextBox("CalOffset", 0.5f, 0.185f, 1200f, 124f, ValueFontSize, FieldTabletTextAlign.Center);
         internal static readonly FieldTabletTextBox CalSize = new FieldTabletTextBox("CalSize", 0.5f, 0.105f, 1200f, 124f, ValueFontSize, FieldTabletTextAlign.Center);
         internal static readonly FieldTabletTextBox[] CalibrationBoxes = { CalTitle, CalOffset, CalSize };
-
-        // Composite strings whose suffix must survive reserve these characters for it.
-        internal const string ShutdownSentPrefix = "SHUTDOWN SENT ";
-        internal const int ScanTargetSuffixChars = 7;  // "  00.0M"; scan range keeps it under 100 m
-
-        private static readonly FieldTabletTextBox[][] ViewBoxes = BuildViews();
-
-        /// <summary>The text boxes one screen shows, tab bar included.</summary>
-        internal static FieldTabletTextBox[] BoxesFor(FieldTabletView view) => ViewBoxes[(int)view];
 
         /// <summary>Characters of the budgeted advance that fit the box's width.</summary>
         internal static int MaxChars(FieldTabletTextBox box)
@@ -250,50 +255,6 @@ namespace Y4NGZUpgrades.Patches
             return keep > 0 ? value.Substring(0, keep) + suffix : suffix.Substring(0, maxChars);
         }
 
-        private static FieldTabletTextBox[] BuildTabs()
-        {
-            FieldTabletTextBox[] tabs = new FieldTabletTextBox[TabNames.Length];
-            for (int i = 0; i < tabs.Length; i++)
-                tabs[i] = new FieldTabletTextBox("Tab_" + TabNames[i], TabAnchorX(i), TabY, TabSlotWidth, 116f, TabFontSize, FieldTabletTextAlign.Center, overflow: true);
-            return tabs;
-        }
-
-        private static FieldTabletTextBox[] BuildRows(FieldTabletTextBox column, string name)
-        {
-            FieldTabletTextBox[] rows = new FieldTabletTextBox[VisibleRows];
-            for (int i = 0; i < rows.Length; i++)
-                rows[i] = column.AtRow(name + i, i);
-            return rows;
-        }
-
-        private static FieldTabletTextBox[][] BuildViews()
-        {
-            FieldTabletTextBox[][] views = new FieldTabletTextBox[Enum.GetValues(typeof(FieldTabletView)).Length][];
-            views[(int)FieldTabletView.Boot] = WithTabs(BootTitle);
-            views[(int)FieldTabletView.Scan] = WithTabs(ScanStatus, ScanTarget, ScanLinkReady);
-            views[(int)FieldTabletView.Hack] = WithTabs(HackStatus, HackTarget, HackPercent, HackHint);
-            views[(int)FieldTabletView.Map] = WithTabs(RadarStatus, RadarZoomHint);
-            views[(int)FieldTabletView.Drone] = WithTabs(DroneFeedFallback, DroneHpLabel, DroneCargoLabel, DroneStatusLabel, DroneStatusValue);
-            views[(int)FieldTabletView.DroneCommands] = WithTabs(Concat(new[] { CommandTelemetry, CommandHint, CommandPage }, CommandMarkers, CommandLabels, CommandReasons));
-            views[(int)FieldTabletView.Mainframe] = WithTabs(Concat(new[] { MainframeStatus, MainframePage }, MainframeMarkers, MainframeLabels, MainframeDetails));
-            return views;
-        }
-
-        private static FieldTabletTextBox[] WithTabs(params FieldTabletTextBox[] boxes) => Concat(Tabs, boxes);
-
-        private static FieldTabletTextBox[] Concat(params FieldTabletTextBox[][] parts)
-        {
-            int length = 0;
-            for (int i = 0; i < parts.Length; i++)
-                length += parts[i].Length;
-            FieldTabletTextBox[] result = new FieldTabletTextBox[length];
-            int offset = 0;
-            for (int i = 0; i < parts.Length; i++)
-            {
-                Array.Copy(parts[i], 0, result, offset, parts[i].Length);
-                offset += parts[i].Length;
-            }
-            return result;
-        }
+        private static int TabSetIndex(bool facility, bool drone) => (facility ? 2 : 0) + (drone ? 1 : 0);
     }
 }

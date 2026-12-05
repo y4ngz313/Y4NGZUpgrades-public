@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using Unity.Netcode;
 
@@ -6,7 +7,6 @@ namespace Y4NGZUpgrades
 {
     internal static class SaveKey
     {
-        private const string SaveIdentityKey = "Y4NGZUpgrades_SaveIdentity";
         private static readonly string[] ManagedSaveFiles =
         {
             "LCSaveFile1",
@@ -73,8 +73,76 @@ namespace Y4NGZUpgrades
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning(
-                    $"[Y4NGZUpgrades] Could not test save file '{saveFileName}': {UnwrapMessage(ex)}");
+                if (LogGate.Once("Y4NGZUpgrades.SaveKey.fileExists:" + saveFileName))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZUpgrades] Could not test save file '{saveFileName}': {UnwrapMessage(ex)}");
+                }
+
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Reads an int this plugin keeps in the current save file, the file that holds its save
+        /// identity. An absent key reads 0, and so does a save file vanilla has not written yet. False
+        /// when the save name is unknown, ES3 is not bound, the read throws or the stored value is not
+        /// an int; the caller decides what to log.
+        /// </summary>
+        internal static bool TryReadSaveInt(string es3Key, out int value)
+        {
+            value = 0;
+            if (string.IsNullOrWhiteSpace(es3Key)
+                || !TryGetBaseSaveFileName(out string saveFileName, allowSlotFallback: true)
+                || !ResolveEs3())
+            {
+                return false;
+            }
+
+            try
+            {
+                if (!(bool)_es3FileExists.Invoke(null, new object[] { saveFileName })
+                    || !(bool)_es3KeyExists.Invoke(null, new object[] { es3Key, saveFileName }))
+                {
+                    return true;
+                }
+
+                if (!(_es3LoadWithDefault.Invoke(null, new object[] { es3Key, saveFileName, 0 }) is int stored))
+                    return false;
+
+                value = stored;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Writes an int into the current save file, the file that holds its save identity. Never
+        /// creates the file: false when it is missing, ES3 is not bound or the write throws; the
+        /// caller decides what to log.
+        /// </summary>
+        internal static bool TryWriteSaveInt(string es3Key, int value)
+        {
+            if (string.IsNullOrWhiteSpace(es3Key)
+                || !TryGetBaseSaveFileName(out string saveFileName, allowSlotFallback: true)
+                || !ResolveEs3())
+            {
+                return false;
+            }
+
+            try
+            {
+                if (!(bool)_es3FileExists.Invoke(null, new object[] { saveFileName }))
+                    return false;
+
+                _es3SaveObject.Invoke(null, new object[] { es3Key, value, saveFileName });
+                return true;
+            }
+            catch (Exception)
+            {
                 return false;
             }
         }
@@ -246,13 +314,13 @@ namespace Y4NGZUpgrades
 
                 bool keyExists = (bool)_es3KeyExists.Invoke(
                     null,
-                    new object[] { SaveIdentityKey, saveFileName });
+                    new object[] { SaveIdentityNames.Es3IdentityKey, saveFileName });
                 if (!keyExists)
                     return IdentityReadStatus.PresentWithoutIdentity;
 
                 object loaded = _es3LoadWithDefault.Invoke(
                     null,
-                    new object[] { SaveIdentityKey, saveFileName, "" });
+                    new object[] { SaveIdentityNames.Es3IdentityKey, saveFileName, "" });
                 identity = loaded as string ?? loaded?.ToString();
                 if (string.IsNullOrWhiteSpace(identity))
                 {
@@ -263,6 +331,14 @@ namespace Y4NGZUpgrades
                 identity = identity.Trim();
                 if (!Guid.TryParseExact(identity, "N", out _))
                 {
+                    if (LogGate.Once("Y4NGZUpgrades.SaveKey.invalidIdentity:" + saveFileName, LogScope.Session))
+                    {
+                        Plugin.Log?.LogWarning(
+                            $"[Y4NGZUpgrades.SaveKey] Save '{saveFileName}' holds identity '{Shorten(identity)}', which is not a valid id; " +
+                            "it is treated as missing and a new identity replaces it when this save's key is next resolved for writing, " +
+                            "so its per-save data is keyed under the new id; check the save file for edits or another mod writing the same ES3 key.");
+                    }
+
                     identity = null;
                     return IdentityReadStatus.PresentWithoutIdentity;
                 }
@@ -270,8 +346,12 @@ namespace Y4NGZUpgrades
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning(
-                    $"[Y4NGZUpgrades] Save identity unavailable for '{saveFileName}': {UnwrapMessage(ex)}");
+                if (LogGate.Every("Y4NGZUpgrades.SaveKey.identityRead:" + saveFileName, 30))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZUpgrades] Save identity unavailable for '{saveFileName}': {UnwrapMessage(ex)}");
+                }
+
                 identity = null;
                 return IdentityReadStatus.Unknown;
             }
@@ -320,13 +400,17 @@ namespace Y4NGZUpgrades
 
                 _es3SaveObject.Invoke(
                     null,
-                    new object[] { SaveIdentityKey, identity, saveFileName });
+                    new object[] { SaveIdentityNames.Es3IdentityKey, identity, saveFileName });
                 return true;
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning(
-                    $"[Y4NGZUpgrades] Could not persist save identity for '{saveFileName}': {UnwrapMessage(ex)}");
+                if (LogGate.Every("Y4NGZUpgrades.SaveKey.persist:" + saveFileName, 30))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZUpgrades] Could not persist save identity for '{saveFileName}': {UnwrapMessage(ex)}");
+                }
+
                 identity = null;
                 return false;
             }
@@ -357,6 +441,7 @@ namespace Y4NGZUpgrades
                 }
                 catch
                 {
+                    // Probing an unrelated assembly may throw; the scan moves on to the next one.
                 }
             }
 
@@ -388,10 +473,18 @@ namespace Y4NGZUpgrades
                 new[] { typeof(string), typeof(object), typeof(string) },
                 null);
 
-            return _es3FileExists != null
-                   && _es3KeyExists != null
-                   && _es3LoadWithDefault != null
-                   && _es3SaveObject != null;
+            bool bound = _es3FileExists != null
+                         && _es3KeyExists != null
+                         && _es3LoadWithDefault != null
+                         && _es3SaveObject != null;
+            if (!bound && LogGate.Once("Y4NGZUpgrades.SaveKey.es3Shape", LogScope.Session))
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZUpgrades.SaveKey] The game's ES3 type lacks {MissingEs3Members()}; no save identity can be read or written, " +
+                    "so per-save progression and upgrade data is not loaded or saved this session; check the game version.");
+            }
+
+            return bound;
         }
 
         private static string UnwrapMessage(Exception exception)
@@ -399,6 +492,25 @@ namespace Y4NGZUpgrades
             return exception is TargetInvocationException invocation && invocation.InnerException != null
                 ? invocation.InnerException.Message
                 : exception.Message;
+        }
+
+        private static string MissingEs3Members()
+        {
+            var missing = new List<string>();
+            if (_es3FileExists == null)
+                missing.Add("FileExists(string)");
+            if (_es3KeyExists == null)
+                missing.Add("KeyExists(string,string)");
+            if (_es3LoadWithDefault == null)
+                missing.Add("Load(string,string,object)");
+            if (_es3SaveObject == null)
+                missing.Add("Save(string,object,string)");
+            return string.Join(", ", missing);
+        }
+
+        private static string Shorten(string value)
+        {
+            return value.Length <= 40 ? value : value.Substring(0, 40) + "...";
         }
     }
 }

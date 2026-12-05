@@ -10,6 +10,7 @@ namespace Y4NGZUpgrades.Patches
     [HarmonyPatch]
     internal static class SquadSightPatch
     {
+        // Rank 2 outlines teammates within 15 m only when not in the owner's line of sight.
         private const float TargetRefreshInterval = 0.20f;
         // Room + Colliders, the same mask the vanilla scanner uses for line of sight.
         // Internal so ForemanPingPatch's occlusion test uses the identical mask (F-FOREMAN-A-9).
@@ -26,10 +27,11 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPostfix]
         private static void PostLateUpdate(PlayerControllerB __instance)
         {
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(__instance))
                 return;
 
-            if (!BuddySystemUpgrade.IsUnlocked() || __instance.isPlayerDead)
+            int tier = BuddySystemUpgrade.GetTier();
+            if (tier < BuddySystemRules.OutlineTier || __instance.isPlayerDead)
             {
                 ClearAll();
                 return;
@@ -39,10 +41,10 @@ namespace Y4NGZUpgrades.Patches
                 return;
 
             _nextRefreshTime = Time.time + TargetRefreshInterval;
-            RefreshTargets(__instance);
+            RefreshTargets(__instance, tier);
         }
 
-        private static void RefreshTargets(PlayerControllerB localPlayer)
+        private static void RefreshTargets(PlayerControllerB localPlayer, int tier)
         {
             SeenThisRefresh.Clear();
 
@@ -63,10 +65,10 @@ namespace Y4NGZUpgrades.Patches
                     if (teammate == null || teammate == localPlayer) continue;
                     if (!teammate.isPlayerControlled || teammate.isPlayerDead) continue;
 
-                    Vector3 center = ResolvePlayerCenter(teammate);
+                    Vector3 center = RenderableTargetGeometry.ResolvePlayerCenter(teammate);
                     if ((center - localPlayer.transform.position).sqrMagnitude > rangeSqr) continue;
 
-                    RefreshOneTarget(localPlayer, teammate, teammate.gameObject, center);
+                    RefreshOneTarget(localPlayer, teammate, teammate.gameObject, center, tier, range);
                 }
             }
 
@@ -89,12 +91,16 @@ namespace Y4NGZUpgrades.Patches
             PlayerControllerB localPlayer,
             Component key,
             GameObject targetRoot,
-            Vector3 targetCenter)
+            Vector3 targetCenter,
+            int tier,
+            float range)
         {
             SeenThisRefresh.Add(key);
 
             float distance = Vector3.Distance(localPlayer.transform.position, targetCenter);
-            bool shouldOutline = !HasReliableDirectVisibility(localPlayer, targetRoot, targetCenter, distance);
+            bool shouldOutline = BuddySystemRules.ShouldOutlineTeammate(
+                tier, distance, range,
+                inLineOfSight: HasReliableDirectVisibility(localPlayer, targetRoot, targetCenter, distance));
 
             if (!shouldOutline)
             {
@@ -154,30 +160,12 @@ namespace Y4NGZUpgrades.Patches
                 return RoundManager.Instance.indoorFog.gameObject.activeSelf;
             }
 
-            // F-FOREMAN-A-16: the catalog promises "walls or fog", but only RoundManager's
-            // interior fog volume was ever consulted, so a foggy moon - the one place a player
-            // expects the outline - never produced one outdoors. The ship interior is excluded
-            // because the weather volume does not reach inside it.
+            // Outdoor fog also breaks rank-2 line of sight at 10 m. The ship interior is
+            // excluded because the weather volume does not reach inside it.
             if (localPlayer.isInHangarShipRoom || localPlayer.isInElevator) return false;
 
             return TimeOfDay.Instance != null
                 && TimeOfDay.Instance.currentLevelWeather == LevelWeatherType.Foggy;
-        }
-
-        private static Vector3 ResolvePlayerCenter(PlayerControllerB player)
-        {
-            if (player == null) return Vector3.zero;
-            if (player.playerGlobalHead != null) return player.playerGlobalHead.position;
-            if (player.thisPlayerBody != null) return player.thisPlayerBody.position + Vector3.up * 1.4f;
-            return player.transform.position + Vector3.up * 1.4f;
-        }
-
-        private static bool IsLocalPlayer(PlayerControllerB player)
-        {
-            if (player == null) return false;
-
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
         }
 
         private static void RemoveOutline(Component key)
@@ -209,9 +197,7 @@ namespace Y4NGZUpgrades.Patches
             ClearAll();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             ClearAll();
         }

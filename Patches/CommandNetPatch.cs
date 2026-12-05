@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using GameNetcodeStuff;
 using HarmonyLib;
 using Unity.Collections;
@@ -16,7 +17,9 @@ namespace Y4NGZUpgrades.Patches
     [HarmonyPatch]
     internal static class CommandNetPatch
     {
-        private const string MSG_WALKIE = "CommandNet_Walkie";
+        // Versioned name: the v2 payload is int playerId, bool speaking. The unversioned name carried
+        // a message id first, and an older build resolves no handler for this name, a clean failure.
+        private const string MSG_WALKIE = "CommandNet_Walkie_v2";
         private const string MSG_DAMAGE_OUTLINE = "CommandNet_DamageOutline";
         private const string PROMPT_KEY = "command_net_walkie";
         // F-FOREMAN-B-6: 5 Hz. Every refresh is a second full HDRP camera render on top of
@@ -26,9 +29,10 @@ namespace Y4NGZUpgrades.Patches
         private const float MINIMAP_MARGIN = 18f;
         private const float MINIMAP_CHAT_GAP = 10f;
         private const float MINIMAP_INSET = 5f;
-        private const float MINIMAP_BORDER_THICKNESS = 1.5f;
-        private const float MINIMAP_BORDER_ALPHA = 0.84f;
-        private const float MINIMAP_GRID_ALPHA = 0.20f;
+        private const float MINIMAP_BORDER_THICKNESS = CommandNetMinimapLook.StockBorderThickness;
+        private const float MINIMAP_BORDER_ALPHA = CommandNetMinimapLook.StockBorderAlpha;
+        private const float MINIMAP_GRID_ALPHA = CommandNetMinimapLook.StockGridAlpha;
+        private const float MINIMAP_CORNER_ARM_LENGTH = 12f;
         private const float MINIMAP_CAMERA_HEIGHT = 3.636f;
         private const float MINIMAP_BOOT_DURATION = 0.42f;
         private const float MINIMAP_BOOT_LINE_PHASE = 0.16f;
@@ -37,31 +41,43 @@ namespace Y4NGZUpgrades.Patches
         // F-FOREMAN-B-6: 256 px is already more than the 130 px widget resolves.
         private const int MINIMAP_TEXTURE_SIZE = 256;
         private const int MINIMAP_SCANLINE_COUNT = 11;
-        // F-FOREMAN-B-14: the dedup sets used to grow for a whole round. A few hundred ids is far
-        // more than the reliable-sequenced reorder window these messages can produce.
+        // F-FOREMAN-B-14: the damage-outline dedup set is capped. A few hundred ids is far more than
+        // the reliable-sequenced reorder window these messages can produce.
         private const int SEEN_MESSAGE_CAPACITY = 256;
 
-        private static readonly HashSet<long> SeenWalkieMessages = new HashSet<long>();
-        private static readonly Queue<long> SeenWalkieOrder = new Queue<long>();
         private static readonly HashSet<long> SeenDamageMessages = new HashSet<long>();
         private static readonly Queue<long> SeenDamageOrder = new Queue<long>();
+        // Click targets of the last walkie transition, for its log line.
+        private static readonly StringBuilder RealClickTargets = new StringBuilder();
+        private static readonly StringBuilder VirtualClickTargets = new StringBuilder();
 
-        private static bool _handlersRegistered;
         private static uint _nextMessageCounter;
         private static PlayerControllerB _listeningPlayer;
-        private static bool _localSpeaking;
+        // Per player slot: whether that player transmits on the Supervisor walkie.
+        private static bool[] _virtualSpeaking = Array.Empty<bool>();
+        private static int _virtualSpeakingCount;
+        // After a game ends, a transmit key still held from it is released before it transmits again.
+        private static bool _transmitKeyNeedsRelease;
+        private static AudioSource[] _virtualWalkieAudio = Array.Empty<AudioSource>();
+        private static WalkieTalkie _walkiePrefab;
+        private static bool _walkiePrefabResolved;
         private static float _nextMinimapRefresh;
         private static bool _presentationVisible;
         private static bool _hangarStateKnown;
         private static bool _wasInHangarShipRoom;
         private static Vector2 _hudMotionOffset;
-        private static EntranceTeleport[] _cachedEntrances = Array.Empty<EntranceTeleport>();
-        private static bool _entrancesCached;
         private static bool _cameraMarkerFailureLogged;
+
+        // A HUD theme restyles the minimap through this slot (#1523); unbound, it draws the stock look.
+        private static readonly OptionalHudSurfaceSlot MinimapSlot =
+            OptionalHudSurfaces.CreateSlot(OptionalHudSurfaces.Minimap);
 
         private static GameObject _minimapRoot;
         private static RectTransform _minimapRect;
         private static CanvasGroup _minimapCanvasGroup;
+        private static Image _minimapPanel;
+        private static Image _minimapVignette;
+        private static CommandNetMinimapLook _minimapLook;
         private static RawImage _radarImage;
         private static RectTransform _tacticalMarkerLayer;
         private static RectTransform _markerLayer;
@@ -69,7 +85,6 @@ namespace Y4NGZUpgrades.Patches
         private static RenderTexture _minimapTexture;
         private static Camera _minimapCamera;
         private static Camera _minimapSourceCamera;
-        private static Sprite _pixelSprite;
         private static Sprite _circleSprite;
         private static Sprite _vignetteSprite;
         private static RectTransform _chatRect;
@@ -78,8 +93,10 @@ namespace Y4NGZUpgrades.Patches
         private static float _minimapBootStartTime;
         private static bool _minimapBootActive;
         private static readonly List<Image> MinimapMarkers = new List<Image>();
+        private static readonly List<CommandNetMinimapMarkerKind> MinimapMarkerKinds = new List<CommandNetMinimapMarkerKind>();
         private static readonly List<MinimapTacticalDot> MinimapTacticalDots = new List<MinimapTacticalDot>();
         private static readonly List<Image> MinimapAccentImages = new List<Image>();
+        private static readonly List<Image> MinimapCornerTickImages = new List<Image>(8);
         private static readonly List<Image> MinimapGridImages = new List<Image>();
         private static readonly List<Image> MinimapScanlineImages = new List<Image>();
 
@@ -87,41 +104,16 @@ namespace Y4NGZUpgrades.Patches
         {
             public RectTransform Rect;
             public Image Fill;
+            public CommandNetMinimapMarkerKind Kind;
         }
 
-        private struct VanillaMapUiState
-        {
-            public bool MapScreenPlayerNameEnabled;
-            public bool MapScreenPlayerNameBgEnabled;
-            public bool HeadMountedCamUiEnabled;
-            public bool LocalPlayerPlaceholderEnabled;
-            public bool CompassRoseEnabled;
-            public bool ShipArrowUiActive;
-            public bool ShipIconActive;
-            public bool LostSignalUiActive;
-            public bool ExitLineEnabled;
-        }
-
-        private static VanillaMapUiState _vanillaMapUiState;
-
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
-        {
-            RegisterNetworkHandlers();
-        }
-
-        // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
-        // StartOfRound.StartGame, which never runs on a client (#214).
+        // Per-round reset, dispatched by RoundLifecycle.RoundStarted.
         internal static void OnRoundStarted()
         {
-            RegisterNetworkHandlers();
             ClearSeenMessages();
             _nextMinimapRefresh = 0f;
             _hangarStateKnown = false;
             _wasInHangarShipRoom = true;
-            _cachedEntrances = Array.Empty<EntranceTeleport>();
-            _entrancesCached = false;
             _cameraMarkerFailureLogged = false;
             SetMinimapPresentationActive(false);
             SetLocalSpeaking(false);
@@ -155,16 +147,14 @@ namespace Y4NGZUpgrades.Patches
             _presentationVisible = false;
             _hudMotionOffset = Vector2.zero;
             _hangarStateKnown = false;
-            _cachedEntrances = Array.Empty<EntranceTeleport>();
-            _entrancesCached = false;
             DestroyMinimap();
+            SupervisorWalkiePose.Clear();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             SetLocalSpeaking(false);
+            _transmitKeyNeedsRelease = true;
             ExitVirtualRadio();
             DestroyMinimap();
             Y4ngzPromptOverlay.ClearPostPlayerMenuPrompt(PROMPT_KEY);
@@ -173,8 +163,6 @@ namespace Y4NGZUpgrades.Patches
 
         private static void ClearSeenMessages()
         {
-            SeenWalkieMessages.Clear();
-            SeenWalkieOrder.Clear();
             SeenDamageMessages.Clear();
             SeenDamageOrder.Clear();
         }
@@ -194,25 +182,27 @@ namespace Y4NGZUpgrades.Patches
             return true;
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(player))
                 return;
 
-            RegisterNetworkHandlers();
-            UpdateVirtualRadioState(__instance);
-            PollTransmitKey(__instance);
-            UpdateCommandPrompt(__instance);
-            UpdateMinimap(__instance);
+            UpdateVirtualRadioState(player);
+            PollTransmitKey(player);
+            SweepVirtualSpeakers(player);
+            SupervisorWalkiePose.Update(
+                StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null,
+                _virtualSpeaking,
+                _virtualSpeakingCount);
+            UpdateCommandPrompt(player);
+            UpdateMinimap(player);
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "DamagePlayer")]
         [HarmonyPostfix]
         private static void PostDamagePlayer(PlayerControllerB __instance, int damageNumber)
         {
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(__instance))
                 return;
             if (damageNumber <= 0 || __instance.isPlayerDead)
                 return;
@@ -244,11 +234,13 @@ namespace Y4NGZUpgrades.Patches
                                && !player.isTypingChat
                                && !player.inTerminalMenu
                                && !player.inSpecialInteractAnimation
+                               && !CourierDronePatch.IsLocalInputCaptured
                                && (player.quickMenuManager == null || !player.quickMenuManager.isMenuOpen);
 
-            bool keyDown = canTransmit
-                && Gui.UpgradeInput.IsPressed(Gui.Plugin.Keybinds?.CommandNetTransmit);
-            SetLocalSpeaking(keyDown);
+            bool pressed = Gui.UpgradeInput.IsPressed(Gui.Plugin.Keybinds?.CommandNetTransmit);
+            if (!pressed)
+                _transmitKeyNeedsRelease = false;
+            SetLocalSpeaking(canTransmit && pressed && !_transmitKeyNeedsRelease);
         }
 
         private static void EnterVirtualRadio(PlayerControllerB player)
@@ -284,20 +276,31 @@ namespace Y4NGZUpgrades.Patches
             _listeningPlayer = null;
             // F-FOREMAN-B-15: the walkie item owns this flag. Restoring a snapshot taken on the
             // first Enter wrote a stale false over a player who had since switched a real walkie
-            // on, leaving them deaf to it; re-read the live state from their own inventory.
+            // on, leaving them deaf to it; re-read the live state from the walkies in their slots (belt included).
             player.holdingWalkieTalkie = HasSwitchedOnWalkie(player);
             UpdateVoiceEffects();
         }
 
         private static bool HasSwitchedOnWalkie(PlayerControllerB player)
         {
-            if (player == null || player.ItemSlots == null)
+            return HoldsWalkie(player, false);
+        }
+
+        // Vanilla fills the hotbar and the utility belt on every peer, late joiners included, and clears both on a drop; a despawned walkie reads as null.
+        private static bool HoldsWalkie(PlayerControllerB player, bool transmitting)
+        {
+            if (player == null)
                 return false;
 
-            for (int i = 0; i < player.ItemSlots.Length; i++)
+            WalkieTalkie belt = player.ItemOnlySlot as WalkieTalkie;
+            if (belt != null && (transmitting ? belt.clientIsHoldingAndSpeakingIntoThis : belt.isBeingUsed))
+                return true;
+
+            GrabbableObject[] slots = player.ItemSlots;
+            for (int i = 0; slots != null && i < slots.Length; i++)
             {
-                WalkieTalkie walkie = player.ItemSlots[i] as WalkieTalkie;
-                if (walkie != null && walkie.isBeingUsed)
+                WalkieTalkie walkie = slots[i] as WalkieTalkie;
+                if (walkie != null && (transmitting ? walkie.clientIsHoldingAndSpeakingIntoThis : walkie.isBeingUsed))
                     return true;
             }
 
@@ -307,86 +310,267 @@ namespace Y4NGZUpgrades.Patches
         private static void SetLocalSpeaking(bool speaking)
         {
             PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController;
-            if (player == null)
-            {
-                _localSpeaking = false;
-                return;
-            }
-
-            if (!speaking && !_localSpeaking)
-                return;
-            if (speaking && _localSpeaking && player.speakingToWalkieTalkie)
+            if (player == null || SpeakingStateMatches(player, speaking))
                 return;
 
             if (speaking && _listeningPlayer == null)
                 EnterVirtualRadio(player);
 
-            _localSpeaking = speaking;
-            long messageId = NextMessageId();
-            int playerId = (int)player.playerClientId;
-            ApplyWalkieMessage(messageId, playerId, speaking, localSender: true);
-            SendWalkieMessage(messageId, playerId, speaking);
+            SetVirtualSpeaking(player, speaking, true, "local key");
+            SendWalkieMessage((int)player.playerClientId, speaking);
         }
 
-        private static void ApplyWalkieMessage(long messageId, int playerId, bool speaking, bool localSender)
+        /// <summary>
+        /// The one place a player's Supervisor walkie transmission starts or stops, on every peer.
+        /// Voice routing needs only the speaker's speakingToWalkieTalkie and the listener's
+        /// holdingWalkieTalkie; no real walkie is marked as transmitting, so none relays its holder's
+        /// sounds.
+        /// </summary>
+        private static void SetVirtualSpeaking(PlayerControllerB player, bool speaking, bool playClicks, string reason)
         {
-            if (!TryMarkSeen(SeenWalkieMessages, SeenWalkieOrder, messageId))
+            if (player == null || SpeakingStateMatches(player, speaking))
                 return;
 
-            StartOfRound round = StartOfRound.Instance;
-            if (round == null || round.allPlayerScripts == null)
-                return;
-            if (playerId < 0 || playerId >= round.allPlayerScripts.Length)
+            int slot = (int)player.playerClientId;
+            // A player already transmitting on a real walkie has had vanilla's clicks; the real walkie owns them.
+            bool realWalkieOwnsClicks = IsTransmittingOnRealWalkie(player);
+            SetSpeakingRecord(slot, speaking);
+            if (speaking)
+                player.speakingToWalkieTalkie = true;
+            else if (!IsTransmittingOnRealWalkie(player))
+                player.speakingToWalkieTalkie = false;
+
+            RealClickTargets.Clear();
+            VirtualClickTargets.Clear();
+            (int realClicks, int virtualClicks) = playClicks && !realWalkieOwnsClicks ? PlayTransmitClicks(player, speaking) : (0, 0);
+            UpdateVoiceEffects();
+            Plugin.Log?.LogInfo(
+                $"[Command Net] walkie player #{slot} {player.playerUsername} speaking={(speaking ? "true" : "false")} ({reason}); "
+                + $"clicks real={realClicks} [{RealClickTargets}] virtual={virtualClicks} [{VirtualClickTargets}]; "
+                + $"radio here={DescribeRadioHere(player)}");
+        }
+
+        // A start whose flag vanilla cleared meanwhile does not match, so it re-applies.
+        private static bool SpeakingStateMatches(PlayerControllerB player, bool speaking)
+        {
+            return IsVirtualSpeaking((int)player.playerClientId) == speaking
+                   && (!speaking || player.speakingToWalkieTalkie);
+        }
+
+        private static bool IsVirtualSpeaking(int slot)
+        {
+            return slot >= 0 && slot < _virtualSpeaking.Length && _virtualSpeaking[slot];
+        }
+
+        private static void SetSpeakingRecord(int slot, bool speaking)
+        {
+            if (slot < 0 || IsVirtualSpeaking(slot) == speaking)
                 return;
 
-            PlayerControllerB player = round.allPlayerScripts[playerId];
-            if (player == null)
-                return;
-
-            player.speakingToWalkieTalkie = speaking;
-            if (localSender)
+            if (slot >= _virtualSpeaking.Length)
             {
-                player.activatingItem = speaking;
-                if (player.playerBodyAnimator != null)
-                    player.playerBodyAnimator.SetBool("walkieTalkie", speaking);
+                PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+                Array.Resize(ref _virtualSpeaking, Math.Max(slot + 1, players != null ? players.Length : 0));
             }
 
-            // F-FOREMAN-B-4: the old SetVirtualSpeakerState walked WalkieTalkie.allWalkieTalkies and
-            // set clientIsHoldingAndSpeakingIntoThis on *every* switched-on walkie in the world.
-            // In vanilla WalkieTalkie.Update that flag is what puts a walkie into another walkie's
-            // talkiesSendingToThis list, so keying the Command Net channel made every unrelated
-            // walkie start relaying its own holder's ambient sounds. The vanilla radio SFX this was
-            // reaching for is already handled by PlayTransmissionSfx, and the voice routing itself
-            // only needs speakingToWalkieTalkie (set above) plus the listener's holdingWalkieTalkie.
-            PlayTransmissionSfx(playerId, speaking);
-            UpdateVoiceEffects();
+            _virtualSpeaking[slot] = speaking;
+            _virtualSpeakingCount += speaking ? 1 : -1;
         }
 
-        private static void PlayTransmissionSfx(int playerId, bool speaking)
+        internal static bool IsTransmittingOnRealWalkie(PlayerControllerB player)
         {
-            StartOfRound round = StartOfRound.Instance;
-            if (round == null || WalkieTalkie.allWalkieTalkies == null)
+            return HoldsWalkie(player, true);
+        }
+
+        // Ends remote transmissions whose stop never reaches this peer: a disconnect (which also
+        // clears vanilla's stale flag on the vacated slot), a death (with the stop clicks), and a flag
+        // vanilla reset itself, such as a real walkie's stop. The local slot belongs to SetLocalSpeaking.
+        private static void SweepVirtualSpeakers(PlayerControllerB local)
+        {
+            if (_virtualSpeakingCount == 0)
                 return;
 
-            PlayerControllerB speakingPlayer = playerId >= 0 && playerId < round.allPlayerScripts.Length
-                ? round.allPlayerScripts[playerId]
-                : null;
-
-            for (int i = 0; i < WalkieTalkie.allWalkieTalkies.Count; i++)
+            PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+            int localSlot = (int)local.playerClientId;
+            for (int slot = 0; slot < _virtualSpeaking.Length; slot++)
             {
-                WalkieTalkie walkie = WalkieTalkie.allWalkieTalkies[i];
-                if (walkie == null || !walkie.isBeingUsed || walkie.thisAudio == null)
-                    continue;
-                if (speakingPlayer != null && walkie.playerHeldBy == speakingPlayer)
-                    continue;
-                if (IsPocketedHeldWalkie(walkie))
+                if (!_virtualSpeaking[slot] || slot == localSlot)
                     continue;
 
-                AudioClip[] clips = speaking ? walkie.startTransmissionSFX : walkie.stopTransmissionSFX;
+                PlayerControllerB player = players != null && slot < players.Length ? players[slot] : null;
+                if (player == null)
+                    SetSpeakingRecord(slot, false);
+                else if (player.isPlayerDead)
+                    SetVirtualSpeaking(player, false, true, "died");
+                else if (!player.isPlayerControlled)
+                    SetVirtualSpeaking(player, false, false, "disconnected");
+                else if (!player.speakingToWalkieTalkie)
+                    SetSpeakingRecord(slot, false);
+            }
+        }
+
+        // Every peer plays the clicks itself, as vanilla does: each real walkie's own click, plus a
+        // virtual click at each living Supervisor whose own walkies play no real click.
+        private static (int Real, int Virtual) PlayTransmitClicks(PlayerControllerB speaker, bool start)
+        {
+            int realClicks = 0;
+            List<WalkieTalkie> walkies = WalkieTalkie.allWalkieTalkies;
+            for (int i = 0; walkies != null && i < walkies.Count; i++)
+            {
+                WalkieTalkie walkie = walkies[i];
+                if (walkie == null
+                    || walkie.thisAudio == null
+                    || !WalkieClicks(walkie, speaker, start))
+                    continue;
+
+                AudioClip[] clips = start ? walkie.startTransmissionSFX : walkie.stopTransmissionSFX;
                 if (clips == null || clips.Length == 0)
                     continue;
                 RoundManager.PlayRandomClip(walkie.thisAudio, clips);
+                realClicks++;
+                AppendClickTarget(RealClickTargets, walkie.playerHeldBy);
             }
+
+            int virtualClicks = 0;
+            WalkieTalkie prefab = GetWalkiePrefab();
+            AudioClip[] prefabClips = prefab == null ? null : start ? prefab.startTransmissionSFX : prefab.stopTransmissionSFX;
+            PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+            if (prefabClips == null || prefabClips.Length == 0 || players == null)
+                return (realClicks, virtualClicks);
+
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerControllerB listener = players[i];
+                if (listener == null)
+                    continue;
+
+                bool isSpeaker = listener == speaker;
+                if (!CommandNetWalkieRules.VirtualWalkieClicks(
+                        start,
+                        isSpeaker,
+                        isSpeaker || UpgradeTierSync.GetTier(listener.actualClientId, CommandNetUpgrade.UPGRADE_ID) >= 1,
+                        listener.isPlayerControlled && !listener.isPlayerDead,
+                        OwnWalkieClicks(listener, speaker, start)))
+                    continue;
+
+                RoundManager.PlayRandomClip(VirtualWalkieAudio(listener, prefab.thisAudio), prefabClips);
+                virtualClicks++;
+                AppendClickTarget(VirtualClickTargets, listener);
+            }
+
+            return (realClicks, virtualClicks);
+        }
+
+        // Vanilla's real click for one walkie at this transition.
+        private static bool WalkieClicks(WalkieTalkie walkie, PlayerControllerB speaker, bool start)
+        {
+            return CommandNetWalkieRules.RealWalkieClicks(
+                start, walkie.isBeingUsed, walkie.playerHeldBy == speaker, IsPocketedHeldWalkie(walkie));
+        }
+
+        // Whether any walkie in the listener's utility belt or hotbar plays the real click for this
+        // transition; a despawned walkie reads as null.
+        private static bool OwnWalkieClicks(PlayerControllerB listener, PlayerControllerB speaker, bool start)
+        {
+            WalkieTalkie belt = listener.ItemOnlySlot as WalkieTalkie;
+            if (belt != null && WalkieClicks(belt, speaker, start))
+                return true;
+
+            GrabbableObject[] slots = listener.ItemSlots;
+            for (int i = 0; slots != null && i < slots.Length; i++)
+            {
+                WalkieTalkie walkie = slots[i] as WalkieTalkie;
+                if (walkie != null && WalkieClicks(walkie, speaker, start))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static void AppendClickTarget(StringBuilder targets, PlayerControllerB holder)
+        {
+            if (targets.Length > 0)
+                targets.Append(' ');
+            if (holder != null)
+                targets.Append(holder.playerClientId);
+            else
+                targets.Append("floor");
+        }
+
+        // One source per player slot, at the head, with the vanilla walkie's own audio settings, so
+        // the click sounds like a walkie in that player's hand.
+        private static AudioSource VirtualWalkieAudio(PlayerControllerB player, AudioSource template)
+        {
+            int slot = (int)player.playerClientId;
+            if (slot >= _virtualWalkieAudio.Length)
+                Array.Resize(ref _virtualWalkieAudio, slot + 1);
+            if (_virtualWalkieAudio[slot] != null)
+                return _virtualWalkieAudio[slot];
+
+            GameObject holder = new GameObject("Y4NGZ_CommandNetWalkieAudio");
+            holder.transform.SetParent(player.playerGlobalHead != null ? player.playerGlobalHead : player.transform, false);
+            AudioSource source = holder.AddComponent<AudioSource>();
+            source.playOnAwake = false;
+            source.volume = template.volume;
+            source.priority = template.priority;
+            source.dopplerLevel = template.dopplerLevel;
+            source.minDistance = template.minDistance;
+            source.maxDistance = template.maxDistance;
+            source.rolloffMode = template.rolloffMode;
+            source.spread = template.spread;
+            source.spatialBlend = template.spatialBlend;
+            source.outputAudioMixerGroup = template.outputAudioMixerGroup;
+            source.SetCustomCurve(AudioSourceCurveType.CustomRolloff, template.GetCustomCurve(AudioSourceCurveType.CustomRolloff));
+            source.SetCustomCurve(AudioSourceCurveType.SpatialBlend, template.GetCustomCurve(AudioSourceCurveType.SpatialBlend));
+            source.SetCustomCurve(AudioSourceCurveType.Spread, template.GetCustomCurve(AudioSourceCurveType.Spread));
+            source.SetCustomCurve(AudioSourceCurveType.ReverbZoneMix, template.GetCustomCurve(AudioSourceCurveType.ReverbZoneMix));
+            _virtualWalkieAudio[slot] = source;
+            return source;
+        }
+
+        // The vanilla walkie item, found once in StartOfRound.allItemsList: its clips and audio
+        // settings voice the virtual clicks.
+        private static WalkieTalkie GetWalkiePrefab()
+        {
+            if (_walkiePrefabResolved)
+                return _walkiePrefab;
+
+            List<Item> items = StartOfRound.Instance != null && StartOfRound.Instance.allItemsList != null
+                ? StartOfRound.Instance.allItemsList.itemsList
+                : null;
+            if (items == null)
+                return null;
+
+            _walkiePrefabResolved = true;
+            for (int i = 0; i < items.Count; i++)
+            {
+                GameObject prefab = items[i] != null ? items[i].spawnPrefab : null;
+                WalkieTalkie walkie = prefab != null ? prefab.GetComponent<WalkieTalkie>() : null;
+                if (walkie == null)
+                    continue;
+
+                if (walkie.thisAudio != null)
+                    _walkiePrefab = walkie;
+                break;
+            }
+
+            if (_walkiePrefab == null)
+                Plugin.Log?.LogWarning("[Command Net] No walkie-talkie item with an audio source; Supervisor walkie clicks play on real walkies only.");
+            return _walkiePrefab;
+        }
+
+        // This peer's voice routing of the speaker, read after UpdatePlayerVoiceEffects.
+        private static string DescribeRadioHere(PlayerControllerB player)
+        {
+            if (LocalPlayerCheck.IsLocal(player))
+                return "own voice";
+
+            AudioSource voice = player.currentVoiceChatAudioSource;
+            if (voice == null)
+                return "no voice source";
+
+            AudioHighPassFilter highPass = voice.GetComponent<AudioHighPassFilter>();
+            return highPass != null && highPass.enabled && voice.spatialBlend == 0f ? "on" : "off";
         }
 
         private static bool IsPocketedHeldWalkie(WalkieTalkie walkie)
@@ -460,16 +644,17 @@ namespace Y4NGZUpgrades.Patches
             }
 
             string bindingPath = Gui.UpgradeInput.EffectivePath(Gui.Plugin.Keybinds?.CommandNetTransmit);
+            bool speaking = IsVirtualSpeaking((int)player.playerClientId);
             if (_cachedPromptText == null
-                || _cachedPromptSpeaking != _localSpeaking
+                || _cachedPromptSpeaking != speaking
                 || !string.Equals(_cachedPromptPath, bindingPath, StringComparison.Ordinal))
             {
                 _cachedPromptPath = bindingPath;
-                _cachedPromptSpeaking = _localSpeaking;
+                _cachedPromptSpeaking = speaking;
                 string label = Gui.UpgradeInput.DisplayLabel(Gui.Plugin.Keybinds?.CommandNetTransmit, "J");
                 // F-FOREMAN-B-18: nothing on screen told the player the key was actually keying
                 // the channel.
-                _cachedPromptText = _localSpeaking
+                _cachedPromptText = speaking
                     ? $"Walkie-talkie: [{label}] TRANSMITTING"
                     : $"Walkie-talkie: [{label}]";
             }
@@ -631,7 +816,7 @@ namespace Y4NGZUpgrades.Patches
                 return;
 
             _bootLine.gameObject.SetActive(visible);
-            _bootLine.color = GetMinimapAccentColor(alpha);
+            _bootLine.color = _minimapLook.BootLine.WithAlpha(alpha).ToColor();
         }
 
         private static void ApplyChatLayoutForMinimap()
@@ -718,10 +903,10 @@ namespace Y4NGZUpgrades.Patches
             _minimapRect.sizeDelta = new Vector2(MINIMAP_SIZE, MINIMAP_SIZE);
             _minimapRect.localScale = new Vector3(1f, 0.02f, 1f);
 
-            Image bg = _minimapRoot.AddComponent<Image>();
-            bg.sprite = GetPixelSprite();
-            bg.color = GetMinimapPanelColor(0.76f);
-            bg.raycastTarget = false;
+            _minimapPanel = _minimapRoot.AddComponent<Image>();
+            _minimapPanel.sprite = TerminalUiKit.GetPixelSprite();
+            _minimapPanel.color = GetMinimapPanelColor(CommandNetMinimapLook.StockPanelAlpha);
+            _minimapPanel.raycastTarget = false;
 
             GameObject imageGo = new GameObject("VanillaRadarTexture");
             imageGo.transform.SetParent(_minimapRoot.transform, worldPositionStays: false);
@@ -731,7 +916,7 @@ namespace Y4NGZUpgrades.Patches
             imageRect.offsetMin = new Vector2(MINIMAP_INSET, MINIMAP_INSET);
             imageRect.offsetMax = new Vector2(-MINIMAP_INSET, -MINIMAP_INSET);
             _radarImage = imageGo.AddComponent<RawImage>();
-            _radarImage.color = new Color(0.86f, 0.95f, 0.78f, 0.90f);
+            _radarImage.color = UiTheme.White.ToRgba().WithAlpha(CommandNetMinimapLook.StockRadarAlpha).ToColor();
             _radarImage.raycastTarget = false;
             _radarImage.uvRect = new Rect(0f, 0f, 1f, 1f);
 
@@ -764,12 +949,14 @@ namespace Y4NGZUpgrades.Patches
             CreateLine("Bottom", _minimapRoot.transform, new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0f, 0f), new Vector2(0f, MINIMAP_BORDER_THICKNESS), accent, registerAccent: true);
             CreateLine("Left", _minimapRoot.transform, new Vector2(0f, 0f), new Vector2(0f, 1f), new Vector2(0f, 0f), new Vector2(MINIMAP_BORDER_THICKNESS, 0f), accent, registerAccent: true);
             CreateLine("Right", _minimapRoot.transform, new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(-MINIMAP_BORDER_THICKNESS, 0f), new Vector2(0f, 0f), accent, registerAccent: true);
+            CreateMinimapCornerTicks(_minimapRoot.transform, accent);
             CreateBootLine(_minimapRoot.transform, accent);
 
             EnsureMinimapTexture();
             ApplyMinimapLayout();
             RefreshMinimapStyle();
             RestartMinimapBootAnimation();
+            MinimapSlot.Bind(_minimapRoot.transform);
         }
 
         private static void CreateLine(
@@ -790,7 +977,7 @@ namespace Y4NGZUpgrades.Patches
             rt.offsetMin = offsetMin;
             rt.offsetMax = offsetMax;
             Image img = go.AddComponent<Image>();
-            img.sprite = GetPixelSprite();
+            img.sprite = TerminalUiKit.GetPixelSprite();
             img.color = color;
             img.raycastTarget = false;
 
@@ -798,6 +985,31 @@ namespace Y4NGZUpgrades.Patches
                 MinimapAccentImages.Add(img);
             else
                 MinimapGridImages.Add(img);
+        }
+
+        private static void CreateMinimapCornerTicks(Transform parent, Color color)
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                int corner = i / 2;
+                Vector2 anchor = new Vector2(corner % 2, corner / 2);
+                GameObject go = new GameObject($"CornerTick{i}");
+                go.transform.SetParent(parent, worldPositionStays: false);
+                RectTransform rt = go.AddComponent<RectTransform>();
+                rt.anchorMin = anchor;
+                rt.anchorMax = anchor;
+                rt.pivot = anchor;
+                rt.anchoredPosition = Vector2.zero;
+                rt.sizeDelta = i % 2 == 0
+                    ? new Vector2(MINIMAP_CORNER_ARM_LENGTH, MINIMAP_BORDER_THICKNESS)
+                    : new Vector2(MINIMAP_BORDER_THICKNESS, MINIMAP_CORNER_ARM_LENGTH);
+                Image img = go.AddComponent<Image>();
+                img.sprite = TerminalUiKit.GetPixelSprite();
+                img.color = color;
+                img.raycastTarget = false;
+                img.enabled = false;
+                MinimapCornerTickImages.Add(img);
+            }
         }
 
         private static Color GetMinimapAccentColor(float alpha)
@@ -828,8 +1040,8 @@ namespace Y4NGZUpgrades.Patches
                 rt.offsetMax = new Vector2(-MINIMAP_INSET - 1f, 0.4f);
 
                 Image img = go.AddComponent<Image>();
-                img.sprite = GetPixelSprite();
-                img.color = new Color(0f, 0f, 0f, 0.20f);
+                img.sprite = TerminalUiKit.GetPixelSprite();
+                img.color = CommandNetMinimapLook.StockScanline.ToColor();
                 img.raycastTarget = false;
                 MinimapScanlineImages.Add(img);
             }
@@ -845,10 +1057,10 @@ namespace Y4NGZUpgrades.Patches
             rt.offsetMin = new Vector2(MINIMAP_INSET, MINIMAP_INSET);
             rt.offsetMax = new Vector2(-MINIMAP_INSET, -MINIMAP_INSET);
 
-            Image img = go.AddComponent<Image>();
-            img.sprite = GetVignetteSprite();
-            img.color = new Color(1f, 1f, 1f, 0.90f);
-            img.raycastTarget = false;
+            _minimapVignette = go.AddComponent<Image>();
+            _minimapVignette.sprite = GetVignetteSprite();
+            _minimapVignette.color = new Color(1f, 1f, 1f, 0.90f);
+            _minimapVignette.raycastTarget = false;
         }
 
         private static void CreateBootLine(Transform parent, Color accent)
@@ -862,7 +1074,7 @@ namespace Y4NGZUpgrades.Patches
             rt.offsetMax = new Vector2(-MINIMAP_INSET - 1f, 0.8f);
 
             _bootLine = go.AddComponent<Image>();
-            _bootLine.sprite = GetPixelSprite();
+            _bootLine.sprite = TerminalUiKit.GetPixelSprite();
             _bootLine.color = accent;
             _bootLine.raycastTarget = false;
             _bootLine.gameObject.SetActive(false);
@@ -882,13 +1094,13 @@ namespace Y4NGZUpgrades.Patches
             if (_minimapCamera == null || _minimapTexture == null)
                 return false;
 
-            Vector3 focus = ResolveMinimapFocus(player);
+            Vector3 focus = VanillaMapUiCapture.ResolveMapFocus(player);
 
-            // F-FOREMAN-B-6: everything that mutates vanilla state happens inside the try. Hiding
-            // the vanilla map UI before it meant an exception in the camera or contour setup left
-            // the real map screen blanked until the next successful render.
+            // Everything that mutates vanilla state happens inside the try, so an exception in the
+            // camera or contour setup cannot leave the real map screen blanked.
             GameObject contourMap = null;
             bool hidVanillaUi = false;
+            VanillaMapUiCapture.VanillaMapUiState vanillaUi = default;
             bool restoreContour = false;
             bool contourWasActive = false;
             Vector3 contourPosition = Vector3.zero;
@@ -896,10 +1108,10 @@ namespace Y4NGZUpgrades.Patches
             {
                 ConfigureMinimapCamera(player, mapScreen, sourceCamera, focus.x, focus.y, focus.z);
 
-                _vanillaMapUiState = HideVanillaMapUi(mapScreen);
+                vanillaUi = VanillaMapUiCapture.HideVanillaMapUi(mapScreen);
                 hidVanillaUi = true;
 
-                contourMap = ResolveContourMap(mapScreen);
+                contourMap = VanillaMapUiCapture.ResolveContourMap(mapScreen);
                 if (contourMap != null)
                 {
                     restoreContour = true;
@@ -929,108 +1141,10 @@ namespace Y4NGZUpgrades.Patches
                     contourMap.transform.position = contourPosition;
                 }
                 if (hidVanillaUi)
-                    RestoreVanillaMapUi(mapScreen);
+                    VanillaMapUiCapture.RestoreVanillaMapUi(mapScreen, vanillaUi);
             }
 
             return true;
-        }
-
-        private static VanillaMapUiState HideVanillaMapUi(ManualCameraRenderer mapScreen)
-        {
-            VanillaMapUiState state = new VanillaMapUiState();
-            StartOfRound round = StartOfRound.Instance;
-
-            if (round != null)
-            {
-                if (round.mapScreenPlayerName != null)
-                {
-                    state.MapScreenPlayerNameEnabled = round.mapScreenPlayerName.enabled;
-                    round.mapScreenPlayerName.enabled = false;
-                }
-
-                if (round.mapScreenPlayerNameBG != null)
-                {
-                    state.MapScreenPlayerNameBgEnabled = round.mapScreenPlayerNameBG.enabled;
-                    round.mapScreenPlayerNameBG.enabled = false;
-                }
-            }
-
-            if (mapScreen == null)
-                return state;
-
-            if (mapScreen.headMountedCamUI != null)
-            {
-                state.HeadMountedCamUiEnabled = mapScreen.headMountedCamUI.enabled;
-                mapScreen.headMountedCamUI.enabled = false;
-            }
-
-            if (mapScreen.localPlayerPlaceholder != null)
-            {
-                state.LocalPlayerPlaceholderEnabled = mapScreen.localPlayerPlaceholder.enabled;
-                mapScreen.localPlayerPlaceholder.enabled = false;
-            }
-
-            if (mapScreen.compassRose != null)
-            {
-                state.CompassRoseEnabled = mapScreen.compassRose.enabled;
-                mapScreen.compassRose.enabled = false;
-            }
-
-            if (mapScreen.shipArrowUI != null)
-            {
-                state.ShipArrowUiActive = mapScreen.shipArrowUI.activeSelf;
-                mapScreen.shipArrowUI.SetActive(false);
-            }
-
-            if (mapScreen.shipIcon != null)
-            {
-                state.ShipIconActive = mapScreen.shipIcon.activeSelf;
-                mapScreen.shipIcon.SetActive(false);
-            }
-
-            if (mapScreen.LostSignalUI != null)
-            {
-                state.LostSignalUiActive = mapScreen.LostSignalUI.activeSelf;
-                mapScreen.LostSignalUI.SetActive(false);
-            }
-
-            if (mapScreen.lineFromRadarTargetToExit != null)
-            {
-                state.ExitLineEnabled = mapScreen.lineFromRadarTargetToExit.enabled;
-                mapScreen.lineFromRadarTargetToExit.enabled = false;
-            }
-
-            return state;
-        }
-
-        private static void RestoreVanillaMapUi(ManualCameraRenderer mapScreen)
-        {
-            StartOfRound round = StartOfRound.Instance;
-            if (round != null)
-            {
-                if (round.mapScreenPlayerName != null)
-                    round.mapScreenPlayerName.enabled = _vanillaMapUiState.MapScreenPlayerNameEnabled;
-                if (round.mapScreenPlayerNameBG != null)
-                    round.mapScreenPlayerNameBG.enabled = _vanillaMapUiState.MapScreenPlayerNameBgEnabled;
-            }
-
-            if (mapScreen == null)
-                return;
-
-            if (mapScreen.headMountedCamUI != null)
-                mapScreen.headMountedCamUI.enabled = _vanillaMapUiState.HeadMountedCamUiEnabled;
-            if (mapScreen.localPlayerPlaceholder != null)
-                mapScreen.localPlayerPlaceholder.enabled = _vanillaMapUiState.LocalPlayerPlaceholderEnabled;
-            if (mapScreen.compassRose != null)
-                mapScreen.compassRose.enabled = _vanillaMapUiState.CompassRoseEnabled;
-            if (mapScreen.shipArrowUI != null)
-                mapScreen.shipArrowUI.SetActive(_vanillaMapUiState.ShipArrowUiActive);
-            if (mapScreen.shipIcon != null)
-                mapScreen.shipIcon.SetActive(_vanillaMapUiState.ShipIconActive);
-            if (mapScreen.LostSignalUI != null)
-                mapScreen.LostSignalUI.SetActive(_vanillaMapUiState.LostSignalUiActive);
-            if (mapScreen.lineFromRadarTargetToExit != null)
-                mapScreen.lineFromRadarTargetToExit.enabled = _vanillaMapUiState.ExitLineEnabled;
         }
 
         private static void EnsureMinimapTexture()
@@ -1124,69 +1238,78 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static Vector3 ResolveMinimapFocus(PlayerControllerB player)
-        {
-            Vector3 focus = player.transform.position;
-            if (Physics.Raycast(
-                    player.transform.position + Vector3.up * 0.1f,
-                    Vector3.down,
-                    out RaycastHit hit,
-                    5f,
-                    StartOfRound.Instance != null ? StartOfRound.Instance.collidersAndRoomMask : ~0,
-                    QueryTriggerInteraction.Ignore))
-            {
-                focus = hit.point + Vector3.up * 0.06f;
-            }
-
-            return focus;
-        }
-
-        private static GameObject ResolveContourMap(ManualCameraRenderer mapScreen)
-        {
-            if (mapScreen == null)
-                return null;
-            if (mapScreen.contourMap != null)
-                return mapScreen.contourMap;
-
-            GameObject contour = null;
-            try
-            {
-                contour = GameObject.FindGameObjectWithTag("TerrainContourMap");
-            }
-            catch
-            {
-                return null;
-            }
-
-            if (contour != null)
-                mapScreen.contourMap = contour;
-            return contour;
-        }
-
         private static void RefreshMinimapStyle()
         {
-            Color accent = GetMinimapAccentColor(MINIMAP_BORDER_ALPHA);
+            _minimapLook = CommandNetMinimapLook.Stock(
+                UiTheme.Accent.ToRgba(), UiTheme.Panel.ToRgba(), UiTheme.White.ToRgba());
+            Color border = _minimapLook.Border.ToColor();
+            const float thickness = MINIMAP_BORDER_THICKNESS;
             for (int i = 0; i < MinimapAccentImages.Count; i++)
             {
-                if (MinimapAccentImages[i] != null)
-                    MinimapAccentImages[i].color = accent;
+                Image image = MinimapAccentImages[i];
+                if (image == null)
+                    continue;
+
+                image.enabled = true;
+                image.color = border;
+                RectTransform rt = image.rectTransform;
+                if (rt.anchorMin.x != rt.anchorMax.x)
+                {
+                    bool top = rt.anchorMin.y > 0f;
+                    rt.offsetMin = new Vector2(0f, top ? -thickness : 0f);
+                    rt.offsetMax = new Vector2(0f, top ? 0f : thickness);
+                }
+                else
+                {
+                    bool right = rt.anchorMin.x > 0f;
+                    rt.offsetMin = new Vector2(right ? -thickness : 0f, 0f);
+                    rt.offsetMax = new Vector2(right ? 0f : thickness, 0f);
+                }
             }
 
-            Color grid = GetMinimapAccentColor(MINIMAP_GRID_ALPHA);
+            for (int i = 0; i < MinimapCornerTickImages.Count; i++)
+            {
+                Image image = MinimapCornerTickImages[i];
+                if (image == null)
+                    continue;
+
+                image.enabled = false;
+                image.color = border;
+                image.rectTransform.sizeDelta = i % 2 == 0
+                    ? new Vector2(MINIMAP_CORNER_ARM_LENGTH, thickness)
+                    : new Vector2(thickness, MINIMAP_CORNER_ARM_LENGTH);
+            }
+
+            Color grid = _minimapLook.Grid.ToColor();
             for (int i = 0; i < MinimapGridImages.Count; i++)
             {
                 if (MinimapGridImages[i] != null)
                     MinimapGridImages[i].color = grid;
             }
 
+            if (_minimapPanel != null)
+                _minimapPanel.color = _minimapLook.Panel.ToColor();
+            if (_radarImage != null)
+                _radarImage.color = _minimapLook.Radar.ToColor();
+
+            Color scanline = _minimapLook.Scanline.ToColor();
             for (int i = 0; i < MinimapScanlineImages.Count; i++)
             {
-                if (MinimapScanlineImages[i] != null)
-                    MinimapScanlineImages[i].color = new Color(0f, 0f, 0f, 0.20f);
+                Image image = MinimapScanlineImages[i];
+                if (image == null)
+                    continue;
+
+                image.enabled = true;
+                image.color = scanline;
             }
 
+            if (_minimapVignette != null)
+                _minimapVignette.enabled = true;
             if (_bootLine != null && !_minimapBootActive)
-                _bootLine.color = accent;
+                _bootLine.color = _minimapLook.BootLine.ToColor();
+
+            // After the stock writes, so the theme re-reads them as the new stock values.
+            MinimapSlot.Refresh();
         }
 
         private static void UpdateMinimapMarkers(PlayerControllerB player)
@@ -1222,7 +1345,7 @@ namespace Y4NGZUpgrades.Patches
 
             int used = 0;
             Color accent = GetMinimapAccentColor(0.92f);
-            AddMinimapMarker(ref used, player.transform.position, accent, 7f, player.transform.eulerAngles.y);
+            AddMinimapMarker(ref used, player.transform.position, accent, 7f, player.transform.eulerAngles.y, CommandNetMinimapMarkerKind.Self);
 
             StartOfRound round = StartOfRound.Instance;
             if (round != null && round.allPlayerScripts != null)
@@ -1244,7 +1367,8 @@ namespace Y4NGZUpgrades.Patches
                         teammate.transform.position,
                         new Color(0.96f, 0.86f, 0.62f, 0.92f),
                         5.5f,
-                        float.NaN);
+                        float.NaN,
+                        CommandNetMinimapMarkerKind.Teammate);
                 }
             }
 
@@ -1257,7 +1381,8 @@ namespace Y4NGZUpgrades.Patches
                     round.elevatorTransform.position,
                     new Color(0.62f, 0.88f, 1f, 0.78f),
                     6f,
-                    float.NaN);
+                    float.NaN,
+                    CommandNetMinimapMarkerKind.Ship);
             }
 
             for (int i = used; i < MinimapMarkers.Count; i++)
@@ -1277,15 +1402,14 @@ namespace Y4NGZUpgrades.Patches
             cameras.Clear();
             OptionalCctvBridge.CollectCameraTransforms(cameras);
 
-            Color color = UiTheme.Accent;
-            color.a = 0.98f;
+            Color color = _minimapLook.CameraMarker.ToColor();
             for (int i = 0; i < cameras.Count; i++)
             {
                 Transform camera = cameras[i];
                 if (camera == null)
                     continue;
 
-                AddMinimapTacticalDot(ref used, camera.position, color);
+                AddMinimapTacticalDot(ref used, camera.position, color, CommandNetMinimapMarkerKind.Camera);
             }
         }
 
@@ -1299,7 +1423,7 @@ namespace Y4NGZUpgrades.Patches
             color.a = 0.98f;
             for (int i = 0; i < objectives.Count; i++)
             {
-                AddMinimapTacticalDot(ref used, objectives[i], color);
+                AddMinimapTacticalDot(ref used, objectives[i], color, CommandNetMinimapMarkerKind.Objective);
             }
         }
 
@@ -1327,22 +1451,17 @@ namespace Y4NGZUpgrades.Patches
                 if ((enemy.transform.position - origin).sqrMagnitude > rangeSqr)
                     continue;
 
-                AddMinimapTacticalDot(ref used, enemy.transform.position, color);
+                AddMinimapTacticalDot(ref used, enemy.transform.position, color, CommandNetMinimapMarkerKind.Enemy);
             }
         }
 
         private static void AddEntranceMarkers(ref int used, bool playerIsInside, float accentR, float accentG, float accentB)
         {
-            if (!_entrancesCached)
-            {
-                _cachedEntrances = UnityEngine.Object.FindObjectsOfType<EntranceTeleport>();
-                _entrancesCached = true;
-            }
-
+            EntranceTeleport[] entrances = RoundEntrances.Get();
             bool wantEntranceToBuilding = !playerIsInside;
-            for (int i = 0; i < _cachedEntrances.Length; i++)
+            for (int i = 0; i < entrances.Length; i++)
             {
-                EntranceTeleport entrance = _cachedEntrances[i];
+                EntranceTeleport entrance = entrances[i];
                 if (entrance == null || entrance.isEntranceToBuilding != wantEntranceToBuilding)
                     continue;
 
@@ -1350,7 +1469,13 @@ namespace Y4NGZUpgrades.Patches
                 Color color = mainEntrance
                     ? new Color(accentR, accentG, accentB, 0.86f)
                     : new Color(1f, 0.68f, 0.34f, 0.78f);
-                AddMinimapMarker(ref used, ResolveEntrancePosition(entrance), color, mainEntrance ? 6f : 4.5f, float.NaN);
+                AddMinimapMarker(
+                    ref used,
+                    ResolveEntrancePosition(entrance),
+                    color,
+                    mainEntrance ? 6f : 4.5f,
+                    float.NaN,
+                    mainEntrance ? CommandNetMinimapMarkerKind.EntranceMain : CommandNetMinimapMarkerKind.EntranceFire);
             }
         }
 
@@ -1361,12 +1486,12 @@ namespace Y4NGZUpgrades.Patches
             return entrance.entrancePoint != null ? entrance.entrancePoint.position : entrance.transform.position;
         }
 
-        private static void AddMinimapMarker(ref int used, Vector3 worldPosition, Color color, float size, float headingDegrees)
+        private static void AddMinimapMarker(ref int used, Vector3 worldPosition, Color color, float size, float headingDegrees, CommandNetMinimapMarkerKind kind)
         {
             if (!TryWorldToMinimapPosition(worldPosition + Vector3.up * 0.25f, out Vector2 anchoredPosition))
                 return;
 
-            Image marker = GetMinimapMarker(used);
+            Image marker = GetMinimapMarker(used, kind);
             used++;
 
             RectTransform rect = marker.GetComponent<RectTransform>();
@@ -1380,12 +1505,12 @@ namespace Y4NGZUpgrades.Patches
             marker.gameObject.SetActive(true);
         }
 
-        private static void AddMinimapTacticalDot(ref int used, Vector3 worldPosition, Color color)
+        private static void AddMinimapTacticalDot(ref int used, Vector3 worldPosition, Color color, CommandNetMinimapMarkerKind kind)
         {
             if (!TryWorldToMinimapPosition(worldPosition + Vector3.up * 0.25f, out Vector2 anchoredPosition))
                 return;
 
-            MinimapTacticalDot dot = GetMinimapTacticalDot(used);
+            MinimapTacticalDot dot = GetMinimapTacticalDot(used, kind);
             used++;
             dot.Rect.anchoredPosition = anchoredPosition;
             dot.Rect.sizeDelta = new Vector2(MINIMAP_TACTICAL_DOT_SIZE, MINIMAP_TACTICAL_DOT_SIZE);
@@ -1420,31 +1545,38 @@ namespace Y4NGZUpgrades.Patches
             return true;
         }
 
-        private static Image GetMinimapMarker(int index)
+        private static Image GetMinimapMarker(int index, CommandNetMinimapMarkerKind kind)
         {
             while (MinimapMarkers.Count <= index)
             {
-                GameObject go = new GameObject("Marker");
+                GameObject go = new GameObject(CommandNetMinimapMarkers.NameOf(kind));
                 go.transform.SetParent(_markerLayer, worldPositionStays: false);
                 RectTransform rt = go.AddComponent<RectTransform>();
                 rt.anchorMin = new Vector2(0.5f, 0.5f);
                 rt.anchorMax = new Vector2(0.5f, 0.5f);
                 rt.pivot = new Vector2(0.5f, 0.5f);
                 Image img = go.AddComponent<Image>();
-                img.sprite = GetPixelSprite();
+                img.sprite = TerminalUiKit.GetPixelSprite();
                 img.raycastTarget = false;
                 go.SetActive(false);
                 MinimapMarkers.Add(img);
+                MinimapMarkerKinds.Add(kind);
+            }
+
+            if (MinimapMarkerKinds[index] != kind)
+            {
+                MinimapMarkers[index].gameObject.name = CommandNetMinimapMarkers.NameOf(kind);
+                MinimapMarkerKinds[index] = kind;
             }
 
             return MinimapMarkers[index];
         }
 
-        private static MinimapTacticalDot GetMinimapTacticalDot(int index)
+        private static MinimapTacticalDot GetMinimapTacticalDot(int index, CommandNetMinimapMarkerKind kind)
         {
             while (MinimapTacticalDots.Count <= index)
             {
-                GameObject go = new GameObject("TacticalDot");
+                GameObject go = new GameObject(CommandNetMinimapMarkers.NameOf(kind));
                 go.transform.SetParent(_tacticalMarkerLayer, worldPositionStays: false);
                 RectTransform rt = go.AddComponent<RectTransform>();
                 rt.anchorMin = new Vector2(0.5f, 0.5f);
@@ -1472,10 +1604,18 @@ namespace Y4NGZUpgrades.Patches
                 {
                     Rect = rt,
                     Fill = fill,
+                    Kind = kind,
                 });
             }
 
-            return MinimapTacticalDots[index];
+            MinimapTacticalDot pooled = MinimapTacticalDots[index];
+            if (pooled.Kind != kind)
+            {
+                pooled.Rect.gameObject.name = CommandNetMinimapMarkers.NameOf(kind);
+                pooled.Kind = kind;
+            }
+
+            return pooled;
         }
 
         private static void HideAllMinimapMarkers()
@@ -1496,6 +1636,8 @@ namespace Y4NGZUpgrades.Patches
 
         private static void DestroyMinimap()
         {
+            // The theme restores the stock view before the root goes.
+            MinimapSlot.Unbind();
             RestoreChatLayout();
 
             if (_minimapRoot != null)
@@ -1513,6 +1655,8 @@ namespace Y4NGZUpgrades.Patches
             _minimapRoot = null;
             _minimapRect = null;
             _minimapCanvasGroup = null;
+            _minimapPanel = null;
+            _minimapVignette = null;
             _radarImage = null;
             _tacticalMarkerLayer = null;
             _markerLayer = null;
@@ -1523,26 +1667,12 @@ namespace Y4NGZUpgrades.Patches
             _minimapBootStartTime = 0f;
             _minimapBootActive = false;
             MinimapMarkers.Clear();
+            MinimapMarkerKinds.Clear();
             MinimapTacticalDots.Clear();
             MinimapAccentImages.Clear();
+            MinimapCornerTickImages.Clear();
             MinimapGridImages.Clear();
             MinimapScanlineImages.Clear();
-        }
-
-        private static Sprite GetPixelSprite()
-        {
-            if (_pixelSprite != null)
-                return _pixelSprite;
-
-            Texture2D tex = new Texture2D(1, 1, TextureFormat.RGBA32, false)
-            {
-                hideFlags = HideFlags.HideAndDontSave
-            };
-            tex.SetPixel(0, 0, Color.white);
-            tex.Apply(false, true);
-            _pixelSprite = Sprite.Create(tex, new Rect(0f, 0f, 1f, 1f), new Vector2(0.5f, 0.5f));
-            _pixelSprite.hideFlags = HideFlags.HideAndDontSave;
-            return _pixelSprite;
         }
 
         private static Sprite GetCircleSprite()
@@ -1610,8 +1740,7 @@ namespace Y4NGZUpgrades.Patches
         /// <summary>
         /// F-FOREMAN-B-14: a plain monotonic (clientId &lt;&lt; 32 | counter). The old id mixed the
         /// clock into the low bits, so two ids could collide and silently suppress a legitimate
-        /// outline - or, worse, a stop-speaking walkie message, leaving a player's voice stuck on
-        /// the radio channel for the rest of the round.
+        /// outline.
         /// </summary>
         private static long NextMessageId()
         {
@@ -1626,38 +1755,29 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// Netcode nulls the CustomMessagingManager on shutdown and builds a fresh one for the next
-        /// host/join, so this latch has to drop or the second lobby of a session never receives
-        /// walkie or damage notices.
+        /// The walkie speaking records, the click audio and the walkie poses belong to the lobby,
+        /// and a held transmit key must be released before the next transmission.
         /// </summary>
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
-            _handlersRegistered = false;
+            Array.Clear(_virtualSpeaking, 0, _virtualSpeaking.Length);
+            _virtualSpeakingCount = 0;
+            _transmitKeyNeedsRelease = true;
+            Array.Clear(_virtualWalkieAudio, 0, _virtualWalkieAudio.Length);
+            SupervisorWalkiePose.Clear();
+            _walkiePrefab = null;
+            _walkiePrefabResolved = false;
         }
 
-        private static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            if (_handlersRegistered)
-                return;
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null)
-                return;
-
-            try
-            {
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_WALKIE, OnReceiveWalkie);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_DAMAGE_OUTLINE, OnReceiveDamageNotice);
-                _handlersRegistered = true;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"CommandNetPatch: RegisterNamedMessageHandler failed: {ex.Message}");
-            }
+            CustomMessagingManager messages = network.CustomMessagingManager;
+            messages.RegisterNamedMessageHandler(MSG_WALKIE, OnReceiveWalkie);
+            messages.RegisterNamedMessageHandler(MSG_DAMAGE_OUTLINE, OnReceiveDamageNotice);
         }
 
 #pragma warning disable Harmony003
-        private static void SendWalkieMessage(long messageId, int playerId, bool speaking)
+        private static void SendWalkieMessage(int playerId, bool speaking)
         {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || !network.IsClient || network.CustomMessagingManager == null)
@@ -1667,20 +1787,19 @@ namespace Y4NGZUpgrades.Patches
                 return;
 
             if (network.IsServer)
-                SendWalkieMessage(messageId, playerId, speaking, null);
+                SendWalkieMessage(playerId, speaking, null);
             else
-                SendWalkieMessage(messageId, playerId, speaking, NetworkManager.ServerClientId);
+                SendWalkieMessage(playerId, speaking, NetworkManager.ServerClientId);
         }
 
-        private static void SendWalkieMessage(long messageId, int playerId, bool speaking, ulong? clientId)
+        private static void SendWalkieMessage(int playerId, bool speaking, ulong? clientId)
         {
             if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null)
                 return;
 
-            FastBufferWriter writer = new FastBufferWriter(sizeof(long) + sizeof(int) + sizeof(bool), Allocator.Temp);
+            FastBufferWriter writer = new FastBufferWriter(sizeof(int) + sizeof(bool), Allocator.Temp);
             try
             {
-                writer.WriteValueSafe(messageId);
                 writer.WriteValueSafe(playerId);
                 writer.WriteValueSafe(speaking);
                 if (clientId.HasValue)
@@ -1707,31 +1826,66 @@ namespace Y4NGZUpgrades.Patches
 
         private static void OnReceiveWalkie(ulong senderClientId, FastBufferReader reader)
         {
+            int playerId;
+            bool speaking;
             try
             {
-                long messageId;
-                int playerId;
-                bool speaking;
-                reader.ReadValueSafe(out messageId);
                 reader.ReadValueSafe(out playerId);
                 reader.ReadValueSafe(out speaking);
-
-                bool isLocal = GameNetworkManager.Instance?.localPlayerController != null
-                               && (int)GameNetworkManager.Instance.localPlayerController.playerClientId == playerId;
-                ApplyWalkieMessage(messageId, playerId, speaking, localSender: isLocal);
-
-                NetworkManager network = NetworkManager.Singleton;
-                if (network != null
-                    && network.IsServer
-                    && senderClientId != network.LocalClientId)
-                {
-                    SendWalkieMessage(messageId, playerId, speaking, null);
-                }
             }
             catch (Exception ex)
             {
                 Plugin.Log?.LogDebug($"CommandNetPatch: malformed walkie message: {ex.Message}");
+                return;
             }
+
+            NetworkManager network = NetworkManager.Singleton;
+            StartOfRound round = StartOfRound.Instance;
+            if (network == null || round == null || round.allPlayerScripts == null)
+                return;
+
+            PlayerControllerB player = playerId >= 0 && playerId < round.allPlayerScripts.Length
+                ? round.allPlayerScripts[playerId]
+                : null;
+
+            if (network.IsServer)
+            {
+                bool exists = player != null;
+                WalkieHostDecision decision = CommandNetWalkieRules.EvaluateHost(
+                    senderClientId,
+                    network.LocalClientId,
+                    exists,
+                    exists ? player.actualClientId : 0UL,
+                    exists && player.isPlayerControlled,
+                    exists && player.isPlayerDead,
+                    exists ? UpgradeTierSync.GetTier(player.actualClientId, CommandNetUpgrade.UPGRADE_ID) : 0,
+                    speaking);
+                if (decision == WalkieHostDecision.OwnBroadcast)
+                    return;
+                if (decision != WalkieHostDecision.Accept)
+                {
+                    Plugin.Log?.LogDebug(
+                        $"[Command Net] walkie message dropped: {decision} slot={playerId} sender={senderClientId} speaking={speaking}");
+                    return;
+                }
+
+                SetVirtualSpeaking(player, speaking, true, "host accepted");
+                SendWalkieMessage(playerId, speaking, null);
+                return;
+            }
+
+            PlayerControllerB local = GameNetworkManager.Instance != null ? GameNetworkManager.Instance.localPlayerController : null;
+            if (!CommandNetWalkieRules.ClientAccepts(
+                    senderClientId, NetworkManager.ServerClientId, playerId, local != null ? (int)local.playerClientId : -1))
+            {
+                if (senderClientId != NetworkManager.ServerClientId)
+                    Plugin.Log?.LogDebug(
+                        $"[Command Net] walkie message dropped: sender={senderClientId} is not the host, slot={playerId}");
+                return;
+            }
+
+            if (player != null)
+                SetVirtualSpeaking(player, speaking, true, "host relay");
         }
 
         private static void SendDamageNotice(long messageId, int playerId)
@@ -1805,14 +1959,5 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 #pragma warning restore Harmony003
-
-        private static bool IsLocalPlayer(PlayerControllerB player)
-        {
-            if (player == null)
-                return false;
-
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
-        }
     }
 }

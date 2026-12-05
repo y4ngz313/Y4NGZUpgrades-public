@@ -27,16 +27,6 @@ namespace Y4NGZUpgrades.Gui
         public static ConfigEntry<bool> ReduceMenuMotion;
         public static ConfigEntry<LguUpgradeLayout> LguUpgradeLayout;
 
-        /// <summary>
-        /// Whether the catalog pass registers imported rows in the flat Augments catalog. The
-        /// configured layout decides, except that LGU-only mode with Late Game Upgrades integrated
-        /// always uses Augments: the catalog publishes the resolved policy before reading this.
-        /// </summary>
-        internal static bool UseSeparateLguCatalog =>
-            LguCatalogLayout.UsesFlatCatalog(
-                LguUpgradeLayout?.Value ?? LguCatalogLayout.DefaultLayout,
-                Y4NGZUpgradeManager.CurrentPolicy.NativeCatalogHidden);
-
         private int _lastPressFrame = -1;
 
         internal static void Initialize(Y4NGZConfigScope config, ManualLogSource logger, MonoBehaviour host)
@@ -45,6 +35,9 @@ namespace Y4NGZUpgrades.Gui
                 return;
 
             CustomLogger = logger;
+            TerminalFontLookup.Info = message => CustomLogger?.LogInfo("[Y4NGZMenu] " + message);
+            TerminalFontLookup.Warn = message => CustomLogger?.LogWarning("[Y4NGZMenu] " + message);
+            TerminalFontLookup.MissingFontFallback = "text falls back to the previous font lookup.";
             ConfigScope = config;
 
             Plugin component = host.GetComponent<Plugin>();
@@ -52,18 +45,21 @@ namespace Y4NGZUpgrades.Gui
                 component = host.gameObject.AddComponent<Plugin>();
 
             Instance = component;
-            component.Configure();
+            component.Configure(host);
         }
 
         internal static void Shutdown()
         {
+            // Before anything else: a claim held at quit must not outlive the plugin.
+            Y4NGZUpgrades.UITheme.OptionalStationHudHold.Shutdown();
+            PlayerMenuHint.Shutdown();
             Y4NGZUpgrades.Patches.ExtraSlotManager.UnbindHotbarActions(Keybinds);
 
             Keybinds = null;
             Instance = null;
         }
 
-        private void Configure()
+        private void Configure(MonoBehaviour host)
         {
             ConfigSetup();
 
@@ -77,12 +73,7 @@ namespace Y4NGZUpgrades.Gui
             // the opening click is never the fallback clip.
             MenuAudio.Preload();
 
-            if (GameObject.Find("Y4NGZ_PlayerMenuHintHost") == null)
-            {
-                var hintHost = new GameObject("Y4NGZ_PlayerMenuHintHost");
-                DontDestroyOnLoad(hintHost);
-                hintHost.AddComponent<PlayerMenuHint>();
-            }
+            PlayerMenuHint.Initialize(host);
 
             CustomLogger?.LogInfo("Y4NGZ player menu host initialized.");
         }
@@ -101,22 +92,19 @@ namespace Y4NGZUpgrades.Gui
                 "Availability",
                 "Only In Orbit",
                 false,
-                "Allow the player menu only while the ship is in orbit.",
-                new LegacyConfigKey("Player Menu", "Only In Orbit"));
+                "Allow the player menu only while the ship is in orbit.");
             onlyOnShip = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope,
                 "Availability",
                 "Only On Ship",
                 true,
-                "Allow the player menu only while the local player is aboard the ship.",
-                new LegacyConfigKey("Player Menu", "Only On Ship"));
+                "Allow the player menu only while the local player is aboard the ship.");
             extendedLog = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope,
                 "Troubleshooting",
                 "Extended Logging",
                 false,
-                "Write extra player-menu diagnostics to the BepInEx log.",
-                new LegacyConfigKey("Player Menu", "Extended Logging"));
+                "Write extra player-menu diagnostics to the BepInEx log.");
 
             SuitPrice = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope,
@@ -124,18 +112,16 @@ namespace Y4NGZUpgrades.Gui
                 "Suit Cost",
                 5,
                 new ConfigDescription(
-                    "Upgrade-token cost to unlock one suit.",
-                    new AcceptableValueRange<int>(0, 999)),
-                new LegacyConfigKey("Player Cosmetics - Prices", "Suit Price"));
+                    "Token cost to unlock one suit.",
+                    new AcceptableValueRange<int>(0, 999)));
             CosmeticPrice = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope,
                 "Appearance Prices",
                 "Cosmetic Cost",
                 3,
                 new ConfigDescription(
-                    "Upgrade-token cost to unlock one MoreCompany cosmetic.",
-                    new AcceptableValueRange<int>(0, 999)),
-                new LegacyConfigKey("Player Cosmetics - Prices", "Cosmetic Price"));
+                    "Token cost to unlock one MoreCompany cosmetic.",
+                    new AcceptableValueRange<int>(0, 999)));
 
             MenuSoundVolume = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope,
@@ -144,8 +130,7 @@ namespace Y4NGZUpgrades.Gui
                 1f,
                 new ConfigDescription(
                     "Volume multiplier for player-menu clicks, section changes, purchases, and exit sounds.",
-                    new AcceptableValueRange<float>(0f, 1f)),
-                new LegacyConfigKey("Player Menu", "Menu Sound Volume"));
+                    new AcceptableValueRange<float>(0f, 1f)));
             MenuScale = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope,
                 "Appearance",
@@ -153,30 +138,28 @@ namespace Y4NGZUpgrades.Gui
                 1f,
                 new ConfigDescription(
                     "Size multiplier for the EMPLOYEE FILE menu, limited to the available screen area.",
-                    new AcceptableValueRange<float>(0.75f, 1.5f)),
-                new LegacyConfigKey("Player Menu", "Menu Scale"));
+                    new AcceptableValueRange<float>(0.75f, 1.5f)));
 
             ReduceMenuMotion = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope, "Appearance", "Reduce Motion", false,
                 new ConfigDescription("Show menu state changes immediately without purchase highlights or menu fades."));
 
-            // #435: lives in [LGU] with the imported rows. An [LGU] scope reads [General] and then
-            // this binding's old [Player Menu] key, so either earlier value carries over. #493
-            // moved the default to SeparateCatalog; the one-time migration below moves a profile
-            // still holding the old ClassTrees default before anything reads it.
+            // Lives in [LGU] with the imported rows; a value still under its earlier [Player Menu]
+            // key carries over. The one-time migration below moves a profile still holding the
+            // old ClassTrees default to SeparateCatalog before anything reads it.
             LguUpgradeLayout = Y4NGZConfigFiles.BindMigrated(
                 Y4NGZConfigFiles.Lgu.MovedFrom(ConfigScope),
                 "Appearance", "LGU Upgrade Layout", LguCatalogLayout.DefaultLayout,
                 new ConfigDescription(
-                    "Where imported Late Game Upgrades rows appear. Default: SeparateCatalog, one "
-                    + "flat Augments catalog with no branch lines and no class-investment gates; "
-                    + "the rows there do not count toward class investment, so they can be bought "
-                    + "earlier if you can afford them. ClassTrees keeps them in the four class "
-                    + "trees. Takes effect on restart. When LGU Upgrade Mode is LguOnly and Late "
+                    "How the player menu lays out imported Late Game Upgrades rows. Perks always sit "
+                    + "in their class trees, where each tier opens once you hold enough ranks in that "
+                    + "class. Default: SeparateCatalog, the imported rows on one UPGRADES page, never "
+                    + "locked behind class ranks or requirements. ClassTrees puts the imported rows in "
+                    + "the class trees with the perks, where each follows its Skill Tree settings like "
+                    + "any perk. Takes effect on restart. When LGU Upgrade Mode is LguOnly and Late "
                     + "Game Upgrades is installed, every upgrade on sale is an imported row, so they "
-                    + "always use the Augments catalog and the native Upgrades tab is hidden, "
-                    + "regardless of this setting. Does nothing while Integrate LGU Into Player "
-                    + "Menu is off."));
+                    + "always use the UPGRADES page and the PERKS page is hidden, regardless of this "
+                    + "setting. In a lobby the host's choice applies to everyone."));
             Y4NGZConfigFiles.MigrateLguLayoutDefault(LguUpgradeLayout);
 
             if (SuitPrice.Value == 50)
@@ -196,8 +179,11 @@ namespace Y4NGZUpgrades.Gui
             try
             {
                 MenuAudio.Preload();
-                PurchaseMenu.initMenu();
+                // Theme first: Refresh raises UiTheme.ThemeChanged, and an open menu answers that by
+                // destroying its root and building it again, so refreshing after initMenu would build
+                // the whole root twice on every open. With no root yet the menu ignores it.
                 UiTheme.Refresh();
+                PurchaseMenu.initMenu();
             }
             catch (Exception e)
             {

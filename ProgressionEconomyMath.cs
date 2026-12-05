@@ -7,7 +7,7 @@ namespace Y4NGZUpgrades
     {
         /// <summary>
         /// The one moon-risk scaling rule: ceiling, never negative, zero multiplier pays zero.
-        /// Two buckets are risk-scaled — contract XP and body retrieval (#219) — and they must
+        /// Two buckets are risk-scaled — contract XP and body retrieval — and they must
         /// round identically, so both go through this.
         /// </summary>
         public static int ScaleRiskXp(int rawXp, float multiplier)
@@ -23,8 +23,42 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
+        /// The risk multiplier tier of a level's <c>riskLevel</c> text: 'S', 'A', 'B', 'C' or 'D'.
+        /// Trimmed and case-insensitive. Blank and "Safe" (the Company building) are C; otherwise
+        /// the first letter picks S, A, B or D ("S+" is S), and anything else is C.
+        /// </summary>
+        public static char ResolveRiskTier(string riskLevel)
+        {
+            string risk = riskLevel?.Trim();
+            if (string.IsNullOrEmpty(risk) || string.Equals(risk, "SAFE", StringComparison.OrdinalIgnoreCase))
+                return 'C';
+
+            char tier = char.ToUpperInvariant(risk[0]);
+            return tier == 'S' || tier == 'A' || tier == 'B' || tier == 'D' ? tier : 'C';
+        }
+
+        /// <summary>
+        /// The moon-risk multiplier of a tier from <see cref="ResolveRiskTier"/>: 'S', 'A', 'B' and 'D'
+        /// pick their own value and anything else takes the C value. Never negative.
+        /// </summary>
+        public static float RiskMultiplier(char tier, float d, float c, float b, float a, float s)
+        {
+            float multiplier = tier == 'S' ? s : tier == 'A' ? a : tier == 'B' ? b : tier == 'D' ? d : c;
+            return Math.Max(0f, multiplier);
+        }
+
+        /// <summary>
+        /// Survival time and the extraction bonus need a level that spawns enemies and scrap. The
+        /// Company building and modded moons that spawn nothing pay no survival XP.
+        /// </summary>
+        public static bool PaysSurvivalXp(bool levelPresent, bool levelSpawnsEnemiesAndScrap)
+        {
+            return levelPresent && levelSpawnsEnemiesAndScrap;
+        }
+
+        /// <summary>
         /// Splits an already risk-scaled bucket total back across the raw per-line amounts that
-        /// fed it, with LARGEST-REMAINDER reconciliation (#220).
+        /// fed it, with LARGEST-REMAINDER reconciliation.
         ///
         /// The contract bucket is scaled ONCE, at finalize, for the whole round — that single
         /// ceiling is what the player is paid and what the XP bar shows. Reporting each line as
@@ -169,7 +203,7 @@ namespace Y4NGZUpgrades
                 riskMultiplier);
         }
 
-        /// <summary>#459: the ship battery restore bucket is flat, like mainframe and clutch.</summary>
+        /// <summary>The ship battery restore bucket is flat, like mainframe and clutch.</summary>
         public static int ComputeRoundAwardedXp(
             int discoveryXp,
             int deliveryXp,
@@ -182,6 +216,37 @@ namespace Y4NGZUpgrades
             int rawBodyRetrievalXp,
             float riskMultiplier)
         {
+            return ComputeRoundAwardedXp(
+                discoveryXp,
+                deliveryXp,
+                combatXp,
+                survivalXp,
+                mainframeHackXp,
+                clutchXp,
+                shipBatteryXp,
+                rawContractXp,
+                rawBodyRetrievalXp,
+                riskMultiplier,
+                contractRewardXp: 0);
+        }
+
+        /// <summary>
+        /// Contracted's contract reward XP is flat: the host set the amount, and the moon risk
+        /// multiplier never touches it.
+        /// </summary>
+        public static int ComputeRoundAwardedXp(
+            int discoveryXp,
+            int deliveryXp,
+            int combatXp,
+            int survivalXp,
+            int mainframeHackXp,
+            int clutchXp,
+            int shipBatteryXp,
+            int rawContractXp,
+            int rawBodyRetrievalXp,
+            float riskMultiplier,
+            int contractRewardXp)
+        {
             long total = Math.Max(0, discoveryXp)
                          + (long)Math.Max(0, deliveryXp)
                          + Math.Max(0, combatXp)
@@ -189,6 +254,7 @@ namespace Y4NGZUpgrades
                          + Math.Max(0, mainframeHackXp)
                          + Math.Max(0, clutchXp)
                          + Math.Max(0, shipBatteryXp)
+                         + Math.Max(0, contractRewardXp)
                          + ScaleRiskXp(rawContractXp, riskMultiplier)
                          + ScaleRiskXp(rawBodyRetrievalXp, riskMultiplier);
             return total > int.MaxValue ? int.MaxValue : (int)total;
@@ -264,8 +330,8 @@ namespace Y4NGZUpgrades
 
         /// <summary>
         /// The share of one rank band a fraction key buys, rounded the same way the completion
-        /// award rounds and saturating rather than wrapping on an absurd curve. Every #457 act
-        /// price is built from this, so the act and the completion move together by construction.
+        /// award rounds and saturating rather than wrapping on an absurd curve. Every scaled contract
+        /// act price is built from this, so the act and the completion move together by construction.
         /// </summary>
         public static int ComputeRankWidthShare(int rankWidth, float widthFraction)
         {
@@ -279,7 +345,7 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// The price of one contract ACT (#457): the configured flat award, or the actor's rank
+        /// The price of one contract ACT: the configured flat award, or the actor's rank
         /// band share when that is larger. The flat value is a FLOOR, never a ceiling — a low
         /// rank keeps the authored number, and a high rank is paid in proportion to the band it
         /// is climbing, which is what makes the player who did the act out-earn a bystander whose
@@ -299,7 +365,7 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// The Payload piloting ceiling (#457). Piloting pays per second, so rank scaling has to
+        /// The Payload piloting ceiling. Piloting pays per second, so rank scaling has to
         /// raise the CAP rather than the rate; the configured cap is the floor of that ceiling so
         /// a raised config value is never lowered by a low rank.
         /// </summary>
@@ -311,8 +377,8 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Whether the local player has any claim on the crew-wide contract completion award
-        /// (#457). Company fans the outcome out to every member of the crew, including one who
+        /// Whether the local player has any claim on the crew-wide contract completion award.
+        /// Company fans the outcome out to every member of the crew, including one who
         /// joined late or never left the ship; taking part means either entering the facility or
         /// earning contract act XP this round. Act XP alone qualifies because several objectives
         /// (Payload piloting, the surface half of a Survey) are earned without an entrance
@@ -325,7 +391,7 @@ namespace Y4NGZUpgrades
 
         /// <summary>
         /// The award for one occurrence of a REPEATABLE sub-objective that is capped by count
-        /// rather than by total XP (#194: extra Pest Control captures, whose trap is re-armable).
+        /// rather than by total XP (extra Pest Control captures, whose trap is re-armable).
         ///
         /// <paramref name="creditsAlreadyPaid"/> counts only occurrences that actually paid, so a
         /// duplicate event id -- which the caller rejects before it gets here -- can never consume

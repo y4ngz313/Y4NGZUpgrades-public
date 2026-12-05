@@ -32,8 +32,8 @@ namespace Y4NGZUpgrades.Config
     {
         /// <summary>
         /// 1 = the Blackout Audit completion multiplier moves from its pre-#392 default of 1 to 0.
-        /// 2 = the #457 Option A rebalance: the completion fraction halves to 0.10, and the two
-        ///     4 XP defusal wire awards become 8.
+        /// 2 = the Option A rebalance: the completion fraction halves to 0.10, and the
+        ///     4 XP LGU defusal wire award becomes 8.
         /// </summary>
         internal const int CurrentSchemaVersion = 2;
 
@@ -94,7 +94,6 @@ namespace Y4NGZUpgrades.Config
         {
             new Row("Contract Completion Multipliers", "BlackoutAudit", 0d, new[] { 1d }, 1),
             new Row("Contract Completion", "Rank Width Fraction", 0.10d, new[] { 0.20d }, 2),
-            new Row("Defuse Correct Wire", "XP Per Wire", 8d, new[] { 4d }, 2),
             new Row("LGU Defusal Wire", "XP", 8d, new[] { 4d }, 2)
         };
 

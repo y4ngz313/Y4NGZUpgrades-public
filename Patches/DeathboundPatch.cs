@@ -37,16 +37,6 @@ namespace Y4NGZUpgrades.Patches
         // Consumed by the one DropAllHeldItems the death triggers here.
         private static readonly Dictionary<ulong, ulong> ProtectedItems = new Dictionary<ulong, ulong>();
 
-        private static bool _handlersRegistered;
-        private static NetworkManager _registeredNetworkManager;
-
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
-        {
-            RegisterNetworkHandlers();
-        }
-
         [HarmonyPatch(typeof(PlayerControllerB), "KillPlayer")]
         [HarmonyPrefix]
         private static void PreKillPlayer(PlayerControllerB __instance)
@@ -145,29 +135,23 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// F-TECH-11: EndOfGame is an iterator, so this postfix runs at enumerator creation -
-        /// long before the ReviveDeadPlayers call inside it. Only the per-round routing state
-        /// is dropped here; <c>_pendingState</c> is cleared by PostReviveDeadPlayers.
+        /// EndOfGame is an iterator, so this reaction runs at enumerator creation - long before
+        /// the ReviveDeadPlayers call inside it. Only the per-round routing state is dropped here;
+        /// <c>_pendingState</c> is cleared by PostReviveDeadPlayers.
         /// </summary>
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             ProtectedItems.Clear();
             _localDeathDropActive = false;
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
-            // F-TECH-11: a player who dies and never gets revived used to leave a static
-            // PlayerControllerB/GrabbableObject pair alive for the rest of the session.
+            // A player who dies and is never revived still holds a player/item pair in
+            // _pendingState; nothing of it survives into the next session.
             ProtectedItems.Clear();
             _localDeathDropActive = false;
             _pendingState = null;
-            _handlersRegistered = false;
-            _registeredNetworkManager = null;
         }
 
         private static bool ShouldProtectPlayer(PlayerControllerB player)
@@ -451,35 +435,13 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        /// <summary>
-        /// Netcode nulls the CustomMessagingManager on shutdown and builds a fresh one for the
-        /// next host/join, so the latch is keyed on the NetworkManager instance (the
-        /// UpgradeTierSync pattern) rather than a bare bool that would go deaf after one lobby.
-        /// </summary>
-        private static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            NetworkManager network = NetworkManager.Singleton;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (network == null || messaging == null)
-                return;
-            if (_handlersRegistered && ReferenceEquals(_registeredNetworkManager, network))
-                return;
+            CustomMessagingManager messaging = network.CustomMessagingManager;
+            if (network.IsServer)
+                messaging.RegisterNamedMessageHandler(MSG_PROTECT_SERVER, OnProtectRequest);
 
-            try
-            {
-                if (network.IsServer)
-                    messaging.RegisterNamedMessageHandler(MSG_PROTECT_SERVER, OnProtectRequest);
-
-                messaging.RegisterNamedMessageHandler(MSG_PROTECT_CLIENT, OnProtectRelay);
-                _handlersRegistered = true;
-                _registeredNetworkManager = network;
-            }
-            catch (Exception ex)
-            {
-                _handlersRegistered = false;
-                _registeredNetworkManager = null;
-                Plugin.Log?.LogWarning($"DeathboundPatch: RegisterNamedMessageHandler failed: {ex.Message}");
-            }
+            messaging.RegisterNamedMessageHandler(MSG_PROTECT_CLIENT, OnProtectRelay);
         }
 #pragma warning restore Harmony003
     }

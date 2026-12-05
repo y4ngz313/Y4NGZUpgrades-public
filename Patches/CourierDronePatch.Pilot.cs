@@ -8,10 +8,8 @@ using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
 using UnityEngine.InputSystem;
-using UnityEngine.UI;
 using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Upgrades;
-using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Y4NGZUpgrades.Patches
 {
@@ -21,10 +19,120 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPrefix]
         private static bool PrePlayerCrouch(PlayerControllerB __instance, bool crouch)
         {
-            if (!_manualControlActive || !crouch || !IsLocalPlayer(__instance))
+            if (!_manualControlActive || !crouch || !LocalPlayerCheck.IsLocal(__instance))
                 return true;
 
             return false;
+        }
+
+        /// <summary>
+        /// True only on the machine whose local player is piloting the drone. Every gameplay
+        /// input gate reads this instead of saving input state: StopManualControl clears it on
+        /// every teardown path, so there is no state to restore.
+        /// </summary>
+        internal static bool IsLocalInputCaptured => _manualControlActive;
+
+        /// <summary>
+        /// The capture covers the live local player only. Remote copies keep their owner's
+        /// input, and a pilot who just died still needs Interact to switch the spectate target in
+        /// the frame before the pilot tick tears the link down.
+        /// </summary>
+        internal static bool IsLocalInputCapturedFor(PlayerControllerB player)
+        {
+            return _manualControlActive && LocalPlayerCheck.IsLocal(player) && !player.isPlayerDead;
+        }
+
+        // Vanilla's input handlers never read disableMoveInput, so the pilot keys' shared
+        // defaults (Space, Ctrl, E, LMB) also drove the parked body. Priority.First refuses the
+        // press before any other prefix, so later ones that honour __runOriginal see it. HarmonyX
+        // still runs every prefix after one returns false, which is why this mod's own prefixes
+        // with side effects on these handlers check IsLocalInputCapturedFor themselves.
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.Jump_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreJumpWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.Crouch_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreCrouchInputWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.PerformEmote))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreEmoteWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.Interact_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreInteractWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.ActivateItem_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreActivateItemWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.ItemSecondaryUse_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreItemSecondaryUseWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.ItemTertiaryUse_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreItemTertiaryUseWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.Discard_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreDiscardWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.InspectItem_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreInspectItemWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.ScrollMouse_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreScrollMouseWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.UseUtilitySlot_performed))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool PreUseUtilitySlotWhilePiloting(PlayerControllerB __instance)
+        {
+            return !IsLocalInputCapturedFor(__instance);
         }
 
         private static void TryStartManualControl(PlayerControllerB player)
@@ -55,7 +163,11 @@ namespace Y4NGZUpgrades.Patches
 
         private static void TickManualControl(PlayerControllerB player)
         {
-            if (Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.DronePilotExit))
+            // #782: Exit and Tablet Back share the Backspace default. While the tablet is out, its
+            // pilot branch (FieldTabletScreenRuntime.HandleTabletInputs) is the one Exit read, so
+            // a press acts once whichever Update postfix runs first.
+            if (!FieldOperationsTabletPatch.IsTabletActive
+                && Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.DronePilotExit))
             {
                 StopManualControl(resumeDrone: true, notifyOwner: false);
                 return;
@@ -75,11 +187,16 @@ namespace Y4NGZUpgrades.Patches
 
             ApplyManualPlayerPresentation(player);
             SuppressManualPlayerPhysicalControls(player);
-            UpdateManualLook();
-            UpdateManualDroneMovement(player);
+            // #782: the boot screen hides the feed, so nothing may steer, fire or lift under it;
+            // the drone still takes its zero-input step so it holds its hover. Exit stays live above.
+            bool booting = IsManualDroneBooting;
+            if (!booting)
+                UpdateManualLook();
+            UpdateManualDroneMovement(player, acceptInput: !booting);
             UpdateManualCameraTransform();
             UpdateManualHud();
-            HandleManualDroneActions(player);
+            if (!booting)
+                HandleManualDroneActions(player);
 
             if (Time.time >= _manualNextPoseSyncAt)
             {
@@ -249,6 +366,11 @@ namespace Y4NGZUpgrades.Patches
             player.disableLookInput = true;
             player.disableInteract = true;
             player.externalForceAutoFade = Vector3.zero;
+            // #782: vanilla polls Sprint in Update (no Sprint_performed to prefix), and with
+            // toggleSprint a press flips inputHoldingSprint even while move input is disabled.
+            // This runs after vanilla Update, so a toggle never survives a piloted frame.
+            player.isSprinting = false;
+            player.inputHoldingSprint = false;
             try
             {
                 if (player.isCrouching)
@@ -336,22 +458,34 @@ namespace Y4NGZUpgrades.Patches
                 return;
             }
 
+            // #782: a player who died mid-link keeps vanilla's death presentation: KillPlayer's
+            // DisablePlayerModel turned every SkinnedMeshRenderer off, and Update's camera-disable
+            // branch set the body's shadow to On. Layers, the other shadow modes and non-skinned
+            // renderers are this link's own overrides, so they are restored either way; left
+            // alone they would outlive the revive.
+            bool dead = player.isPlayerDead;
             for (int i = 0; i < ManualRendererStates.Count; i++)
             {
                 RendererPresentationState state = ManualRendererStates[i];
-                if (state.Renderer == null)
+                Renderer renderer = state.Renderer;
+                if (renderer == null)
                     continue;
 
-                state.Renderer.enabled = state.Enabled;
-                state.Renderer.shadowCastingMode = state.ShadowCastingMode;
-                state.Renderer.gameObject.layer = state.Layer;
+                if (!dead || !(renderer is SkinnedMeshRenderer))
+                    renderer.enabled = state.Enabled;
+                if (!dead || renderer != player.thisPlayerModel)
+                    renderer.shadowCastingMode = state.ShadowCastingMode;
+                renderer.gameObject.layer = state.Layer;
             }
             ManualRendererStates.Clear();
 
-            SetSkinnedRenderer(player.thisPlayerModel, _restoreBodyModelEnabled, _restoreBodyShadowMode);
-            SetSkinnedRenderer(player.thisPlayerModelLOD1, _restoreBodyModelLod1Enabled, _restoreBodyLod1ShadowMode);
-            SetSkinnedRenderer(player.thisPlayerModelLOD2, _restoreBodyModelLod2Enabled, _restoreBodyLod2ShadowMode);
-            SetSkinnedRenderer(player.thisPlayerModelArms, _restoreBodyModelArmsEnabled, UnityEngine.Rendering.ShadowCastingMode.Off);
+            if (!dead)
+            {
+                SetSkinnedRenderer(player.thisPlayerModel, _restoreBodyModelEnabled, _restoreBodyShadowMode);
+                SetSkinnedRenderer(player.thisPlayerModelLOD1, _restoreBodyModelLod1Enabled, _restoreBodyLod1ShadowMode);
+                SetSkinnedRenderer(player.thisPlayerModelLOD2, _restoreBodyModelLod2Enabled, _restoreBodyLod2ShadowMode);
+                SetSkinnedRenderer(player.thisPlayerModelArms, _restoreBodyModelArmsEnabled, UnityEngine.Rendering.ShadowCastingMode.Off);
+            }
             player.localArmsMatchCamera = _restoreLocalArmsMatchCamera;
 
             if (player.playerBodyAnimator != null)
@@ -525,26 +659,49 @@ namespace Y4NGZUpgrades.Patches
             _droneForwardExtent = -1f;
             _carryAnchorCacheRoot = null;
             _carryAnchorCache = null;
+            _gunMuzzleCacheRoot = null;
+            _gunMuzzleCache = null;
+            _gunMuzzleControllerCache = null;
         }
 
+        /// <summary>
+        /// #782: the drone turns at vanilla's rate for the player's own Look Sensitivity and Invert
+        /// Y settings (PlayerControllerB.PlayerLookInput). Vanilla's flipCamera negation of x is
+        /// deliberately not copied: it compensates for HUDManager mirroring the player screen, and
+        /// the drone camera renders straight to the display, unmirrored.
+        /// </summary>
         private static void UpdateManualLook()
         {
             Vector2 delta = Gui.UpgradeInput.ReadVanillaVector2("Look");
-            _manualYaw += delta.x * MANUAL_MOUSE_SENSITIVITY;
-            _manualPitch = Mathf.Clamp(_manualPitch - delta.y * MANUAL_MOUSE_SENSITIVITY, -38f, 42f);
+            IngamePlayerSettings.Settings settings = IngamePlayerSettings.Instance?.settings;
+            int sensitivity = settings != null ? settings.lookSensitivity : VANILLA_DEFAULT_LOOK_SENSITIVITY;
+            delta *= VANILLA_LOOK_INPUT_SCALE * sensitivity;
+            if (settings != null && settings.invertYAxis)
+                delta.y = -delta.y;
+
+            _manualYaw += delta.x;
+            _manualPitch = Mathf.Clamp(_manualPitch - delta.y, -38f, 42f);
         }
 
-        private static void UpdateManualDroneMovement(PlayerControllerB player)
+        /// <summary>
+        /// Moves the drone by the pilot's input, then clamps it to the hover band and the ship.
+        /// With <paramref name="acceptInput"/> false (the boot screen) the input is zero, so only
+        /// the clamp, the heading settle and the carried items run.
+        /// </summary>
+        private static void UpdateManualDroneMovement(PlayerControllerB player, bool acceptInput)
         {
             if (_droneVisual == null || Time.time < _manualPickupLockedUntil)
                 return;
 
-            Vector2 move = Gui.UpgradeInput.ReadVanillaVector2("Move");
+            Vector2 move = acceptInput ? Gui.UpgradeInput.ReadVanillaVector2("Move") : Vector2.zero;
             float x = move.x;
             float z = move.y;
             float y = 0f;
-            if (Gui.UpgradeInput.IsPressed(Gui.Plugin.Keybinds?.DronePilotAscend)) y += 1f;
-            if (Gui.UpgradeInput.IsPressed(Gui.Plugin.Keybinds?.DronePilotDescend)) y -= 1f;
+            if (acceptInput)
+            {
+                if (Gui.UpgradeInput.IsPressed(Gui.Plugin.Keybinds?.DronePilotAscend)) y += 1f;
+                if (Gui.UpgradeInput.IsPressed(Gui.Plugin.Keybinds?.DronePilotDescend)) y -= 1f;
+            }
 
             Quaternion yawRotation = Quaternion.Euler(0f, _manualYaw, 0f);
             Vector3 horizontal = yawRotation * new Vector3(x, 0f, z);
@@ -669,222 +826,88 @@ namespace Y4NGZUpgrades.Patches
             return measured ? Mathf.Clamp(furthest + MANUAL_CAMERA_CLEARANCE, 0.68f, 1.75f) : 0.62f;
         }
 
-        private static void CreateManualHud()
+        // #782: how long a host-side flame refusal (owner, unavailable) stays on the HUD's flame cue.
+        private const float MANUAL_FLAME_REFUSAL_SECONDS = 1.5f;
+
+        private enum ManualFlameStatus
         {
-            DestroyManualHud();
-
-            _manualHudRoot = new GameObject("Y4NGZ_CourierDroneManualHUD");
-            Canvas canvas = _manualHudRoot.AddComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 32000;
-            CanvasScaler scaler = _manualHudRoot.AddComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1920f, 1080f);
-            scaler.matchWidthOrHeight = 0.5f;
-            _manualHudRoot.AddComponent<GraphicRaycaster>();
-
-            Font font = Resources.GetBuiltinResource<Font>("Arial.ttf");
-            _manualHudStatusText = CreateManualHudText("Status", _manualHudRoot.transform, font, new Vector2(24f, -24f), new Vector2(0f, 1f), TextAnchor.UpperLeft, 24, new Color(0.73f, 1f, 0.96f, 0.96f));
-            _manualHudCargoText = CreateManualHudText("Cargo", _manualHudRoot.transform, font, new Vector2(-24f, -24f), new Vector2(1f, 1f), TextAnchor.UpperRight, 22, new Color(0.92f, 0.98f, 1f, 0.94f));
-            _manualHudTelemetryText = CreateManualHudText("Telemetry", _manualHudRoot.transform, font, new Vector2(24f, 24f), new Vector2(0f, 0f), TextAnchor.LowerLeft, 20, new Color(0.72f, 0.95f, 1f, 0.88f));
-            _manualHudControlsText = CreateManualHudText("Controls", _manualHudRoot.transform, font, new Vector2(0f, 30f), new Vector2(0.5f, 0f), TextAnchor.LowerCenter, 19, new Color(0.92f, 0.98f, 1f, 0.78f));
-            _manualHudControlsText.text = BuildManualControlLegend();
-            // The status line never changes while the link is up, so it is written once (F-DRONE-9).
-            _manualHudStatusText.text = "COURIER DRONE LINK\nREMOTE LINK ACTIVE";
-
-            CreateManualHudImage("ReticleH", _manualHudRoot.transform, new Vector2(0f, 0f), new Vector2(0.5f, 0.5f), new Vector2(74f, 2f), new Color(0.2f, 1f, 0.92f, 0.72f));
-            CreateManualHudImage("ReticleV", _manualHudRoot.transform, new Vector2(0f, 0f), new Vector2(0.5f, 0.5f), new Vector2(2f, 74f), new Color(0.2f, 1f, 0.92f, 0.72f));
-            CreateManualHudImage("ReticleCore", _manualHudRoot.transform, new Vector2(0f, 0f), new Vector2(0.5f, 0.5f), new Vector2(8f, 8f), new Color(1f, 1f, 1f, 0.88f));
-
-            CreateManualHudImage("TopBand", _manualHudRoot.transform, new Vector2(0f, 0f), new Vector2(0.5f, 1f), new Vector2(1920f, 4f), new Color(0.13f, 0.95f, 0.85f, 0.55f));
-            CreateManualHudImage("BottomBand", _manualHudRoot.transform, new Vector2(0f, 0f), new Vector2(0.5f, 0f), new Vector2(1920f, 4f), new Color(0.13f, 0.95f, 0.85f, 0.55f));
-            CreateManualHudImage("LeftTick", _manualHudRoot.transform, new Vector2(42f, 0f), new Vector2(0f, 0.5f), new Vector2(3f, 220f), new Color(0.13f, 0.95f, 0.85f, 0.35f));
-            CreateManualHudImage("RightTick", _manualHudRoot.transform, new Vector2(-42f, 0f), new Vector2(1f, 0.5f), new Vector2(3f, 220f), new Color(0.13f, 0.95f, 0.85f, 0.35f));
-
-            CreateManualStartupOverlay(font);
-            UpdateManualHud();
+            None,
+            NeedsRank,
+            NotOwner,
+            Unavailable,
+            // Host or solo: the real cooldown, in tenths of a second.
+            Cooldown,
+            // Client: the host sends no reply, so this estimate (whole seconds) is all there is.
+            Recharging
         }
 
-        private static Text CreateManualHudText(string name, Transform parent, Font font, Vector2 anchoredPosition, Vector2 anchor, TextAnchor alignment, int size, Color color)
+        private static ManualFlameStatus _manualFlameRefusal;
+        private static float _manualFlameRefusalUntil;
+        private static float _manualFlameEstimatedReadyAt;
+
+        private static ManualFlameStatus ResolveManualFlameStatus(out int value)
         {
-            GameObject textObject = new GameObject("DroneHUD_" + name);
-            textObject.transform.SetParent(parent, worldPositionStays: false);
-            Text text = textObject.AddComponent<Text>();
-            text.font = font;
-            text.fontSize = size;
-            text.alignment = alignment;
-            text.color = color;
-            text.horizontalOverflow = HorizontalWrapMode.Overflow;
-            text.verticalOverflow = VerticalWrapMode.Overflow;
-            text.raycastTarget = false;
+            value = 0;
+            if (CourierDroneUpgrade.GetTier() < 3)
+                return ManualFlameStatus.NeedsRank;
 
-            RectTransform rect = text.GetComponent<RectTransform>();
-            rect.anchorMin = anchor;
-            rect.anchorMax = anchor;
-            rect.pivot = anchor;
-            rect.anchoredPosition = anchoredPosition;
-            rect.sizeDelta = new Vector2(680f, 128f);
-            return text;
-        }
+            float now = Time.time;
+            if (now < _manualFlameRefusalUntil)
+                return _manualFlameRefusal;
 
-        private static Image CreateManualHudImage(string name, Transform parent, Vector2 anchoredPosition, Vector2 anchor, Vector2 size, Color color)
-        {
-            GameObject imageObject = new GameObject("DroneHUD_" + name);
-            imageObject.transform.SetParent(parent, worldPositionStays: false);
-            Image image = imageObject.AddComponent<Image>();
-            image.color = color;
-            image.raycastTarget = false;
-            RectTransform rect = image.GetComponent<RectTransform>();
-            rect.anchorMin = anchor;
-            rect.anchorMax = anchor;
-            rect.pivot = new Vector2(0.5f, 0.5f);
-            rect.anchoredPosition = anchoredPosition;
-            rect.sizeDelta = size;
-            return image;
-        }
+            if (IsManualFireHandledLocally())
+            {
+                if (now >= _nextFlameAt)
+                    return ManualFlameStatus.None;
+                value = Mathf.CeilToInt((_nextFlameAt - now) * 10f);
+                return ManualFlameStatus.Cooldown;
+            }
 
-        private static void CreateManualStartupOverlay(Font font)
-        {
-            if (_manualHudRoot == null)
-                return;
-
-            _manualHudStartupRoot = new GameObject("DroneHUD_StartupOverlay");
-            _manualHudStartupRoot.transform.SetParent(_manualHudRoot.transform, worldPositionStays: false);
-            RectTransform rootRect = _manualHudStartupRoot.AddComponent<RectTransform>();
-            rootRect.anchorMin = Vector2.zero;
-            rootRect.anchorMax = Vector2.one;
-            rootRect.offsetMin = Vector2.zero;
-            rootRect.offsetMax = Vector2.zero;
-
-            Image background = _manualHudStartupRoot.AddComponent<Image>();
-            background.color = new Color(0.005f, 0.035f, 0.04f, 0.94f);
-            background.raycastTarget = false;
-
-            CreateManualHudImage("StartupFrameTop", _manualHudStartupRoot.transform, new Vector2(0f, 92f), new Vector2(0.5f, 0.5f), new Vector2(700f, 3f), new Color(0.12f, 1f, 0.92f, 0.62f));
-            CreateManualHudImage("StartupFrameBottom", _manualHudStartupRoot.transform, new Vector2(0f, -92f), new Vector2(0.5f, 0.5f), new Vector2(700f, 3f), new Color(0.12f, 1f, 0.92f, 0.62f));
-            CreateManualHudImage("StartupBarBack", _manualHudStartupRoot.transform, new Vector2(0f, -54f), new Vector2(0.5f, 0.5f), new Vector2(620f, 12f), new Color(0.06f, 0.28f, 0.29f, 0.90f));
-            _manualHudStartupProgressImage = CreateManualHudImage("StartupBarFill", _manualHudStartupRoot.transform, new Vector2(-310f, -54f), new Vector2(0.5f, 0.5f), new Vector2(0f, 8f), new Color(0.16f, 1f, 0.88f, 0.96f));
-            RectTransform progressRect = _manualHudStartupProgressImage.GetComponent<RectTransform>();
-            progressRect.pivot = new Vector2(0f, 0.5f);
-
-            _manualHudStartupText = CreateManualHudText("StartupText", _manualHudStartupRoot.transform, font, new Vector2(0f, 18f), new Vector2(0.5f, 0.5f), TextAnchor.MiddleCenter, 40, new Color(0.76f, 1f, 0.96f, 0.98f));
-            RectTransform textRect = _manualHudStartupText.GetComponent<RectTransform>();
-            textRect.sizeDelta = new Vector2(900f, 150f);
-            _manualHudStartupRoot.SetActive(false);
+            if (now >= _manualFlameEstimatedReadyAt)
+                return ManualFlameStatus.None;
+            value = Mathf.CeilToInt(_manualFlameEstimatedReadyAt - now);
+            return ManualFlameStatus.Recharging;
         }
 
         /// <summary>
-        /// F-DRONE-9: this runs every frame while piloting and used to build three interpolated
-        /// strings each time. The status line is constant, and the other two only change when the
-        /// underlying numbers do, so they are rebuilt on change and reused otherwise.
+        /// Where the pilot's flame is decided: here on the host or in solo, by the host for a client.
         /// </summary>
-        private static void UpdateManualHud()
+        private static bool IsManualFireHandledLocally()
         {
-            if (_manualHudRoot == null)
+            NetworkManager network = NetworkManager.Singleton;
+            return network == null || !network.IsClient || network.IsServer;
+        }
+
+        /// <summary>
+        /// HandleManualFireRequest logs the refusal reason ([Y4NGZ.Drone] manual-flame refused) but only
+        /// returns false, so the HUD status is read back from the state it checked. A refusal by the
+        /// cooldown alone needs nothing: the countdown is already shown.
+        /// </summary>
+        private static void NoteManualFlameRefused(int playerId)
+        {
+            if (playerId != _ownerPlayerId)
+                _manualFlameRefusal = ManualFlameStatus.NotOwner;
+            else if (GetManualCombatBlockReason() != null)
+                _manualFlameRefusal = ManualFlameStatus.Unavailable;
+            else
                 return;
 
-            float cargoPounds = GetCarriedCargoWeightPounds();
-            int cargoPoundsTenths = Mathf.RoundToInt(cargoPounds * 10f);
-            int health = Mathf.Clamp(_droneHealth, 0, DRONE_MAX_HEALTH);
-            if (_manualHudCargoText != null
-                && (_manualHudCargoCache == null
-                    || cargoPoundsTenths != _manualHudCargoPoundsTenths
-                    || CarriedItems.Count != _manualHudCargoCount
-                    || health != _manualHudHealth))
-            {
-                _manualHudCargoPoundsTenths = cargoPoundsTenths;
-                _manualHudCargoCount = CarriedItems.Count;
-                _manualHudHealth = health;
-                _manualHudCargoCache = $"CARGO {FormatCargoWeight(cargoPounds)} ({CarriedItems.Count})\nHP {health}/{DRONE_MAX_HEALTH}";
-                _manualHudCargoText.text = _manualHudCargoCache;
-            }
-
-            float altitude = _droneVisual != null
-                ? Mathf.Max(0f, _droneVisual.transform.position.y - _droneGroundPosition.y)
-                : 0f;
-            int altitudeTenths = Mathf.RoundToInt(altitude * 10f);
-            int insideFlag = _droneIsInside ? 1 : 0;
-            if (_manualHudTelemetryText != null
-                && (_manualHudTelemetryCache == null
-                    || altitudeTenths != _manualHudAltitudeTenths
-                    || insideFlag != _manualHudInsideFlag))
-            {
-                _manualHudAltitudeTenths = altitudeTenths;
-                _manualHudInsideFlag = insideFlag;
-                _manualHudTelemetryCache = $"ALT {altitude:0.0}m\nMODE {(_droneIsInside ? "INTERIOR" : "EXTERIOR")}";
-                _manualHudTelemetryText.text = _manualHudTelemetryCache;
-            }
-
-            UpdateManualStartupOverlay();
+            _manualFlameRefusalUntil = Time.time + MANUAL_FLAME_REFUSAL_SECONDS;
         }
 
-        private static void ResetManualHudTextCache()
+        /// <summary>
+        /// A client's request gets no reply, so the HUD estimates the host's cooldown from this
+        /// machine's Flame Cooldown setting. A press during a running estimate was most likely
+        /// refused by the host, so it does not restart the estimate; it is still sent.
+        /// </summary>
+        private static void NoteManualFlameRequestSent()
         {
-            _manualHudCargoCache = null;
-            _manualHudTelemetryCache = null;
-            _manualHudCargoCount = int.MinValue;
-            _manualHudCargoPoundsTenths = int.MinValue;
-            _manualHudHealth = int.MinValue;
-            _manualHudAltitudeTenths = int.MinValue;
-            _manualHudInsideFlag = int.MinValue;
+            if (Time.time >= _manualFlameEstimatedReadyAt)
+                _manualFlameEstimatedReadyAt = Time.time + Plugin.GetDroneFlameCooldownSeconds();
         }
 
-        private static string BuildManualControlLegend()
-        {
-            Gui.IngameKeybinds keybinds = Gui.Plugin.Keybinds;
-            string altitude = Gui.UpgradeInput.DisplayPair(
-                keybinds?.DronePilotAscend, "SPACE", keybinds?.DronePilotDescend, "CTRL");
-            string flame = Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotFlame, "LMB");
-            string grenade = Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotGrenade, "RMB");
-            string lift = Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotLift, "E");
-            string light = Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotLight, "F");
-            string exit = Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotExit, "ESC");
-            return $"VANILLA MOVE/LOOK   [{altitude}] ALT   [{flame}] FLAME   "
-                + $"[{grenade}] GRENADE   [{lift}] LIFT   [{light}] LIGHT   [{exit}] EXIT";
-        }
-
-        private static void UpdateManualStartupOverlay()
-        {
-            if (_manualHudStartupRoot == null)
-                return;
-
-            bool booting = _manualControlCameraActivated && Time.unscaledTime < _manualDroneStartupUntil;
-            if (_manualHudStartupRoot.activeSelf != booting)
-                _manualHudStartupRoot.SetActive(booting);
-            if (!booting)
-                return;
-
-            float remaining = Mathf.Max(0f, _manualDroneStartupUntil - Time.unscaledTime);
-            float progress = Mathf.Clamp01(1f - remaining / MANUAL_DRONE_BOOT_SCREEN_SECONDS);
-            if (_manualHudStartupProgressImage != null)
-            {
-                RectTransform rect = _manualHudStartupProgressImage.GetComponent<RectTransform>();
-                rect.sizeDelta = new Vector2(Mathf.Lerp(96f, 620f, progress), 8f);
-            }
-
-            if (_manualHudStartupText != null)
-            {
-                _manualHudStartupText.text = progress < 0.58f
-                    ? "COURIER DRONE\nLINK INITIALIZING"
-                    : "COURIER DRONE\nFEED SYNCING";
-            }
-        }
-
-        private static void DestroyManualHud()
-        {
-            if (_manualHudRoot == null)
-                return;
-
-            UnityEngine.Object.Destroy(_manualHudRoot);
-            _manualHudRoot = null;
-            _manualHudStatusText = null;
-            _manualHudCargoText = null;
-            _manualHudTelemetryText = null;
-            _manualHudControlsText = null;
-            _manualHudStartupRoot = null;
-            _manualHudStartupText = null;
-            _manualHudStartupProgressImage = null;
-            ResetManualHudTextCache();
-        }
+        // The 1 s boot screen is up: it covers the feed, and the pilot tick reads no input under it.
+        private static bool IsManualDroneBooting =>
+            _manualControlCameraActivated && Time.unscaledTime < _manualDroneStartupUntil;
     }
 }

@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using UnityEngine;
 using Y4NGZUpgrades;
 using Y4NGZUpgrades.Upgrades;
 
@@ -9,41 +8,10 @@ namespace Y4NGZUpgrades.Gui
     {
         internal static readonly CurrencyManager Instance = new CurrencyManager();
 
-        // Deliberately asymmetric: the getter reports the SPENDABLE balance (banked minus
-        // outstanding reservations) so affordability reads the same number the spend subtracts
-        // from, while the setter writes the BANKED total. Never read-modify-write this property
-        // (`CurrencyAmount -= n`) - during an open reservation that would erase the reserved
-        // tokens. Spend through TrySpend; set an absolute banked value through
-        // SetCurrencyAmount/ProgressionApi.SetUpgradeCurrency. #213.
-        public int CurrencyAmount
-        {
-            get => ProgressionApi.AvailableTokens;
-            set => ProgressionApi.SetUpgradeCurrency(value);
-        }
-
-        public int TokensAmount
-        {
-            get => CurrencyAmount;
-            set => CurrencyAmount = value;
-        }
-
-        public int TokenAmount
-        {
-            get => CurrencyAmount;
-            set => CurrencyAmount = value;
-        }
-
-        public int MarksAmount
-        {
-            get => CurrencyAmount;
-            set => CurrencyAmount = value;
-        }
-
-        public int BxpAmount
-        {
-            get => CurrencyAmount;
-            set => CurrencyAmount = value;
-        }
+        // The SPENDABLE balance (banked minus outstanding reservations), so affordability reads
+        // the same number TrySpend subtracts from. Spend through TrySpend; set an absolute banked
+        // value through ProgressionApi.SetUpgradeCurrency.
+        public int CurrencyAmount => ProgressionApi.AvailableTokens;
 
         /// <summary>
         /// Spends against the same spendable balance the affordability check reads, and subtracts
@@ -58,27 +26,6 @@ namespace Y4NGZUpgrades.Gui
 
             ProgressionApi.AddTokens(-amount);
             return true;
-        }
-
-        public void SetCurrencyAmount(int amount) => CurrencyAmount = amount;
-        public void SetTokensAmount(int amount) => CurrencyAmount = amount;
-        public void SetTokenAmount(int amount) => CurrencyAmount = amount;
-        public void SetMarksAmount(int amount) => CurrencyAmount = amount;
-        public void SetBxpAmount(int amount) => CurrencyAmount = amount;
-
-        public int GetCurrencyAmountFromCredits(int credits)
-        {
-            return Mathf.Max(0, credits);
-        }
-
-        // No networking exists for token transfers yet, so the request is
-        // refused outright. Granting the amount locally would either mint
-        // tokens or silently no-op depending on the caller.
-        public bool RequestPlayerTokenTrade(ulong targetId, int tokenAmount)
-        {
-            Y4NGZUpgrades.Interactive.Plugin.Log?.LogWarning(
-                $"[Y4NGZ Trade] Refused transfer of {tokenAmount} token(s) to {targetId}: trade sync is not available yet.");
-            return false;
         }
     }
 

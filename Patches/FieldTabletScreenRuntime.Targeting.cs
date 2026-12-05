@@ -2,20 +2,22 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using GameNetcodeStuff;
-using TMPro;
 using UnityEngine;
-using UnityEngine.InputSystem;
-using UnityEngine.Rendering;
-using UnityEngine.UI;
-using Y4NGZUpgrades.Upgrades;
 
 namespace Y4NGZUpgrades.Patches
 {
     internal static partial class FieldTabletScreenRuntime
     {
-        private static bool TryFindHackableTarget(PlayerControllerB player, out TabletHackTarget target)
+        // The name-walk fallback reads components into this buffer, so a miss allocates nothing.
+        private static readonly List<Component> TargetComponentBuffer = new List<Component>(8);
+
+        // The aim scanner: the nearest actionable thing on the crosshair ray, in front of the first
+        // opaque surface. RefreshAimScan calls this every TargetScanInterval (0.1 s), or every frame
+        // while a hold or splice channels.
+        private static bool TryFindAimTarget(PlayerControllerB player, out FieldTabletTargetKind kind, out Component component)
         {
-            target = default;
+            kind = FieldTabletTargetKind.None;
+            component = null;
             Camera camera = player != null ? player.gameplayCamera : null;
             if (camera == null)
                 camera = Camera.main;
@@ -26,26 +28,29 @@ namespace Y4NGZUpgrades.Patches
 
             // F-TABLET-8: the trigger-inclusive sweep below walks past anything that does not
             // resolve to a target kind, and a wall collider resolves to nothing - so without an
-            // occlusion pass first the mainframe, cameras, doors and the stash could all be
-            // spliced through solid geometry at the full ScanRange. Take the opaque distance from
-            // the room mask and accept only hits in front of it.
-            float opaqueDistance = ScanRange;
+            // occlusion pass first every target could be reached through solid geometry at the
+            // full aim range. Take the opaque distance from the room mask and accept only hits in
+            // front of it.
+            float range = FieldTabletDeviceRule.AimRange;
+            float opaqueDistance = range;
             int roomMask = StartOfRound.Instance != null
                 ? StartOfRound.Instance.collidersAndRoomMask
                 : Physics.DefaultRaycastLayers;
-            if (Physics.Raycast(ray, out RaycastHit opaqueHit, ScanRange, roomMask, QueryTriggerInteraction.Ignore))
+            if (Physics.Raycast(ray, out RaycastHit opaqueHit, range, roomMask, QueryTriggerInteraction.Ignore))
                 opaqueDistance = opaqueHit.distance + ScanOcclusionSkinDepth;
 
-            // #500: hits past opaqueDistance were always discarded, so the sweep stops there, into
-            // a reused buffer. A full buffer may have dropped a nearer hit, so that rare case falls
-            // back to the allocating sweep over the same range to keep nearest-first exact.
-            float sweepRange = Mathf.Min(ScanRange, opaqueDistance);
+            // #500: hits past opaqueDistance are discarded, so clip the sweep to that range.
+            // RaycastNonAlloc returns hits unordered, so a full buffer may omit nearer hits: there
+            // is no cap, the buffer doubles and the ray recasts until it is not full. The buffer only
+            // grows and is kept for later scans, so steady-state scans allocate nothing.
+            float sweepRange = Mathf.Min(range, opaqueDistance);
             RaycastHit[] hits = TargetScanHits;
             int count = Physics.RaycastNonAlloc(ray, hits, sweepRange, ~0, QueryTriggerInteraction.Collide);
-            if (count >= hits.Length)
+            while (count >= hits.Length)
             {
-                hits = Physics.RaycastAll(ray, sweepRange, ~0, QueryTriggerInteraction.Collide);
-                count = hits != null ? hits.Length : 0;
+                hits = new RaycastHit[hits.Length * 2];
+                TargetScanHits = hits;
+                count = Physics.RaycastNonAlloc(ray, hits, sweepRange, ~0, QueryTriggerInteraction.Collide);
             }
             if (count <= 0)
                 return false;
@@ -64,7 +69,7 @@ namespace Y4NGZUpgrades.Patches
                 if (hitTransform != null && IsFieldTabletTransform(hitTransform))
                     continue;
 
-                if (TryResolveTarget(collider, hits[i].distance, out target))
+                if (TryResolveTarget(collider, out kind, out component))
                     return true;
             }
 
@@ -82,51 +87,65 @@ namespace Y4NGZUpgrades.Patches
             return named;
         }
 
-        private static bool TryResolveTarget(Collider collider, float distance, out TabletHackTarget target)
+        // Turret, landmine, spike trap, big door, then the Company targets. Never a DoorLock, an
+        // enemy or scrap (F-TABLET-3: a scrap kind once lit every item in the level and spliced
+        // into nothing; the drone's pickup designation is the separate CourierDroneCommand
+        // pointer). A hit that is not a target leaves the sweep to the next hit.
+        private static bool TryResolveTarget(Collider collider, out FieldTabletTargetKind kind, out Component component)
         {
-            target = default;
+            kind = FieldTabletTargetKind.None;
+            component = null;
             if (collider == null)
                 return false;
 
-            Component component = FindCompanyComponent(collider, MainframeTypeName, "MainframeSupport");
-            if (component != null)
-                return BuildTarget(TabletHackTargetKind.Mainframe, component, "MAINFRAME", distance, out target);
+            Turret turret = collider.GetComponentInParent<Turret>();
+            if (turret != null)
+                return !PortalSentryBridge.IsSentry(turret) && Resolved(FieldTabletTargetKind.Turret, turret, out kind, out component);
 
-            component = FindCompanyComponent(collider, CompanyStashTypeName, "CompanyStashController");
-            if (component != null)
-                return BuildTarget(TabletHackTargetKind.CompanyStash, component, ResolveDisplayName(component, "COMPANY STASH"), distance, out target);
+            Landmine mine = collider.GetComponentInParent<Landmine>();
+            if (mine != null)
+                return !mine.hasExploded && Resolved(FieldTabletTargetKind.Landmine, mine, out kind, out component);
+
+            SpikeRoofTrap spikes = collider.GetComponentInParent<SpikeRoofTrap>();
+            if (spikes != null)
+                return Resolved(FieldTabletTargetKind.SpikeTrap, spikes, out kind, out component);
+
+            // Turrets, landmines and spike traps carry a TerminalAccessibleObject of their own;
+            // only a big door's is a door target.
+            TerminalAccessibleObject door = collider.GetComponentInParent<TerminalAccessibleObject>();
+            if (door != null && door.isBigDoor)
+                return Resolved(FieldTabletTargetKind.BigDoor, door, out kind, out component);
+
+            Component company = FindCompanyComponent(collider, MainframeTypeName, "MainframeSupport");
+            if (company != null)
+                return Resolved(FieldTabletTargetKind.Mainframe, company, out kind, out component);
 
             // Camera targets need LethalCCTV: without it the host refuses every shutdown, so a
             // camera is not a target at all (and does not fall through to another kind).
             bool cctv = IsCompanyPresent();
-            component = FindCompanyComponent(collider, CctvCameraTypeName, "CCTVCamera");
-            if (component != null)
-                return cctv && BuildTarget(TabletHackTargetKind.CctvCamera, component, ResolveDisplayName(component, "CCTV CAMERA"), distance, out target);
-
-            // F-TABLET-12: Field Mechanic level 2 is what buys keyless doors. The turret branch was
-            // already gated on CanHackTurrets (tier 3); the door branch was not gated at all, which
-            // handed the level-2 ability to anyone with level 1 plus this tablet.
-            DoorLock door = collider.GetComponentInParent<DoorLock>();
-            if (door != null && door.isLocked && TurretHackerUpgrade.CanHackDoors())
-                return BuildTarget(TabletHackTargetKind.LockedDoor, door, "LOCKED DOOR", distance, out target);
-
-            Turret turret = collider.GetComponentInParent<Turret>();
-            if (turret != null && TurretHackerUpgrade.CanHackTurrets())
-                return BuildTarget(TabletHackTargetKind.Turret, turret, "TURRET", distance, out target);
+            company = FindCompanyComponent(collider, CctvCameraTypeName, "CCTVCamera");
+            if (company != null)
+                return cctv && Resolved(FieldTabletTargetKind.Camera, company, out kind, out component);
 
             ScanNodeProperties scan = collider.GetComponentInParent<ScanNodeProperties>();
             if (scan != null)
             {
-                string scanText = (scan.headerText ?? string.Empty) + " " + (scan.subText ?? string.Empty);
-                if (Contains(scanText, "mainframe"))
-                    return BuildTarget(TabletHackTargetKind.Mainframe, scan, "MAINFRAME", distance, out target);
-                if (Contains(scanText, "camera") || Contains(scanText, "cctv"))
-                    return cctv && BuildTarget(TabletHackTargetKind.CctvCamera, scan, "CCTV CAMERA", distance, out target);
-                if ((Contains(scanText, "locked") || Contains(scanText, "door")) && TurretHackerUpgrade.CanHackDoors())
-                    return BuildTarget(TabletHackTargetKind.LockedDoor, scan, "LOCKED DOOR", distance, out target);
+                if (Contains(scan.headerText, "mainframe") || Contains(scan.subText, "mainframe"))
+                    return Resolved(FieldTabletTargetKind.Mainframe, scan, out kind, out component);
+                if (Contains(scan.headerText, "camera") || Contains(scan.subText, "camera")
+                    || Contains(scan.headerText, "cctv") || Contains(scan.subText, "cctv"))
+                    return cctv && Resolved(FieldTabletTargetKind.Camera, scan, out kind, out component);
             }
 
             return false;
+        }
+
+        private static bool Resolved(FieldTabletTargetKind resolvedKind, Component resolvedComponent,
+            out FieldTabletTargetKind kind, out Component component)
+        {
+            kind = resolvedKind;
+            component = resolvedComponent;
+            return true;
         }
 
         private static Type ResolveTargetType(string fullName)
@@ -135,14 +154,13 @@ namespace Y4NGZUpgrades.Patches
                 return cached;
 
             // A miss is not cached permanently: the CCTV assembly may simply not be loaded yet.
-            //
-            // Review pass: but it must not be re-probed on every call either. ResolveType
-            // allocates a fresh Assembly[] through AppDomain.CurrentDomain.GetAssemblies() and
-            // then calls GetType on each one, and FindCompanyComponent runs three times per
-            // collider hit inside RefreshHackableTargetScan's TargetScanInterval (0.10 s) raycast
-            // loop. On a base install without LethalCCTV - where all three probes always miss, and
-            // the SCAN tab is still live for turrets and doors - that was three whole-AppDomain
-            // reflection sweeps per hit, ten times a second, for the entire tablet session.
+            // It must not be re-probed on every call either: ResolveType allocates a fresh
+            // Assembly[] through AppDomain.CurrentDomain.GetAssemblies() and calls GetType on each
+            // one, and FindCompanyComponent runs once per Company kind per collider hit inside the
+            // aim scanner's raycast loop: every TargetScanInterval (0.1 s), or every frame during
+            // a hold or splice. When the assembly behind a compat mainframe or CCTV camera is not
+            // loaded, its probe misses on every hit (the scan-node fallback can still find a
+            // mainframe), so the retry throttle bounds the whole-AppDomain reflection sweeps.
             float now = Time.unscaledTime;
             if (TargetTypeRetryAt.TryGetValue(fullName, out float retryAt) && now < retryAt)
                 return null;
@@ -162,25 +180,7 @@ namespace Y4NGZUpgrades.Patches
             return FindComponentByTypeName(collider, simpleName);
         }
 
-        private static bool BuildTarget(TabletHackTargetKind kind, Component component, string label, float distance, out TabletHackTarget target)
-        {
-            target = new TabletHackTarget
-            {
-                Kind = kind,
-                Component = component,
-                Root = component != null ? component.gameObject : null,
-                Label = string.IsNullOrWhiteSpace(label) ? FormatTargetKind(kind) : label,
-                Distance = distance
-            };
-
-            bool valid = target.IsValid;
-            if (valid && !_lastTargetWasValid)
-                _statusLine = "OBJECT DETECTED";
-            _lastTargetWasValid = valid;
-            return valid;
-        }
-
-        private static Component FindComponentByTypeName(Collider collider, params string[] fragments)
+        private static Component FindComponentByTypeName(Collider collider, string fragment)
         {
             if (collider == null)
                 return null;
@@ -188,21 +188,23 @@ namespace Y4NGZUpgrades.Patches
             Transform cursor = collider.transform;
             for (int depth = 0; cursor != null && depth < 8; depth++, cursor = cursor.parent)
             {
-                Component found = FindComponentOnTransform(cursor, fragments);
+                Component found = FindComponentOnTransform(cursor, fragment);
                 if (found != null)
                     return found;
             }
 
-            return FindComponentOnTransform(collider.transform.root, fragments);
+            return FindComponentOnTransform(collider.transform.root, fragment);
         }
 
-        private static Component FindComponentOnTransform(Transform transform, params string[] fragments)
+        private static Component FindComponentOnTransform(Transform transform, string fragment)
         {
             if (transform == null)
                 return null;
 
-            Component[] components = transform.GetComponents<Component>();
-            for (int i = 0; i < components.Length; i++)
+            List<Component> components = TargetComponentBuffer;
+            transform.GetComponents(components);
+            Component match = null;
+            for (int i = 0; i < components.Count; i++)
             {
                 Component component = components[i];
                 // F-TABLET-9: Transform is always element 0, and matching used to include
@@ -211,52 +213,38 @@ namespace Y4NGZUpgrades.Patches
                 if (component == null || component is Transform)
                     continue;
 
-                string text = component.GetType().FullName;
-                bool all = true;
-                for (int f = 0; f < fragments.Length; f++)
+                if (Contains(component.GetType().FullName, fragment))
                 {
-                    if (!Contains(text, fragments[f]))
-                    {
-                        all = false;
-                        break;
-                    }
+                    match = component;
+                    break;
                 }
-                if (all)
-                    return component;
             }
 
-            return null;
+            components.Clear();
+            return match;
         }
 
-        private static bool TryNotifyHackSuccess()
+        // A finished splice: today's success path per kind. True when the request was sent.
+        private static bool TryApplySplice(FieldTabletTargetKind kind, Component component)
         {
-            switch (_hackTarget.Kind)
+            switch (kind)
             {
-                case TabletHackTargetKind.Mainframe:
-                    return TryInvokeInstanceMethod(_hackTarget.Component, "MarkHackedServerRpc");
-                case TabletHackTargetKind.CctvCamera:
-                    return TryDisableCctvCamera(_hackTarget.Component);
-                case TabletHackTargetKind.LockedDoor:
-                    return TryUnlockDoor(_hackTarget.Component as DoorLock);
-                case TabletHackTargetKind.Turret:
-                    return TurretHackerPatch.TryHackFromTablet(
-                        _hackTarget.Component as Turret);
-                case TabletHackTargetKind.CompanyStash:
-                    return TryInvokeInstanceMethod(_hackTarget.Component, "UnlockFromRemoteHackServerRpc")
-                           || TryInvokeInstanceMethod(_hackTarget.Component, "UnlockServerRpc")
-                           || TryInvokeInstanceMethod(_hackTarget.Component, "MarkUnlockedServerRpc");
+                case FieldTabletTargetKind.Mainframe:
+                    return TryInvokeInstanceMethod(component, "MarkHackedServerRpc");
+                case FieldTabletTargetKind.Camera:
+                    return TryDisableCctvCamera(component);
                 default:
                     return false;
             }
         }
 
         /// <summary>
-        /// F-TABLET-2: routes the SCAN-tab camera splice through the same host path the MAINFRAME
-        /// CAMERAS list uses, so CctvCameraShutdownSync replicates the shutdown to the whole crew.
+        /// F-TABLET-2: routes the camera splice through the same host path the FACILITY cameras
+        /// list uses, so CctvCameraShutdownSync replicates the shutdown to the whole crew.
         /// It used to call MarkBroken/BreakCamera/DisableCamera - none of which exist on
         /// CCTVCamera any more - and then fall back to CctvSecurityDirector.OnCameraBroken, which
         /// is local security-director bookkeeping with no netcode: the camera kept running, kept
-        /// detecting everyone, and still read as online in the MAINFRAME list.
+        /// detecting everyone, and still read as online in the cameras list.
         /// </summary>
         private static bool TryDisableCctvCamera(Component component)
         {
@@ -269,38 +257,8 @@ namespace Y4NGZUpgrades.Patches
                 return false;
             }
 
-            // Marked before sending: on a host the request is handled, and answered, synchronously.
-            _spliceCameraRequestPending = true;
             FieldTabletMainframeNet.RequestCameraDisable(cameraId);
             return true;
-        }
-
-        /// <summary>
-        /// F-TABLET-1: DoorLock.UnlockDoorSyncWithServer() and DoorLock.UnlockDoor() both wrap
-        /// their entire body in `if (isLocked)`, so clearing isLocked first made the call a no-op:
-        /// no UnlockDoorServerRpc, no re-enabled InteractTrigger, no SFX - and the tablet still
-        /// printed ACCESS GRANTED. DoorLock is vanilla, so this needs no reflection, and
-        /// UnlockDoorServerRpc is RequireOwnership = false, so the client-initiated call replicates
-        /// once it is actually reached.
-        /// </summary>
-        private static bool TryUnlockDoor(DoorLock door)
-        {
-            // F-TABLET-12: re-checked here as well as at target resolution, so any future path into
-            // the unlock carries the Field Mechanic level-2 gate with it.
-            if (door == null || !door.isLocked || !TurretHackerUpgrade.CanHackDoors())
-                return false;
-
-            try
-            {
-                door.UnlockDoorSyncWithServer();
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogDebug("[Field Tablet] door unlock failed: " + ex.Message);
-                return false;
-            }
-
-            return !door.isLocked;
         }
 
         private static bool TryInvokeInstanceMethod(Component component, string methodName, params object[] preferredArgs)

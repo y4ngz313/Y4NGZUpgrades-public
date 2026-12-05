@@ -16,41 +16,25 @@ namespace Y4NGZUpgrades
         private static readonly Dictionary<ulong, int> RankXpByClientId =
             new Dictionary<ulong, int>();
 
-        private static bool _handlersRegistered;
+        // Stale-key buffer for the host-side snapshot prune; reused so the request path does not allocate.
+        private static readonly List<ulong> StaleClientIds = new List<ulong>();
 
-        internal static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            if (_handlersRegistered)
-                return;
-
-            NetworkManager network = NetworkManager.Singleton;
-            CustomMessagingManager messages = network?.CustomMessagingManager;
-            if (network == null || messages == null)
-                return;
-
-            try
+            CustomMessagingManager messages = network.CustomMessagingManager;
+            if (network.IsServer)
             {
-                if (network.IsServer)
-                {
-                    messages.RegisterNamedMessageHandler(MsgSetServer, OnSetRankServerRpc);
-                    messages.RegisterNamedMessageHandler(MsgRequestAllServer, OnRequestAllRanksServerRpc);
-                }
+                messages.RegisterNamedMessageHandler(MsgSetServer, OnSetRankServerRpc);
+                messages.RegisterNamedMessageHandler(MsgRequestAllServer, OnRequestAllRanksServerRpc);
+            }
 
-                messages.RegisterNamedMessageHandler(MsgSetClient, OnSetRankClientRpc);
-                messages.RegisterNamedMessageHandler(MsgSyncAllClient, OnSyncAllRanksClientRpc);
-                _handlersRegistered = true;
-            }
-            catch (Exception ex)
-            {
-                _handlersRegistered = false;
-                Plugin.Log?.LogWarning($"[ProgressionRankSync] handler registration failed: {ex.Message}");
-            }
+            messages.RegisterNamedMessageHandler(MsgSetClient, OnSetRankClientRpc);
+            messages.RegisterNamedMessageHandler(MsgSyncAllClient, OnSyncAllRanksClientRpc);
         }
 
         internal static void Clear()
         {
             RankXpByClientId.Clear();
-            UnregisterNetworkHandlers();
         }
 
         internal static void PublishLocalRank()
@@ -65,8 +49,6 @@ namespace Y4NGZUpgrades
 
         internal static void RequestAllRanksFromServer()
         {
-            RegisterNetworkHandlers();
-
             NetworkManager network = NetworkManager.Singleton;
             CustomMessagingManager messages = network?.CustomMessagingManager;
             if (network == null || messages == null || !network.IsClient)
@@ -104,7 +86,6 @@ namespace Y4NGZUpgrades
         {
             rankXp = RankCatalog.ClampXp(rankXp);
             RankXpByClientId[clientId] = rankXp;
-            RegisterNetworkHandlers();
 
             NetworkManager network = NetworkManager.Singleton;
             CustomMessagingManager messages = network?.CustomMessagingManager;
@@ -191,6 +172,19 @@ namespace Y4NGZUpgrades
 
             try
             {
+                // Rejoining players get a new client id, so drop entries for clients that left;
+                // otherwise the snapshot keeps every old id for the life of the lobby (#536).
+                IReadOnlyList<ulong> connected = network.ConnectedClientsIds;
+                foreach (ulong clientId in RankXpByClientId.Keys)
+                {
+                    if (!ContainsClientId(connected, clientId))
+                        StaleClientIds.Add(clientId);
+                }
+
+                for (int i = 0; i < StaleClientIds.Count; i++)
+                    RankXpByClientId.Remove(StaleClientIds[i]);
+                StaleClientIds.Clear();
+
                 int count = RankXpByClientId.Count;
                 using (FastBufferWriter writer = new FastBufferWriter(sizeof(short) + count * (sizeof(ulong) + sizeof(int)), Allocator.Temp))
                 {
@@ -232,33 +226,15 @@ namespace Y4NGZUpgrades
             }
         }
 
-        private static void UnregisterNetworkHandlers()
+        private static bool ContainsClientId(IReadOnlyList<ulong> clientIds, ulong clientId)
         {
-            if (!_handlersRegistered)
-                return;
-
-            NetworkManager network = NetworkManager.Singleton;
-            CustomMessagingManager messages = network?.CustomMessagingManager;
-            if (network != null && messages != null)
+            for (int i = 0; i < clientIds.Count; i++)
             {
-                try
-                {
-                    if (network.IsServer)
-                    {
-                        messages.UnregisterNamedMessageHandler(MsgSetServer);
-                        messages.UnregisterNamedMessageHandler(MsgRequestAllServer);
-                    }
-
-                    messages.UnregisterNamedMessageHandler(MsgSetClient);
-                    messages.UnregisterNamedMessageHandler(MsgSyncAllClient);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogWarning($"[ProgressionRankSync] handler unregister failed: {ex.Message}");
-                }
+                if (clientIds[i] == clientId)
+                    return true;
             }
 
-            _handlersRegistered = false;
+            return false;
         }
     }
 }

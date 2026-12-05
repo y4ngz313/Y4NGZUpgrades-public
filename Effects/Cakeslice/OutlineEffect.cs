@@ -1,79 +1,57 @@
-using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.HighDefinition;
 using Y4NGZUpgrades.Effects;
 
 namespace cakeslice
 {
+    // Draws the stepped halo (docs/OUTLINE_HALO.md) around every enabled Outline on the gameplay
+    // camera: one HDRP custom pass at AfterPostProcess renders a mask of the outlined renderers,
+    // marks the 8x8 blocks that hold any, copies the camera target and draws the two-band halo
+    // outside the silhouettes onto it. The pass volume is enabled only while an outline is
+    // registered, and the render textures are allocated on the first frame that draws one.
     [DisallowMultipleComponent]
     [RequireComponent(typeof(Camera))]
     public sealed class OutlineEffect : MonoBehaviour
     {
+        private const string DepthArrayKeyword = "Y4NGZ_HALO_DEPTH_ARRAY";
+        private const int OccupancyPass = 0;
+        private const int HaloPass = 1;
+
+        private static readonly int MaskParamsId = Shader.PropertyToID("_Y4NGZHaloMaskParams");
+        private static readonly int DepthParamsId = Shader.PropertyToID("_Y4NGZHaloDepthParams");
+        private static readonly int SceneDepthId = Shader.PropertyToID("_Y4NGZHaloSceneDepth");
+        private static readonly int SceneDepthArrayId = Shader.PropertyToID("_Y4NGZHaloSceneDepthX");
+        private static readonly int RadiiId = Shader.PropertyToID("_Y4NGZHaloRadii");
+        private static readonly int AlphasId = Shader.PropertyToID("_Y4NGZHaloAlphas");
+        private static readonly int MaskId = Shader.PropertyToID("_Y4NGZHaloMask");
+        private static readonly int OccupancyId = Shader.PropertyToID("_Y4NGZHaloOccupancy");
+        private static readonly int SceneId = Shader.PropertyToID("_Y4NGZHaloScene");
+
+        // Indexed by colour slot (OutlineHaloStyle.RedSlot, BlueSlot, GreenSlot).
+        private static readonly int[] ColorIds =
+        {
+            Shader.PropertyToID("_Y4NGZHaloColor0"),
+            Shader.PropertyToID("_Y4NGZHaloColor1"),
+            Shader.PropertyToID("_Y4NGZHaloColor2")
+        };
+
         public static OutlineEffect Instance { get; private set; }
 
         private readonly LinkedSet<Outline> _outlines = new LinkedSet<Outline>();
-        private readonly List<Material> _materialBuffer = new List<Material>();
 
-        [Range(1f, 6f)] public float lineThickness = 1.25f;
-        [Range(0f, 10f)] public float lineIntensity = 0.5f;
-        [Range(0f, 1f)] public float fillAmount = 0.2f;
-
-        public Color lineColor0 = Color.red;
-        public Color lineColor1 = Color.green;
-        public Color lineColor2 = Color.blue;
-        public bool additiveRendering;
-        public bool backfaceCulling = true;
-        public Color fillColor = Color.blue;
-        public bool useFillColor;
-        public bool cornerOutlines;
-        public bool addLinesBetweenColors;
-        public bool scaleWithScreenSize = true;
-        [Range(0f, 1f)] public float alphaCutoff = 0.5f;
-        public bool flipY;
-        public Camera sourceCamera;
-        public bool autoEnableOutlines;
-
-        public Camera outlineCamera;
-        public Material outlineShaderMaterial;
-        private Material outlineOverlayMaterial;
-        public RenderTexture renderTexture;
-        public RenderTexture extraRenderTexture;
-
-        private Material _outline1Material;
-        private Material _outline2Material;
-        private Material _outline3Material;
-        private Material _outlineEraseMaterial;
-        private Material _fallback1Material;
-        private Material _fallback2Material;
-        private Material _fallback3Material;
-        private Shader _outlineShader;
-        private Shader _outlineBufferShader;
-        private Shader _outlineOverlayShader;
-        private Shader _maskShader;
-        private CommandBuffer _immediateCommandBuffer;
-        private GameObject _customPassVolumeObject;
-        private CustomPassVolume _customPassVolume;
-        private Y4NGZHDRPOutlinePass _customPass;
-        private bool _renderNextFrame;
-        private bool _pipelineCallbacksRegistered;
-        private bool _outlineTextureValid;
-        private float _nextFallbackWarningAt;
-        private float _nextHdrpWarningAt;
-        private bool _hdrpTraceActive;
-        private int _lastHdrpTraceActiveCount = int.MinValue;
-        private int _lastHdrpTraceWidth;
-        private int _lastHdrpTraceHeight;
-
-        private static readonly int CompositeTempId = Shader.PropertyToID("_Y4NGZOutlineCompositeTemp");
-        private static readonly int OutlineSourceId = Shader.PropertyToID("_OutlineSource");
-        private static readonly string[] MaskPassNames =
-        {
-            "ForwardOnly",
-            "Forward",
-            "SRPDefaultUnlit",
-            "DepthForwardOnly"
-        };
+        private Camera _camera;
+        private Material _maskMaterial;
+        private Material _haloMaterial;
+        private bool _depthArrayKeyword;
+        private RenderTexture _maskTexture;
+        private RenderTexture _occupancyTexture;
+        private RenderTexture _sceneTexture;
+        private GameObject _volumeObject;
+        private CustomPassVolume _volume;
+        private Y4NGZHDRPOutlinePass _pass;
+        private bool _passWarningLogged;
 
         private void Awake()
         {
@@ -81,74 +59,26 @@ namespace cakeslice
                 Destroy(Instance);
 
             Instance = this;
-        }
-
-        private void Start()
-        {
-            CreateMaterialsIfNeeded();
-            UpdateMaterialsPublicProperties();
-            if (sourceCamera == null)
-                sourceCamera = GetComponent<Camera>() ?? Camera.main;
-
-            RecreateRenderTexturesIfNeeded();
-            EnsureHdrpCustomPass();
+            _camera = GetComponent<Camera>();
         }
 
         private void OnEnable()
         {
-            if (GraphicsSettings.currentRenderPipeline != null)
-                EnsureHdrpCustomPass();
-            else
-                RegisterPipelineCallbacks();
-
+            // Outlines enabled while no effect was alive (a new gameplay camera) registered nowhere.
             Outline[] outlines = FindObjectsOfType<Outline>();
             for (int i = 0; i < outlines.Length; i++)
             {
-                if (outlines[i] != null && !_outlines.Contains(outlines[i]))
+                if (outlines[i] != null && outlines[i].isActiveAndEnabled)
                     _outlines.Add(outlines[i]);
             }
+
+            UpdateVolumeState();
         }
 
         private void OnDisable()
         {
-            UnregisterPipelineCallbacks();
-            if (_customPassVolume != null)
-                _customPassVolume.enabled = false;
-            ResetHdrpCompositeTrace();
-        }
-
-        private void OnPreRender()
-        {
-            if (GraphicsSettings.currentRenderPipeline != null)
-                return;
-
-            if (_immediateCommandBuffer == null)
-                _immediateCommandBuffer = new CommandBuffer { name = "Y4NGZ Outline Buffer" };
-
-            _immediateCommandBuffer.Clear();
-            if (!RenderOutlineBuffer(_immediateCommandBuffer))
-                return;
-
-            Graphics.ExecuteCommandBuffer(_immediateCommandBuffer);
-        }
-
-        [ImageEffectOpaque]
-        private void OnRenderImage(RenderTexture source, RenderTexture destination)
-        {
-            if (outlineShaderMaterial == null || renderTexture == null || !_outlineTextureValid)
-            {
-                Graphics.Blit(source, destination);
-                return;
-            }
-
-            outlineShaderMaterial.SetTexture("_OutlineSource", renderTexture);
-            if (addLinesBetweenColors && extraRenderTexture != null)
-            {
-                Graphics.Blit(source, extraRenderTexture, outlineShaderMaterial, 0);
-                outlineShaderMaterial.SetTexture("_OutlineSource", extraRenderTexture);
-            }
-
-            Graphics.Blit(source, destination, outlineShaderMaterial, 1);
+            if (_volume != null)
+                _volume.enabled = false;
         }
 
         private void OnDestroy()
@@ -156,27 +86,22 @@ namespace cakeslice
             if (Instance == this)
                 Instance = null;
 
-            UnregisterPipelineCallbacks();
-            if (_customPassVolumeObject != null)
-            {
-                Destroy(_customPassVolumeObject);
-                _customPassVolumeObject = null;
-                _customPassVolume = null;
-                _customPass = null;
-            }
+            if (_volumeObject != null)
+                Destroy(_volumeObject);
+            _volumeObject = null;
+            _volume = null;
+            _pass = null;
 
-            if (_immediateCommandBuffer != null)
-            {
-                _immediateCommandBuffer.Release();
-                _immediateCommandBuffer = null;
-            }
+            ReleaseTexture(ref _maskTexture);
+            ReleaseTexture(ref _occupancyTexture);
+            ReleaseTexture(ref _sceneTexture);
 
-            if (renderTexture != null)
-                renderTexture.Release();
-            if (extraRenderTexture != null)
-                extraRenderTexture.Release();
-
-            DestroyMaterials();
+            if (_maskMaterial != null)
+                Destroy(_maskMaterial);
+            if (_haloMaterial != null)
+                Destroy(_haloMaterial);
+            _maskMaterial = null;
+            _haloMaterial = null;
         }
 
         public void AddOutline(Outline outline)
@@ -185,677 +110,293 @@ namespace cakeslice
                 return;
 
             _outlines.Add(outline);
-            EnsureHdrpCustomPass();
+            UpdateVolumeState();
         }
 
         public void RemoveOutline(Outline outline)
         {
-            if (outline != null)
-                _outlines.Remove(outline);
+            if (ReferenceEquals(outline, null))
+                return;
+
+            _outlines.Remove(outline);
+            UpdateVolumeState();
         }
 
-        private bool HasActiveOutlines(out int activeOutlineCount)
+        // HDRP schedules no pass while nothing is outlined (docs/OUTLINE_HALO.md section 7).
+        private void UpdateVolumeState()
         {
-            activeOutlineCount = 0;
-            if (_outlines.Count == 0)
+            bool wanted = isActiveAndEnabled && _outlines.Count > 0 && EnsureMaterials() && EnsureVolume();
+            if (_volume != null && _volume.enabled != wanted)
+                _volume.enabled = wanted;
+        }
+
+        private bool EnsureMaterials()
+        {
+            if (_maskMaterial != null && _haloMaterial != null)
+                return true;
+
+            if (!OutlineRuntimeAssets.TryGetShaders(out Shader maskShader, out Shader haloShader))
                 return false;
 
-            foreach (Outline outline in _outlines)
+            if (_maskMaterial == null)
             {
-                if (outline != null && outline.enabled && outline.Renderer != null && outline.Renderer.enabled)
-                    activeOutlineCount++;
-            }
-
-            return activeOutlineCount > 0;
-        }
-
-        private void EnsureHdrpCustomPass()
-        {
-            if (GraphicsSettings.currentRenderPipeline == null)
-                return;
-
-            Camera camera = ResolveSourceCamera();
-            if (camera == null)
-                return;
-
-            if (_customPassVolume != null && _customPass != null)
-            {
-                _customPass.Owner = this;
-                _customPassVolume.targetCamera = camera;
-                _customPassVolume.enabled = isActiveAndEnabled;
-                return;
-            }
-
-            if (_customPassVolumeObject == null)
-            {
-                _customPassVolumeObject = new GameObject("Y4NGZ_OutlineCustomPassVolume")
+                _maskMaterial = new Material(maskShader)
                 {
+                    name = "Y4NGZ Outline Halo Mask",
                     hideFlags = HideFlags.HideAndDontSave
                 };
-                DontDestroyOnLoad(_customPassVolumeObject);
+                _maskMaterial.DisableKeyword(DepthArrayKeyword);
+                _depthArrayKeyword = false;
             }
 
-            _customPassVolume = _customPassVolumeObject.GetComponent<CustomPassVolume>();
-            if (_customPassVolume == null)
-                _customPassVolume = _customPassVolumeObject.AddComponent<CustomPassVolume>();
-
-            _customPassVolume.isGlobal = true;
-            _customPassVolume.priority = 1000f;
-            _customPassVolume.injectionPoint = CustomPassInjectionPoint.AfterPostProcess;
-            _customPassVolume.targetCamera = camera;
-            _customPassVolume.customPasses.Clear();
-
-            CustomPass pass = _customPassVolume.AddPassOfType(typeof(Y4NGZHDRPOutlinePass));
-            _customPass = pass as Y4NGZHDRPOutlinePass;
-            if (_customPass == null)
+            if (_haloMaterial == null)
             {
-                if (Time.unscaledTime >= _nextHdrpWarningAt)
+                _haloMaterial = new Material(haloShader)
                 {
-                    _nextHdrpWarningAt = Time.unscaledTime + 10f;
-                    Y4NGZUpgrades.Plugin.Log?.LogWarning("OutlineEffect: failed to register HDRP custom pass; outlines may be invisible.");
-                }
+                    name = "Y4NGZ Outline Halo",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                _haloMaterial.SetVector(
+                    AlphasId,
+                    new Vector4(OutlineHaloStyle.NearAlpha, OutlineHaloStyle.FarAlpha, OutlineHaloStyle.HiddenAlphaFactor, 0f));
 
-                return;
+                // sRGB values on purpose: SetColor would linearise them, and the shader blends in sRGB.
+                for (int slot = 0; slot < OutlineHaloStyle.SlotCount; slot++)
+                    _haloMaterial.SetVector(ColorIds[slot], SrgbVector(OutlineHaloStyle.SlotColor(slot)));
+
+                // A recreated material has none of the texture bindings; the next frame rebuilds them.
+                ReleaseTexture(ref _maskTexture);
+                ReleaseTexture(ref _occupancyTexture);
+                ReleaseTexture(ref _sceneTexture);
             }
 
-            _customPass.name = "Y4NGZ Outline Composite";
-            _customPass.enabled = true;
-            _customPass.targetColorBuffer = CustomPass.TargetBuffer.Camera;
-            _customPass.targetDepthBuffer = CustomPass.TargetBuffer.Camera;
-            _customPass.clearFlags = ClearFlag.None;
-            _customPass.Owner = this;
-            _customPassVolume.enabled = isActiveAndEnabled;
-            Y4NGZUpgrades.Plugin.Log?.LogInfo($"OutlineEffect: HDRP custom pass registered on '{camera.name}'.");
-        }
-
-        private void TraceHdrpComposite(int width, int height, int activeOutlineCount)
-        {
-            if (_hdrpTraceActive
-                && _lastHdrpTraceActiveCount == activeOutlineCount
-                && _lastHdrpTraceWidth == width
-                && _lastHdrpTraceHeight == height)
-            {
-                return;
-            }
-
-            _hdrpTraceActive = true;
-            _lastHdrpTraceActiveCount = activeOutlineCount;
-            _lastHdrpTraceWidth = width;
-            _lastHdrpTraceHeight = height;
-            Y4NGZUpgrades.Plugin.Log?.LogDebug(
-                $"OutlineEffect: HDRP custom pass compositing {activeOutlineCount} outline renderer(s) at {width}x{height}.");
-        }
-
-        private void ResetHdrpCompositeTrace()
-        {
-            _hdrpTraceActive = false;
-            _lastHdrpTraceActiveCount = int.MinValue;
-            _lastHdrpTraceWidth = 0;
-            _lastHdrpTraceHeight = 0;
-        }
-
-        public void UpdateMaterialsPublicProperties()
-        {
-            if (!CreateMaterialsIfNeeded() || outlineShaderMaterial == null)
-                return;
-
-            float scalingFactor = 1f;
-            if (scaleWithScreenSize)
-                scalingFactor = Screen.height / 360f;
-
-            float thicknessScale = scaleWithScreenSize && scalingFactor >= 1f ? scalingFactor : 1f;
-            ApplyMaterialProperties(outlineShaderMaterial, thicknessScale, legacyComposite: true);
-            if (outlineOverlayMaterial != null)
-                ApplyMaterialProperties(outlineOverlayMaterial, thicknessScale, legacyComposite: false);
-            Shader.SetGlobalFloat("_OutlineAlphaCutoff", alphaCutoff);
-        }
-
-        private void ApplyMaterialProperties(Material material, float thicknessScale, bool legacyComposite)
-        {
-            if (material == null)
-                return;
-
-            material.SetFloat("_LineThicknessX", thicknessScale * (lineThickness / Mathf.Max(1f, Screen.width)));
-            material.SetFloat("_LineThicknessY", thicknessScale * (lineThickness / Mathf.Max(1f, Screen.height)));
-            material.SetFloat("_LineIntensity", lineIntensity);
-            material.SetColor("_LineColor1", legacyComposite ? lineColor0 * lineColor0 : lineColor0);
-            material.SetColor("_LineColor2", legacyComposite ? lineColor1 * lineColor1 : lineColor1);
-            material.SetColor("_LineColor3", legacyComposite ? lineColor2 * lineColor2 : lineColor2);
-            material.SetInt("_CornerOutlines", cornerOutlines ? 1 : 0);
-
-            if (!legacyComposite)
-                return;
-
-            material.SetFloat("_FillAmount", fillAmount);
-            material.SetColor("_FillColor", fillColor);
-            material.SetFloat("_UseFillColor", useFillColor ? 1f : 0f);
-            material.SetInt("_FlipY", flipY ? 1 : 0);
-            material.SetInt("_Dark", additiveRendering ? 0 : 1);
-        }
-
-        private void OnBeginCameraRendering(ScriptableRenderContext context, Camera camera)
-        {
-            if (GraphicsSettings.currentRenderPipeline != null)
-                return;
-
-            if (camera == null || camera != ResolveSourceCamera())
-                return;
-
-            CommandBuffer commandBuffer = CommandBufferPool.Get("Y4NGZ Outline Buffer");
-            try
-            {
-                if (RenderOutlineBuffer(commandBuffer))
-                    context.ExecuteCommandBuffer(commandBuffer);
-            }
-            finally
-            {
-                CommandBufferPool.Release(commandBuffer);
-            }
-        }
-
-        private void OnEndCameraRendering(ScriptableRenderContext context, Camera camera)
-        {
-            if (GraphicsSettings.currentRenderPipeline != null)
-                return;
-
-            if (camera == null || camera != ResolveSourceCamera())
-                return;
-            if (outlineShaderMaterial == null || renderTexture == null || !_outlineTextureValid)
-            {
-                return;
-            }
-
-            int width = Mathf.Max(1, camera.pixelWidth);
-            int height = Mathf.Max(1, camera.pixelHeight);
-            CommandBuffer commandBuffer = CommandBufferPool.Get("Y4NGZ Outline Composite");
-            try
-            {
-                outlineShaderMaterial.SetTexture("_OutlineSource", renderTexture);
-                commandBuffer.GetTemporaryRT(CompositeTempId, width, height, 0, FilterMode.Bilinear, RenderTextureFormat.Default);
-                commandBuffer.Blit(BuiltinRenderTextureType.CameraTarget, CompositeTempId, outlineShaderMaterial, 1);
-                commandBuffer.Blit(CompositeTempId, BuiltinRenderTextureType.CameraTarget);
-                commandBuffer.ReleaseTemporaryRT(CompositeTempId);
-                context.ExecuteCommandBuffer(commandBuffer);
-            }
-            finally
-            {
-                CommandBufferPool.Release(commandBuffer);
-            }
-        }
-
-        private void DrawFallbackSilhouettes(ScriptableRenderContext context, Camera camera)
-        {
-            if (camera == null || camera != ResolveSourceCamera())
-                return;
-
-            CommandBuffer commandBuffer = CommandBufferPool.Get("Y4NGZ Outline Fallback");
-            try
-            {
-                DrawFallbackSilhouettes(commandBuffer);
-                context.ExecuteCommandBuffer(commandBuffer);
-            }
-            finally
-            {
-                CommandBufferPool.Release(commandBuffer);
-            }
-        }
-
-        private void DrawImmediateFallback()
-        {
-            if (_outlines.Count == 0)
-                return;
-
-            if (_immediateCommandBuffer == null)
-                _immediateCommandBuffer = new CommandBuffer { name = "Y4NGZ Outline Buffer" };
-
-            _immediateCommandBuffer.Clear();
-            DrawFallbackSilhouettes(_immediateCommandBuffer);
-            Graphics.ExecuteCommandBuffer(_immediateCommandBuffer);
-        }
-
-        private bool RenderOutlineBuffer(CommandBuffer commandBuffer)
-        {
-            if (commandBuffer == null)
-                return false;
-
-            if (ResolveSourceCamera() == null)
-                return false;
-
-            if (_outlines.Count == 0)
-            {
-                if (!_renderNextFrame)
-                    return false;
-
-                _renderNextFrame = false;
-            }
-            else
-            {
-                _renderNextFrame = true;
-            }
-
-            if (!CreateMaterialsIfNeeded())
-                return false;
-
-            RecreateRenderTexturesIfNeeded();
-            UpdateMaterialsPublicProperties();
-            if (renderTexture == null)
-                return false;
-
-            commandBuffer.SetRenderTarget(renderTexture);
-            commandBuffer.SetViewport(new Rect(0f, 0f, renderTexture.width, renderTexture.height));
-            commandBuffer.ClearRenderTarget(true, true, Color.clear);
-            commandBuffer.SetViewProjectionMatrices(sourceCamera.worldToCameraMatrix, sourceCamera.projectionMatrix);
-
-            foreach (Outline outline in _outlines)
-                DrawOutline(commandBuffer, outline);
-
-            _outlineTextureValid = true;
             return true;
         }
 
-        private Camera ResolveSourceCamera()
+        private bool EnsureVolume()
         {
-            if (sourceCamera == null)
-                sourceCamera = GetComponent<Camera>() ?? Camera.main;
+            if (_volume != null && _pass != null)
+                return true;
 
-            return sourceCamera;
-        }
-
-        private void RegisterPipelineCallbacks()
-        {
-            if (_pipelineCallbacksRegistered)
-                return;
-
-            RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
-            RenderPipelineManager.endCameraRendering += OnEndCameraRendering;
-            _pipelineCallbacksRegistered = true;
-        }
-
-        private void UnregisterPipelineCallbacks()
-        {
-            if (!_pipelineCallbacksRegistered)
-                return;
-
-            RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
-            RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
-            _pipelineCallbacksRegistered = false;
-        }
-
-        private void DrawOutline(CommandBuffer commandBuffer, Outline outline)
-        {
-            if (outline == null || outline.Renderer == null || !outline.enabled)
-                return;
-
-            Material[] sharedMaterials = outline.SharedMaterials;
-            for (int i = 0; i < sharedMaterials.Length; i++)
-            {
-                Material material = ResolveBufferMaterial(outline, sharedMaterials[i]);
-                if (material == null)
-                    continue;
-
-                if (material.HasProperty("_Culling"))
-                    material.SetInt("_Culling", backfaceCulling ? (int)CullMode.Back : (int)CullMode.Off);
-                if (material.HasProperty("_Cull"))
-                    material.SetInt("_Cull", backfaceCulling ? (int)CullMode.Back : (int)CullMode.Off);
-
-                MeshFilter meshFilter = outline.MeshFilter;
-                SkinnedMeshRenderer skinned = outline.SkinnedMeshRenderer;
-                SpriteRenderer sprite = outline.SpriteRenderer;
-                int passIndex = ResolveMaskMaterialPass(material);
-                if (meshFilter != null && meshFilter.sharedMesh != null)
-                {
-                    if (i < meshFilter.sharedMesh.subMeshCount)
-                        commandBuffer.DrawRenderer(outline.Renderer, material, i, passIndex);
-                }
-                else if (skinned != null && skinned.sharedMesh != null)
-                {
-                    if (i < skinned.sharedMesh.subMeshCount)
-                        commandBuffer.DrawRenderer(outline.Renderer, material, i, passIndex);
-                }
-                else if (sprite != null)
-                {
-                    commandBuffer.DrawRenderer(outline.Renderer, material, i, passIndex);
-                }
-            }
-        }
-
-        private void DrawFallbackSilhouettes(CommandBuffer commandBuffer)
-        {
-            if (commandBuffer == null || _outlines.Count == 0)
-                return;
-
-            if (!CreateFallbackMaterialsIfNeeded())
-                return;
-
-            commandBuffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            foreach (Outline outline in _outlines)
-                DrawFallbackSilhouette(commandBuffer, outline);
-        }
-
-        private void DrawFallbackSilhouettes(CommandBuffer commandBuffer, RTHandle colorBuffer, RTHandle depthBuffer)
-        {
-            if (commandBuffer == null || colorBuffer == null || _outlines.Count == 0)
-                return;
-
-            if (!CreateFallbackMaterialsIfNeeded())
-                return;
-
-            CoreUtils.SetRenderTarget(commandBuffer, colorBuffer, depthBuffer, ClearFlag.None);
-            foreach (Outline outline in _outlines)
-                DrawFallbackSilhouette(commandBuffer, outline);
-        }
-
-        private void DrawFallbackSilhouette(CommandBuffer commandBuffer, Outline outline)
-        {
-            if (outline == null || outline.Renderer == null || !outline.enabled)
-                return;
-
-            Material material = GetFallbackMaterialFromId(outline.color);
-            if (material == null)
-                return;
-
-            Material[] sharedMaterials = outline.SharedMaterials;
-            int passIndex = ResolveMaskMaterialPass(material);
-            for (int i = 0; i < sharedMaterials.Length; i++)
-                commandBuffer.DrawRenderer(outline.Renderer, material, i, passIndex);
-        }
-
-        private Material ResolveBufferMaterial(Outline outline, Material sourceMaterial)
-        {
-            if (outline == null)
-                return null;
-
-            return outline.eraseRenderer ? _outlineEraseMaterial : GetMaterialFromId(outline.color);
-        }
-
-        private Material GetMaterialFromId(int id)
-        {
-            switch (id)
-            {
-                case 1: return _outline2Material;
-                case 2: return _outline3Material;
-                default: return _outline1Material;
-            }
-        }
-
-        private Material GetFallbackMaterialFromId(int id)
-        {
-            switch (id)
-            {
-                case 1: return _fallback2Material;
-                case 2: return _fallback3Material;
-                default: return _fallback1Material;
-            }
-        }
-
-        private void EnsureOutlineCamera()
-        {
-            if (sourceCamera == null)
-                return;
-
-            if (outlineCamera != null)
-                return;
-
-            Camera[] children = GetComponentsInChildren<Camera>(includeInactive: true);
-            for (int i = 0; i < children.Length; i++)
-            {
-                if (children[i] != null && children[i].name == "Outline Camera")
-                {
-                    outlineCamera = children[i];
-                    outlineCamera.enabled = false;
-                    return;
-                }
-            }
-
-            GameObject cameraGameObject = new GameObject("Outline Camera");
-            cameraGameObject.transform.SetParent(sourceCamera.transform, false);
-            outlineCamera = cameraGameObject.AddComponent<Camera>();
-            outlineCamera.enabled = false;
-        }
-
-        private void RecreateRenderTexturesIfNeeded()
-        {
-            if (sourceCamera == null)
-                return;
-
-            int width = Mathf.Max(1, sourceCamera.pixelWidth);
-            int height = Mathf.Max(1, sourceCamera.pixelHeight);
-            bool recreate = renderTexture == null
-                || renderTexture.width != width
-                || renderTexture.height != height;
-
-            if (!recreate)
-                return;
-
-            if (renderTexture != null)
-                renderTexture.Release();
-            if (extraRenderTexture != null)
-                extraRenderTexture.Release();
-
-            _outlineTextureValid = false;
-            renderTexture = new RenderTexture(width, height, 16, RenderTextureFormat.ARGB32)
-            {
-                filterMode = FilterMode.Point,
-                wrapMode = TextureWrapMode.Clamp
-            };
-            extraRenderTexture = new RenderTexture(width, height, 16, RenderTextureFormat.ARGB32)
-            {
-                filterMode = FilterMode.Point,
-                wrapMode = TextureWrapMode.Clamp
-            };
-            if (outlineCamera != null)
-                outlineCamera.targetTexture = renderTexture;
-        }
-
-        private bool CreateMaterialsIfNeeded()
-        {
-            if (_outlineShader == null)
-                _outlineShader = OutlineRuntimeAssets.LoadShader("OutlineShader");
-            if (_outlineBufferShader == null)
-                _outlineBufferShader = OutlineRuntimeAssets.LoadShader("OutlineBufferShader");
-            if (_outlineOverlayShader == null)
-                _outlineOverlayShader = OutlineRuntimeAssets.LoadShader("Y4NGZOutlineOverlayShader");
-            if (_outlineShader == null)
-                return false;
-            if (GraphicsSettings.currentRenderPipeline != null && _outlineOverlayShader == null)
+            if (_camera == null)
                 return false;
 
-            if (outlineShaderMaterial == null)
+            if (_volumeObject == null)
             {
-                outlineShaderMaterial = new Material(_outlineShader) { hideFlags = HideFlags.HideAndDontSave };
-            }
-            if (outlineOverlayMaterial == null && _outlineOverlayShader != null)
-            {
-                outlineOverlayMaterial = new Material(_outlineOverlayShader) { hideFlags = HideFlags.HideAndDontSave };
-            }
-
-            if (_outlineEraseMaterial == null)
-                _outlineEraseMaterial = CreateMaterial(new Color(0f, 0f, 0f, 0f));
-            if (_outline1Material == null)
-                _outline1Material = CreateMaterial(new Color(1f, 0f, 0f, 1f));
-            if (_outline2Material == null)
-                _outline2Material = CreateMaterial(new Color(0f, 1f, 0f, 1f));
-            if (_outline3Material == null)
-                _outline3Material = CreateMaterial(new Color(0f, 0f, 1f, 1f));
-
-            return outlineShaderMaterial != null
-                && (GraphicsSettings.currentRenderPipeline == null || outlineOverlayMaterial != null)
-                && _outlineEraseMaterial != null
-                && _outline1Material != null
-                && _outline2Material != null
-                && _outline3Material != null;
-        }
-
-        private bool CreateFallbackMaterialsIfNeeded()
-        {
-            if (_fallback1Material == null)
-                _fallback1Material = CreateFallbackMaterial(lineColor0);
-            if (_fallback2Material == null)
-                _fallback2Material = CreateFallbackMaterial(lineColor1);
-            if (_fallback3Material == null)
-                _fallback3Material = CreateFallbackMaterial(lineColor2);
-
-            return _fallback1Material != null && _fallback2Material != null && _fallback3Material != null;
-        }
-
-        private Material CreateMaterial(Color emissionColor)
-        {
-            Shader shader = ResolveMaskShader();
-            if (shader == null)
-                return null;
-
-            Material material = new Material(shader)
-            {
-                hideFlags = HideFlags.HideAndDontSave,
-                renderQueue = 2500
-            };
-            ConfigureMaskMaterial(material, emissionColor);
-            return material;
-        }
-
-        private Shader ResolveMaskShader()
-        {
-            if (_maskShader != null)
-                return _maskShader;
-
-            if (GraphicsSettings.currentRenderPipeline != null)
-            {
-                _maskShader = Shader.Find("HDRP/Unlit")
-                    ?? Shader.Find("Hidden/Internal-Colored")
-                    ?? Shader.Find("Unlit/Color");
-            }
-
-            if (_maskShader == null)
-                _maskShader = _outlineBufferShader;
-
-            return _maskShader;
-        }
-
-        private static void ConfigureMaskMaterial(Material material, Color color)
-        {
-            if (material == null)
-                return;
-
-            SetColorIfPresent(material, "_Color", color);
-            SetColorIfPresent(material, "_BaseColor", color);
-            SetColorIfPresent(material, "_UnlitColor", color);
-            SetColorIfPresent(material, "_EmissiveColor", color);
-            SetFloatIfPresent(material, "_SurfaceType", 0f);
-            SetFloatIfPresent(material, "_AlphaCutoffEnable", 0f);
-            SetFloatIfPresent(material, "_ZWrite", 0f);
-            SetFloatIfPresent(material, "_ZTestDepthEqualForOpaque", (float)CompareFunction.Always);
-            SetIntIfPresent(material, "_SrcBlend", (int)BlendMode.One);
-            SetIntIfPresent(material, "_DstBlend", (int)BlendMode.Zero);
-            SetIntIfPresent(material, "_Cull", (int)CullMode.Off);
-            SetIntIfPresent(material, "_Culling", (int)CullMode.Off);
-            material.DisableKeyword("_ALPHATEST_ON");
-            material.DisableKeyword("_ALPHABLEND_ON");
-            material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
-        }
-
-        private static int ResolveMaskMaterialPass(Material material)
-        {
-            if (material == null)
-                return 0;
-
-            for (int i = 0; i < MaskPassNames.Length; i++)
-            {
-                int pass = material.FindPass(MaskPassNames[i]);
-                if (pass >= 0)
-                    return pass;
-            }
-
-            return 0;
-        }
-
-        private static void SetColorIfPresent(Material material, string name, Color value)
-        {
-            if (material.HasProperty(name))
-                material.SetColor(name, value);
-        }
-
-        private static void SetFloatIfPresent(Material material, string name, float value)
-        {
-            if (material.HasProperty(name))
-                material.SetFloat(name, value);
-        }
-
-        private static void SetIntIfPresent(Material material, string name, int value)
-        {
-            if (material.HasProperty(name))
-                material.SetInt(name, value);
-        }
-
-        private Material CreateFallbackMaterial(Color color)
-        {
-            Shader shader = GraphicsSettings.currentRenderPipeline != null
-                ? Shader.Find("HDRP/Unlit") ?? Shader.Find("Hidden/Internal-Colored")
-                : Shader.Find("Hidden/Internal-Colored");
-            if (shader == null)
-            {
-                if (Time.unscaledTime >= _nextFallbackWarningAt)
+                _volumeObject = new GameObject("Y4NGZ_OutlineCustomPassVolume")
                 {
-                    _nextFallbackWarningAt = Time.unscaledTime + 10f;
-                    Y4NGZUpgrades.Plugin.Log?.LogWarning("OutlineEffect: Hidden/Internal-Colored shader unavailable; through-wall fallback silhouettes disabled.");
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                DontDestroyOnLoad(_volumeObject);
+            }
+
+            _volume = _volumeObject.GetComponent<CustomPassVolume>();
+            if (_volume == null)
+                _volume = _volumeObject.AddComponent<CustomPassVolume>();
+
+            _volume.isGlobal = true;
+            _volume.priority = 1000f;
+            _volume.injectionPoint = CustomPassInjectionPoint.AfterPostProcess;
+            _volume.targetCamera = _camera;
+            _volume.customPasses.Clear();
+
+            _pass = _volume.AddPassOfType(typeof(Y4NGZHDRPOutlinePass)) as Y4NGZHDRPOutlinePass;
+            if (_pass == null)
+            {
+                if (!_passWarningLogged)
+                {
+                    _passWarningLogged = true;
+                    Y4NGZUpgrades.Plugin.Log?.LogWarning("OutlineEffect: failed to register the HDRP custom pass; outlines are invisible.");
                 }
 
-                return null;
+                return false;
             }
 
-            Material material = new Material(shader)
+            _pass.name = "Y4NGZ Outline Halo";
+            _pass.enabled = true;
+            _pass.targetColorBuffer = CustomPass.TargetBuffer.Camera;
+            _pass.targetDepthBuffer = CustomPass.TargetBuffer.Camera;
+            _pass.clearFlags = ClearFlag.None;
+            _pass.Owner = this;
+            Y4NGZUpgrades.Plugin.Log?.LogInfo($"OutlineEffect: HDRP custom pass registered on '{_camera.name}'.");
+            return true;
+        }
+
+        // HDRP gameplay path (docs/OUTLINE_HALO.md sections 2 and 7).
+        private void Render(CustomPassContext ctx)
+        {
+            if (_maskMaterial == null || _haloMaterial == null || _camera == null)
+                return;
+
+            RTHandle colorBuffer = ctx.cameraColorBuffer;
+            RTHandle depthBuffer = ctx.cameraDepthBuffer;
+            if (colorBuffer == null || colorBuffer.rt == null || depthBuffer == null || depthBuffer.rt == null)
+                return;
+
+            if (!HasDrawableOutline())
+                return;
+
+            // 1-2. Target size, band radii and the three persistent textures.
+            int width = Mathf.Max(1, ctx.hdCamera.actualWidth);
+            int height = Mathf.Max(1, ctx.hdCamera.actualHeight);
+            EnsureTextures(width, height, colorBuffer.rt.graphicsFormat);
+
+            CommandBuffer cmd = ctx.cmd;
+
+            // 3. Mask: channel code, opacity and visibility of the nearest outlined surface.
+            cmd.SetRenderTarget(_maskTexture);
+            cmd.ClearRenderTarget(true, true, Color.clear);
+            cmd.SetViewProjectionMatrices(_camera.worldToCameraMatrix, _camera.projectionMatrix);
+            bool depthArray = depthBuffer.rt.dimension == TextureDimension.Tex2DArray;
+            SetDepthArrayKeyword(depthArray);
+            cmd.SetGlobalTexture(depthArray ? SceneDepthArrayId : SceneDepthId, depthBuffer);
+            cmd.SetGlobalVector(DepthParamsId, EyeDepthParams(_camera));
+            foreach (Outline outline in _outlines)
+                DrawMask(cmd, outline);
+
+            // 4. Occupancy: the 8x8 blocks that hold any outlined pixel.
+            cmd.SetRenderTarget(_occupancyTexture);
+            cmd.DrawProcedural(Matrix4x4.identity, _haloMaterial, OccupancyPass, MeshTopology.Triangles, 3);
+
+            // 5. Scene copy, so the halo pass never reads the target it writes.
+            cmd.CopyTexture(colorBuffer, 0, 0, 0, 0, width, height, _sceneTexture, 0, 0, 0, 0);
+
+            // 6. Halo onto the camera target.
+            HDUtils.DrawFullScreen(cmd, _haloMaterial, colorBuffer, (MaterialPropertyBlock)null, HaloPass);
+        }
+
+        private bool HasDrawableOutline()
+        {
+            foreach (Outline outline in _outlines)
             {
-                hideFlags = HideFlags.HideAndDontSave,
-                renderQueue = 5000
-            };
-            ConfigureOverlayMaterial(material, new Color(color.r, color.g, color.b, 0.32f));
-            return material;
+                if (IsDrawable(outline))
+                    return true;
+            }
+
+            return false;
         }
 
-        private static void ConfigureOverlayMaterial(Material material, Color color)
+        private static bool IsDrawable(Outline outline)
         {
-            if (material == null)
-                return;
-
-            SetColorIfPresent(material, "_Color", color);
-            SetColorIfPresent(material, "_BaseColor", color);
-            SetColorIfPresent(material, "_UnlitColor", color);
-            SetColorIfPresent(material, "_EmissiveColor", color);
-            SetFloatIfPresent(material, "_SurfaceType", 1f);
-            SetFloatIfPresent(material, "_BlendMode", 0f);
-            SetFloatIfPresent(material, "_AlphaCutoffEnable", 0f);
-            SetFloatIfPresent(material, "_ZWrite", 0f);
-            SetFloatIfPresent(material, "_TransparentZWrite", 0f);
-            SetFloatIfPresent(material, "_ZTest", (float)CompareFunction.Always);
-            SetFloatIfPresent(material, "_ZTestTransparent", (float)CompareFunction.Always);
-            SetFloatIfPresent(material, "_ZTestDepthEqualForOpaque", (float)CompareFunction.Always);
-            SetIntIfPresent(material, "_SrcBlend", (int)BlendMode.SrcAlpha);
-            SetIntIfPresent(material, "_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
-            SetIntIfPresent(material, "_AlphaSrcBlend", (int)BlendMode.One);
-            SetIntIfPresent(material, "_AlphaDstBlend", (int)BlendMode.OneMinusSrcAlpha);
-            SetIntIfPresent(material, "_Cull", (int)CullMode.Off);
-            SetIntIfPresent(material, "_CullMode", (int)CullMode.Off);
-            SetIntIfPresent(material, "_CullModeForward", (int)CullMode.Off);
-            material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
-            material.EnableKeyword("_BLENDMODE_ALPHA");
-            material.DisableKeyword("_ALPHATEST_ON");
-            material.EnableKeyword("_ALPHABLEND_ON");
-            material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+            return outline != null
+                && outline.enabled
+                && outline.Renderer != null
+                && outline.Renderer.enabled;
         }
 
-        private void UpdateOutlineCameraFromSource()
+        private void DrawMask(CommandBuffer cmd, Outline outline)
         {
-            if (outlineCamera == null || sourceCamera == null)
+            if (!IsDrawable(outline))
                 return;
 
-            outlineCamera.CopyFrom(sourceCamera);
-            outlineCamera.renderingPath = RenderingPath.Forward;
-            outlineCamera.backgroundColor = new Color(0f, 0f, 0f, 0f);
-            outlineCamera.clearFlags = CameraClearFlags.SolidColor;
-            outlineCamera.rect = new Rect(0f, 0f, 1f, 1f);
-            outlineCamera.cullingMask = 0;
-            outlineCamera.targetTexture = renderTexture;
-            outlineCamera.enabled = false;
-            outlineCamera.allowHDR = false;
+            int submeshes = outline.SubmeshCount;
+            if (submeshes <= 0)
+                return;
+
+            cmd.SetGlobalVector(
+                MaskParamsId,
+                new Vector4((outline.color + 1) * 0.25f, Mathf.Clamp01(outline.opacity), 0f, 0f));
+            for (int i = 0; i < submeshes; i++)
+                cmd.DrawRenderer(outline.Renderer, _maskMaterial, i, 0);
+        }
+
+        private void SetDepthArrayKeyword(bool enabled)
+        {
+            if (_depthArrayKeyword == enabled)
+                return;
+
+            _depthArrayKeyword = enabled;
+            if (enabled)
+                _maskMaterial.EnableKeyword(DepthArrayKeyword);
+            else
+                _maskMaterial.DisableKeyword(DepthArrayKeyword);
+        }
+
+        // Linear eye depth is 1 / (x * deviceDepth + y).
+        private static Vector4 EyeDepthParams(Camera camera)
+        {
+            float near = camera.nearClipPlane;
+            float far = camera.farClipPlane;
+            float x;
+            float y;
+            if (SystemInfo.usesReversedZBuffer)
+            {
+                x = -1f + far / near;
+                y = 1f;
+            }
+            else
+            {
+                x = 1f - far / near;
+                y = far / near;
+            }
+
+            return new Vector4(
+                x / far,
+                y / far,
+                OutlineHaloStyle.HiddenDepthToleranceFraction,
+                OutlineHaloStyle.HiddenDepthToleranceMetres);
+        }
+
+        private void EnsureTextures(int width, int height, GraphicsFormat sceneFormat)
+        {
+            bool resized = _maskTexture == null
+                || _maskTexture.width != width
+                || _maskTexture.height != height;
+
+            if (resized || _occupancyTexture == null)
+            {
+                ReleaseTexture(ref _maskTexture);
+                ReleaseTexture(ref _occupancyTexture);
+
+                int block = OutlineHaloStyle.OccupancyBlockPixels;
+                _maskTexture = CreateTexture(
+                    new RenderTexture(width, height, 16, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear),
+                    "Y4NGZ Outline Halo Mask");
+                _occupancyTexture = CreateTexture(
+                    new RenderTexture((width + block - 1) / block, (height + block - 1) / block, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Linear),
+                    "Y4NGZ Outline Halo Occupancy");
+                _haloMaterial.SetTexture(MaskId, _maskTexture);
+                _haloMaterial.SetTexture(OccupancyId, _occupancyTexture);
+
+                OutlineHaloStyle.BandRadii(height, out int nearBand, out int farBand);
+                _haloMaterial.SetVector(RadiiId, new Vector4(nearBand, farBand, 0f, 0f));
+            }
+
+            if (_sceneTexture == null
+                || _sceneTexture.width != width
+                || _sceneTexture.height != height
+                || _sceneTexture.graphicsFormat != sceneFormat)
+            {
+                ReleaseTexture(ref _sceneTexture);
+                _sceneTexture = CreateTexture(new RenderTexture(width, height, 0, sceneFormat), "Y4NGZ Outline Halo Scene");
+                _haloMaterial.SetTexture(SceneId, _sceneTexture);
+            }
+        }
+
+        private static RenderTexture CreateTexture(RenderTexture texture, string name)
+        {
+            texture.name = name;
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            texture.filterMode = FilterMode.Point;
+            texture.wrapMode = TextureWrapMode.Clamp;
+            texture.Create();
+            return texture;
+        }
+
+        private static void ReleaseTexture(ref RenderTexture texture)
+        {
+            if (texture != null)
+            {
+                texture.Release();
+                Destroy(texture);
+            }
+
+            texture = null;
+        }
+
+        private static Vector4 SrgbVector(byte[] rgb)
+        {
+            return new Vector4(rgb[0] / 255f, rgb[1] / 255f, rgb[2] / 255f, 1f);
         }
 
         public sealed class Y4NGZHDRPOutlinePass : CustomPass
@@ -868,62 +409,11 @@ namespace cakeslice
                 if (owner == null || ctx.cmd == null || ctx.hdCamera == null)
                     return;
 
-                Camera camera = ctx.hdCamera.camera;
-                if (camera == null || camera != owner.ResolveSourceCamera())
+                if (ctx.hdCamera.camera != owner._camera)
                     return;
 
-                if (!owner.HasActiveOutlines(out int activeOutlineCount))
-                {
-                    owner.ResetHdrpCompositeTrace();
-                    return;
-                }
-
-                int width = Mathf.Max(1, ctx.hdCamera.actualWidth);
-                int height = Mathf.Max(1, ctx.hdCamera.actualHeight);
-                owner.sourceCamera = camera;
-
-                if (!owner.RenderOutlineBuffer(ctx.cmd))
-                {
-                    owner.ResetHdrpCompositeTrace();
-                    return;
-                }
-                if (owner.outlineOverlayMaterial == null || owner.renderTexture == null || !owner._outlineTextureValid)
-                {
-                    owner.ResetHdrpCompositeTrace();
-                    return;
-                }
-
-                owner.outlineOverlayMaterial.SetTexture(OutlineSourceId, owner.renderTexture);
-                HDUtils.DrawFullScreen(
-                    ctx.cmd,
-                    owner.outlineOverlayMaterial,
-                    ctx.cameraColorBuffer,
-                    ctx.cameraDepthBuffer,
-                    null,
-                    0);
-
-                owner.TraceHdrpComposite(width, height, activeOutlineCount);
+                owner.Render(ctx);
             }
-        }
-
-        private void DestroyMaterials()
-        {
-            for (int i = 0; i < _materialBuffer.Count; i++)
-            {
-                if (_materialBuffer[i] != null)
-                    Destroy(_materialBuffer[i]);
-            }
-
-            _materialBuffer.Clear();
-            if (outlineShaderMaterial != null) Destroy(outlineShaderMaterial);
-            if (outlineOverlayMaterial != null) Destroy(outlineOverlayMaterial);
-            if (_outlineEraseMaterial != null) Destroy(_outlineEraseMaterial);
-            if (_outline1Material != null) Destroy(_outline1Material);
-            if (_outline2Material != null) Destroy(_outline2Material);
-            if (_outline3Material != null) Destroy(_outline3Material);
-            if (_fallback1Material != null) Destroy(_fallback1Material);
-            if (_fallback2Material != null) Destroy(_fallback2Material);
-            if (_fallback3Material != null) Destroy(_fallback3Material);
         }
     }
 }

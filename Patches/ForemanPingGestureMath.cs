@@ -18,7 +18,7 @@ namespace Y4NGZUpgrades.Patches
 
             float t = Clamp01(elapsedSeconds / durationSeconds);
             // SmoothStep gives both ends a zero velocity, so this gesture eases into and out of
-            // the vanilla emote without changing its activation time or world marker timing.
+            // the vanilla emote without changing its activation time or the ping's scan node timing.
             t = t * t * (3f - 2f * t);
             return from + (target - from) * t;
         }

@@ -59,6 +59,10 @@ namespace Y4NGZUpgrades
         /// Re-asserts that the resolved catalog is still the one that produced the quote. Checked
         /// everywhere the save identity is re-checked; false cancels the transaction.
         /// </param>
+        /// <param name="onApplyThrew">
+        /// Told when <see cref="IUpgradePurchaseEffect.TryApply"/> throws; the purchase then rolls
+        /// back as if the provider had refused.
+        /// </param>
         /// <param name="ladder">
         /// Non-null when the row sells fewer levels than its record stores (#441). Then
         /// <paramref name="maxTier"/>, <paramref name="priceForLevel"/> and <paramref name="newLevel"/>
@@ -77,7 +81,8 @@ namespace Y4NGZUpgrades
             IUpgradePurchaseEffect effect = null,
             UpgradeRankRecord record = UpgradeRankRecord.Full,
             Func<bool> contextUnchanged = null,
-            LiveRankLadder ladder = null)
+            LiveRankLadder ladder = null,
+            Action<Exception> onApplyThrew = null)
         {
             chargedPrice = 0;
             newLevel = 0;
@@ -126,7 +131,11 @@ namespace Y4NGZUpgrades
             {
                 bool applied;
                 try { applied = effect.TryApply(storedRank); }
-                catch { applied = false; }
+                catch (Exception exception)
+                {
+                    applied = false;
+                    onApplyThrew?.Invoke(exception);
+                }
                 if (!applied)
                 {
                     try { effect.Rollback(); }

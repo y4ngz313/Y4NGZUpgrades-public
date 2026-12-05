@@ -23,10 +23,10 @@ public class IngameKeybinds : LcInputActions
     [InputAction("<Keyboard>/y", Name="[Y4NGZ] Field Tablet")]
     public InputAction FieldTablet { get; set; } = null!;
 
-    [InputAction("<Keyboard>/j", Name="[Y4NGZ] Command Net Transmit")]
+    [InputAction("<Keyboard>/j", Name="[Y4NGZ] Supervisor Transmit")]
     public InputAction CommandNetTransmit { get; set; } = null!;
 
-    [InputAction("<Keyboard>/v", Name="[Y4NGZ] Worklight Beacon")]
+    [InputAction("<Keyboard>/v", Name="[Y4NGZ] Worklights")]
     public InputAction WorklightBeacon { get; set; } = null!;
 
     [InputAction("<Mouse>/middleButton", Name="[Y4NGZ] Courier Drone Command")]
@@ -100,14 +100,8 @@ public class IngameKeybinds : LcInputActions
     [InputAction("<Mouse>/leftButton", Name="[Y4NGZ] Drone Pilot Flame")]
     public InputAction DronePilotFlame { get; set; } = null!;
 
-    [InputAction("<Mouse>/rightButton", Name="[Y4NGZ] Drone Pilot Grenade")]
-    public InputAction DronePilotGrenade { get; set; } = null!;
-
     [InputAction("<Keyboard>/e", Name="[Y4NGZ] Drone Pilot Lift")]
     public InputAction DronePilotLift { get; set; } = null!;
-
-    [InputAction("<Keyboard>/f", Name="[Y4NGZ] Drone Pilot Light")]
-    public InputAction DronePilotLight { get; set; } = null!;
 
     // "[Y4NGZ] Reload Weapon" moved to BetterArmory.ArmoryKeybinds with the weapons (#266). The
     // action name and its <Keyboard>/r default are unchanged there, so an existing rebind carries
@@ -167,9 +161,7 @@ public class IngameKeybinds : LcInputActions
             yield return DronePilotAscend;
             yield return DronePilotDescend;
             yield return DronePilotFlame;
-            yield return DronePilotGrenade;
             yield return DronePilotLift;
-            yield return DronePilotLight;
             yield return HotbarSlot1;
             yield return HotbarSlot2;
             yield return HotbarSlot3;

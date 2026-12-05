@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.CompilerServices;
 using Dawn;
 using UnityEngine;
@@ -5,22 +6,13 @@ using UnityEngine;
 namespace Y4NGZUpgrades
 {
     /// <summary>
-    /// Thin isolation shim over DawnLib, COPIED from what is now
-    /// BetterArmory/Weapons/DawnLibCompat.cs (#266). Calls remain isolated behind NoInlining
-    /// methods, and items register under the shared <c>y4ngz_upgrades</c> namespace.
-    ///
-    /// The namespace string is frozen: it is part of every registered item's identity, so the two
-    /// copies must keep using the same one. LUCKY-8's claim capsule is this side's only consumer.
+    /// Thin isolation shim over DawnLib for the courier drone's runtime assets and the token
+    /// coins' network prefabs and scrap items. Each call stays isolated behind a NoInlining method
+    /// so DawnLib is only touched when the caller runs.
     /// </summary>
     internal static class DawnLibCompat
     {
         internal const string ItemNamespace = "y4ngz_upgrades";
-
-        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
-        internal static void RegisterNetworkPrefab(GameObject prefab)
-        {
-            DawnLib.RegisterNetworkPrefab(prefab);
-        }
 
         [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
         internal static void FixMixerGroups(GameObject prefab)
@@ -29,13 +21,24 @@ namespace Y4NGZUpgrades
         }
 
         [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
-        internal static void RegisterItem(string itemKey, Item item)
+        internal static void RegisterNetworkPrefab(GameObject prefab)
         {
-            if (item == null || string.IsNullOrWhiteSpace(itemKey))
-                return;
+            DawnLib.RegisterNetworkPrefab(prefab);
+        }
 
+        /// <summary>
+        /// Defines <paramref name="item"/> as interior scrap under <c>yfourngz_upgrades:</c><paramref name="itemKey"/> (DawnLib's spelling of the namespace <c>y4ngz_upgrades</c>)
+        /// with one weight on every moon. DawnLib applies the weight on every
+        /// <c>RoundManager.SpawnScrapInLevel</c>; it is fixed at this call, so a config change
+        /// applies at the next launch. Zero still defines the entry and keeps it out of the spawn.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+        internal static void RegisterScrapItem(string itemKey, Item item, int weight)
+        {
             NamespacedKey<DawnItemInfo> key = NamespacedKey<DawnItemInfo>.From(ItemNamespace, itemKey);
-            DawnLib.DefineItem(key, item, builder => { });
+            int clamped = Math.Max(0, weight);
+            DawnLib.DefineItem(key, item, builder =>
+                builder.DefineScrap(scrap => scrap.SetWeights(w => w.SetGlobalWeight(clamped))));
         }
     }
 }

@@ -6,20 +6,6 @@ using UnityEngine;
 
 namespace Y4NGZUpgrades.Gui;
 
-[Serializable]
-internal class PlayerLevelData
-{
-    public List<string> suits     = new();
-    public List<string> cosmetics = new();
-    // This entitlement migration runs once per resolved save identity. It is deliberately
-    // separate from the cosmetic list: a later external MoreCompany selection is equipment
-    // truth, not a new free entitlement.
-    public bool cosmeticInitialImportCompleted;
-    // Emotes are NOT tracked here - TooManyEmotes ships its own shop, save
-    // path (TooManyEmotes.UnlockedEmotes), and sync RPCs. The PLAYER LEVEL
-    // emote section calls SessionManager.UnlockEmoteLocal directly.
-}
-
 // Per-save, on-disk unlock store for the PLAYER LEVEL tab.
 // File: BepInEx/config/Y4NGZPlayerLevel/<saveFileName>.json
 //
@@ -71,8 +57,16 @@ internal static class PlayerLevelStore
                 _data = JsonUtility.FromJson<PlayerLevelData>(File.ReadAllText(path))
                         ?? new PlayerLevelData();
             }
-            catch
+            catch (Exception e)
             {
+                if (LogGate.Once("Y4NGZUpgrades.PlayerLevel.unreadable:" + path, LogScope.Session))
+                {
+                    Plugin.CustomLogger?.LogError(
+                        $"[Y4NGZUpgrades.PlayerLevel] Unreadable player level file '{path}' ({e.GetType().Name}: {e.Message}); "
+                        + "unlocks start fresh and the next save overwrites the file; restore a copy of the file before unlocking anything.");
+                    Plugin.CustomLogger?.LogDebug($"[Y4NGZUpgrades.PlayerLevel] Unreadable player level file detail: {e}");
+                }
+
                 _data = new PlayerLevelData();
             }
         }
@@ -86,12 +80,11 @@ internal static class PlayerLevelStore
         return _data;
     }
 
-    // Files written before save keys grew their "#<guid>" suffix are named after the bare slot
-    // ("LCSaveFile1.json"). Rename such a file into the identity-keyed name exactly once, so the
-    // unlocks it holds survive and the file becomes prunable like every other managed store.
+    // A bare-slot file ("LCSaveFile1.json") is renamed into the identity-keyed name on first load,
+    // so its unlocks are kept and the file is prunable like every other managed store.
     //
-    // Only ever runs for a local identity-keyed save. While joined to a remote host the key is
-    // "HOST#<hostGuid>" and this client's legacy unlocks must not be pulled into the host scope.
+    // Runs only for a local identity-keyed save; while joined, the key is "HOST#<hostGuid>" and
+    // this client's bare-slot unlocks stay out of the host scope.
     private static void AdoptLegacyBareSlotFile(string key, string identityPath)
     {
         try
@@ -114,7 +107,8 @@ internal static class PlayerLevelStore
         }
         catch (Exception e)
         {
-            Plugin.CustomLogger?.LogWarning($"[PlayerLevelStore] legacy adoption failed: {e.Message}");
+            if (LogGate.Once("Y4NGZUpgrades.PlayerLevel.adopt:" + key, LogScope.Round))
+                Plugin.CustomLogger?.LogWarning($"[PlayerLevelStore] legacy adoption failed: {e.Message}");
         }
     }
 
@@ -137,20 +131,9 @@ internal static class PlayerLevelStore
         }
         catch (Exception e)
         {
-            Plugin.CustomLogger?.LogWarning($"[PlayerLevelStore] save failed: {e.Message}");
+            if (LogGate.Once("Y4NGZUpgrades.PlayerLevel.save:" + _key, LogScope.Round))
+                Plugin.CustomLogger?.LogWarning($"[PlayerLevelStore] save failed: {e.Message}");
         }
-    }
-
-    public static void ResetCurrentSave()
-    {
-        if (!SaveKey.TryGetCurrentExistingOrSlot(out string key))
-        {
-            _key = null;
-            _data = new PlayerLevelData();
-            return;
-        }
-
-        DeleteForKey(key);
     }
 
     internal static bool DeleteForKey(string key)
@@ -167,7 +150,8 @@ internal static class PlayerLevelStore
         }
         catch (Exception e)
         {
-            Plugin.CustomLogger?.LogWarning($"[PlayerLevelStore] reset failed: {e.Message}");
+            if (LogGate.Once("Y4NGZUpgrades.PlayerLevel.reset:" + key, LogScope.Round))
+                Plugin.CustomLogger?.LogWarning($"[PlayerLevelStore] reset failed: {e.Message}");
         }
 
         if (string.Equals(_key, key, StringComparison.OrdinalIgnoreCase))
@@ -176,6 +160,24 @@ internal static class PlayerLevelStore
             _data = new PlayerLevelData();
         }
         return deleted;
+    }
+
+    /// <summary>
+    /// Writes <paramref name="record"/> as the level file of <paramref name="key"/> and makes it the
+    /// cached data when that key is the live one. False, writing nothing, for a blank key or no
+    /// record; a disk failure throws to the caller.
+    /// </summary>
+    internal static bool WriteRecord(string key, PlayerLevelData record)
+    {
+        if (string.IsNullOrWhiteSpace(key) || record == null)
+            return false;
+
+        if (!Directory.Exists(SaveDir)) Directory.CreateDirectory(SaveDir);
+        SaveDataFile.WriteAllLinesAtomic(GetPath(key), new[] { JsonUtility.ToJson(record, true) });
+
+        if (string.Equals(_key, key, StringComparison.OrdinalIgnoreCase))
+            _data = record;
+        return true;
     }
 
     // Re-evaluate the active save file (e.g. after StartOfRound.Start fires

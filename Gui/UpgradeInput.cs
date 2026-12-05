@@ -56,7 +56,7 @@ namespace Y4NGZUpgrades.Gui
             return action != null && index >= 0 ? action.bindings[index].effectivePath ?? string.Empty : string.Empty;
         }
 
-        internal static int FindKeyboardMouseBindingIndex(InputAction action)
+        private static int FindKeyboardMouseBindingIndex(InputAction action)
         {
             if (action == null)
                 return -1;
@@ -89,9 +89,45 @@ namespace Y4NGZUpgrades.Gui
             return action != null ? action.ReadValue<Vector2>() : Vector2.zero;
         }
 
-        internal static string VanillaDisplayLabel(string actionName, string fallback)
+        /// <summary>
+        /// The display string of a vanilla action's first keyboard/mouse composite, so vanilla's
+        /// WASD Move reads "W/A/S/D" (rebinds included) where DisplayLabel would show one part.
+        /// Vanilla's asset has no control groups, so a part's default device path also counts.
+        /// </summary>
+        internal static string VanillaCompositeDisplayLabel(string actionName, string fallback)
         {
-            return DisplayLabel(ResolveVanillaAction(actionName), fallback);
+            InputAction action = ResolveVanillaAction(actionName);
+            if (action == null)
+                return fallback ?? string.Empty;
+
+            try
+            {
+                for (int index = 0; index + 1 < action.bindings.Count; index++)
+                {
+                    InputBinding part = action.bindings[index + 1];
+                    if (!action.bindings[index].isComposite || !part.isPartOfComposite)
+                        continue;
+
+                    bool keyboardMouse = (!string.IsNullOrWhiteSpace(part.groups)
+                            && part.groups.IndexOf("KeyboardAndMouse", StringComparison.OrdinalIgnoreCase) >= 0)
+                        || (part.path != null
+                            && (part.path.StartsWith("<Keyboard>", StringComparison.Ordinal)
+                                || part.path.StartsWith("<Mouse>", StringComparison.Ordinal)));
+                    if (!keyboardMouse)
+                        continue;
+
+                    string label = action.GetBindingDisplayString(index);
+                    return string.IsNullOrWhiteSpace(label)
+                        ? fallback ?? string.Empty
+                        : label.Trim().ToUpperInvariant();
+                }
+            }
+            catch
+            {
+                return fallback ?? string.Empty;
+            }
+
+            return fallback ?? string.Empty;
         }
     }
 }

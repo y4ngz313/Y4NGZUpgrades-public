@@ -73,6 +73,25 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
+        /// A peer that joins after landing never receives the round-start event; true when its
+        /// round may open now. <paramref name="sessionLive"/> is false while the peer disconnects:
+        /// the local player and <c>shipHasLanded</c> outlive the abandoned round for the frames the
+        /// shutdown takes, and a round opened then would stay active into the next lobby.
+        /// </summary>
+        internal bool ShouldBeginLateJoin(bool sessionLive, bool saveKeyResolved, bool shipHasLanded, bool inShipPhase, bool shipIsLeaving)
+        {
+            return sessionLive
+                   && CctvLateJoinLifecycle.ShouldInitializePersonalRound(
+                       Active,
+                       saveKeyResolved,
+                       isLocalPlayerReady: true,
+                       isMapReady: true,
+                       shipHasLanded,
+                       inShipPhase,
+                       shipIsLeaving);
+        }
+
+        /// <summary>
         /// The round ended in a way that pays nothing (disconnect, game over, ship reset).
         /// Clears both halves so neither a stale Active nor a stale Finalized survives into
         /// the next round.

@@ -1,19 +1,25 @@
 namespace Y4NGZUpgrades.Gui;
 
-/// <summary>Where imported Late Game Upgrades rows live in the player menu (#435).</summary>
+/// <summary>How the player menu lays out perks and imported Late Game Upgrades rows (#435, #701).</summary>
 internal enum LguUpgradeLayout
 {
-    /// <summary>In their authored class trees, gated and connected like any other row.</summary>
+    /// <summary>
+    /// The native perks in their class trees, with the imported rows inside those trees, gated by
+    /// the same class ranks and requirements as any other row.
+    /// </summary>
     ClassTrees,
 
-    /// <summary>In one flat Augments catalog with no gates and no branch lines.</summary>
+    /// <summary>
+    /// The imported rows on their own flat UPGRADES page with no gates and no requirements; the
+    /// native perks keep the class trees and their rank gates (#806).
+    /// </summary>
     SeparateCatalog
 }
 
 /// <summary>The upgrade screen a menu route lands on.</summary>
 internal enum UpgradeCatalogView
 {
-    /// <summary>The native class trees.</summary>
+    /// <summary>The native PERKS page: the class tabs and drawn tree, in both layouts.</summary>
     ClassTrees,
 
     /// <summary>The flat Augments catalog of imported rows.</summary>
@@ -38,10 +44,11 @@ internal static class LguCatalogLayout
     internal const LguUpgradeLayout DefaultLayout = LguUpgradeLayout.SeparateCatalog;
 
     /// <summary>
-    /// Whether a catalog pass registers imported rows in the flat Augments catalog. While the
-    /// resolved policy hides the native catalog (LGU-only mode with Late Game Upgrades integrated)
-    /// it always does, whatever the configured layout: the class trees would hold nothing native.
-    /// Otherwise the configured layout decides, and an unrecognised value keeps the class trees.
+    /// Whether a catalog pass keeps the imported rows out of the class trees, on the flat Augments
+    /// catalog (#701). While the resolved policy hides the native
+    /// catalog (LGU-only mode with Late Game Upgrades integrated) it always does, whatever the
+    /// configured layout: the class trees would hold nothing native. Otherwise the configured layout
+    /// decides, and an unrecognised value keeps the class trees.
     /// </summary>
     internal static bool UsesFlatCatalog(LguUpgradeLayout configured, bool nativeCatalogHidden)
     {

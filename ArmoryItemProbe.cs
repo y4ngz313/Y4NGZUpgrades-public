@@ -14,7 +14,8 @@ namespace Y4NGZUpgrades
     /// twice and wearing two fire rigs.
     ///
     /// So the check survives as a full-type-name scan. The moved files deliberately kept their
-    /// original <c>Y4NGZUpgrades.Weapons</c> namespace, which is what makes this reliable.
+    /// original <c>Y4NGZUpgrades.Weapons</c> namespace, which is what makes this reliable. The ammo
+    /// pickup's companion shares that namespace but marks ammo, not a weapon, so it never counts.
     ///
     /// It is the declared answer to that question on this side of the split (#267), and it now
     /// also classifies two-handed weapon stows (<see cref="Interactive.HeldItemStowService"/>) and
@@ -37,7 +38,8 @@ namespace Y4NGZUpgrades
                     continue;
 
                 string fullName = component.GetType().FullName;
-                if (fullName != null && fullName.StartsWith(WeaponNamespacePrefix, System.StringComparison.Ordinal))
+                if (fullName != null && fullName.StartsWith(WeaponNamespacePrefix, System.StringComparison.Ordinal)
+                    && fullName != ArmoryBridge.AmmoPickupTypeName)
                     return true;
             }
 

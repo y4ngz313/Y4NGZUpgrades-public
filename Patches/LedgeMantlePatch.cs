@@ -8,7 +8,6 @@ using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.Rendering;
-using Y4NGZInteractions.InteractionAnimationApi;
 using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Upgrades;
 
@@ -27,21 +26,17 @@ namespace Y4NGZUpgrades.Patches
         private const float WALL_TO_LEDGE_FORWARD_OFFSET = 0.15f;
         private const float DESTINATION_FORWARD_PADDING = 0.35f;
         private const float CAPSULE_SKIN = 0.05f;
-        private const float LIFT_SEGMENT_FRACTION = 0.6f;
         // Return control (and complete the over-the-ledge motion) at this fraction of the mantle
         // rather than 1.0: the last sliver of the clip is just a slow settle that reads as messy, so
-        // finishing early makes the top-out feel snappier and hands movement back sooner.
-        private const float MANTLE_FINISH_T = 0.9f;
-        // The lift target rises this far ABOVE the ledge top before the forward move, so the torso
-        // and legs clear the ledge lip instead of passing through it (reduces body clipping).
-        private const float MANTLE_LIFT_CLEARANCE = 0.28f;
+        // finishing early makes the top-out feel snappier and hands movement back sooner. The
+        // animation session plays that settle to the clip's end.
+        private const float MANTLE_FINISH_T = EscapeArtistMovementRules.MantleGameplayFraction;
         private const float MANTLE_WALL_SCAN_START_HEIGHT = 0.45f;
         private const float MANTLE_WALL_SCAN_STEP = 0.3f;
         private const float MANTLE_LEDGE_SCAN_STEP = 0.25f;
         private const float MANTLE_INTERIOR_CEILING_CHECK_DISTANCE = 12f;
         private const float MANTLE_PATH_RADIUS_INSET = 0.08f;
 
-        private static bool _handlersRegistered;
         private static float _nextRetryTime;
         private static float _cooldownEnd;
         private static readonly Dictionary<ulong, RemoteMantlePresentation> RemoteMantles =
@@ -72,10 +67,10 @@ namespace Y4NGZUpgrades.Patches
         private static bool _mantleOccluderDumpDone;
         private static bool _mantleHideResolved;
         private static Renderer[] _mantleBodyLods = Array.Empty<Renderer>();
-        private static int[] _mantleBodyLodSavedLayers = Array.Empty<int>();
+        private static PresentationRestoreTarget<int>[] _mantleBodyLodLayers = Array.Empty<PresentationRestoreTarget<int>>();
         private static int _mantleFpHiddenLayer = -1;
         private static Renderer[] _mantleHeadCosmetics = Array.Empty<Renderer>();
-        private static bool[] _mantleHeadCosmeticSavedEnabled = Array.Empty<bool>();
+        private static PresentationRestoreTarget<bool>[] _mantleHeadCosmeticEnabled = Array.Empty<PresentationRestoreTarget<bool>>();
         private static bool _mantleBodyForceHidden;
         private static bool _mantleFpArmRenderersResolved;
         private static Renderer[] _mantleFpArmRenderers = Array.Empty<Renderer>();
@@ -131,55 +126,47 @@ namespace Y4NGZUpgrades.Patches
         // Camera-space forward depth the FP viewmodel hands are projected to when grabbing a ledge.
         private const float MANTLE_FP_GRAB_DEPTH = 0.5f;
 
-        private static bool _fallFieldsResolved;
-        private static FieldInfo _fallValueField;
-        private static FieldInfo _fallValueUncappedField;
-
-        private static bool _externalForcesResolved;
-        private static FieldInfo _externalForcesField;
-
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
-        {
-            RegisterNetworkHandlers();
-        }
-
-        // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
-        // StartOfRound.StartGame, which never runs on a client (#214).
+        // Per-round reset, dispatched by RoundLifecycle.RoundStarted.
         internal static void OnRoundStarted()
         {
-            RegisterNetworkHandlers();
             _nextRetryTime = 0f;
             _cooldownEnd = 0f;
-            AbortMantle("start-game");
+            AbortMantle("start-game", MovementEndPath.RoundReset);
             ClearRemoteMantlePresentations("start-game");
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
-            AbortMantle("end-of-game");
+            AbortMantle("end-of-game", MovementEndPath.RoundReset);
             ClearRemoteMantlePresentations("end-of-game");
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(player))
                 return;
 
-            RegisterNetworkHandlers();
-            DumpMovementPatchOwnersOnce(__instance);
+            DumpMovementPatchOwnersOnce(player);
             if (_mantleActive)
             {
-                UpdateMantle(__instance);
+                UpdateMantle(player);
                 return;
             }
 
-            TryStartMantle(__instance);
+            TryStartMantle(player);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
+        [HarmonyPrefix]
+        private static void PrePlayerUpdate(PlayerControllerB __instance)
+        {
+            if (!_mantleActive || __instance == null || __instance != _mantlePlayer)
+                return;
+
+            // Keep vanilla's Update() from applying a half-frame of gravity/fall displacement
+            // before PostPlayerUpdate -> UpdateMantle moves the player along the mantle curve.
+            ZeroMovementForces(__instance);
+            ZeroFallValues(__instance);
         }
 
         // Priority -100: seechela First-Person View patches the same method at priority 0 and
@@ -195,7 +182,7 @@ namespace Y4NGZUpgrades.Patches
             if (__instance == null)
                 return;
 
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(__instance))
             {
                 ApplyRemoteMantleBodyGrabIK(__instance);
                 return;
@@ -219,11 +206,15 @@ namespace Y4NGZUpgrades.Patches
             // downstream solve sees the actual rendered orientation.
             PanicSlidePatch.ApplyMovementLookLimit(__instance);
 
-            // The Diagnostics debug third-person cam is the SAME gameplayCamera moved 2.5m
-            // behind the player and it force-enables the body renderers to show the local body.
-            // Behind the player the head can't block the view, so our FP body-hide must yield —
-            // otherwise it re-hides the body the debug cam is trying to show (player invisible
-            // in third person). Restore the body and skip the hide while that cam is active.
+            // The Diagnostics debug third-person cam moves the SAME gameplayCamera behind the
+            // player (2.5 m at its default orbit) and shows the local body itself, so the mantle
+            // releases its body force-hide there (otherwise the body would vanish in third
+            // person). The LOD layer, head-cosmetic and head-costume hides stay in place. Debug
+            // Tools captures renderer state when its camera turns on: turned on before the
+            // mantle, that capture is the pre-mantle state; turned on during the mantle, it holds
+            // the mantle's own values. Turning it off before the mantle ends hands those back,
+            // and the mantle end then puts back the pre-mantle values. A camera still on at the
+            // mantle end restores the mantle's values when it turns off; only Debug Tools can fix that.
             // The FP arms are a camera-matched viewmodel: they follow the gameplay camera, so when
             // the debug cam moves it behind the player they render as a phantom extra pair of arms
             // in the third-person view. The full-body clip already shows the mantle on the real
@@ -232,7 +223,8 @@ namespace Y4NGZUpgrades.Patches
             // (one view at a time) hides them from third-person without affecting the FP view.
             if (IsDebugThirdPersonCamActive())
             {
-                RestoreLocalMantleBody();
+                if (_mantleBodyForceHidden)
+                    SetMantleBodyForceHidden(__instance, false);
                 SetMantleFirstPersonArmsHidden(__instance, true);
                 RestoreMantleViewOccluders();
             }
@@ -276,6 +268,7 @@ namespace Y4NGZUpgrades.Patches
                 return;
             }
 
+            EscapeArtistLatencyProbe.Input(EscapeProbeKind.Mantle, player);
             BeginMantle(player, probe);
         }
 
@@ -381,7 +374,7 @@ namespace Y4NGZUpgrades.Patches
             Vector3 startPosition = wallContact;
             Vector3 endPosition = new Vector3(destinationFeet.x, destinationFeet.y + transformToFeetY, destinationFeet.z);
             Vector3 liftPosition = new Vector3(startPosition.x, endPosition.y, startPosition.z);
-            Vector3 liftPathPosition = liftPosition + Vector3.up * MANTLE_LIFT_CLEARANCE;
+            Vector3 liftPathPosition = liftPosition + Vector3.up * EscapeArtistMovementRules.MantleLiftClearanceMeters;
 
             Vector3 liftFeet = liftPathPosition;
             liftFeet.y -= transformToFeetY;
@@ -519,40 +512,14 @@ namespace Y4NGZUpgrades.Patches
 
         private static void BeginMantle(PlayerControllerB player, MantleProbe probe)
         {
-            if (LCInteractionAnimationAPI.TryGetActiveInteraction(
-                    player,
-                    InteractionAnimationPresentationKind.BodyWorld,
-                    out InteractionAnimationHandle activeBodyHandle))
-            {
-                LCInteractionAnimationAPI.TryStopInteraction(
-                    activeBodyHandle,
-                    InteractionAnimationStopReason.Interrupted);
-            }
-            if (LCInteractionAnimationAPI.TryGetActiveInteraction(
-                    player,
-                    InteractionAnimationPresentationKind.DedicatedLocalViewmodel,
-                    out InteractionAnimationHandle activeViewmodelHandle))
-            {
-                LCInteractionAnimationAPI.TryStopInteraction(
-                    activeViewmodelHandle,
-                    InteractionAnimationStopReason.Interrupted);
-            }
-            if (LCInteractionAnimationAPI.TryGetActiveInteraction(
-                    player,
-                    InteractionAnimationPresentationKind.BodyWorld,
-                    out _) ||
-                LCInteractionAnimationAPI.TryGetActiveInteraction(
-                    player,
-                    InteractionAnimationPresentationKind.DedicatedLocalViewmodel,
-                    out _))
-            {
+            if (PanicSlidePatch.StopActiveInteractions(player))
                 return;
-            }
 
-            // F-ESCAPE-3: the authored clip is presentation, the lift is gameplay. A missing or
-            // contract-rejected movement bundle used to delete the mantle outright (no motion, no
-            // stamina, no message). Mantle anyway and explain the missing animation once.
-            if (!SlideAnimationBridge.BeginMantle(player, probe.Tall))
+            // The authored clip is presentation, the lift is gameplay. A mantle session that does
+            // not start must not delete the mantle (motion, stamina, message): mantle anyway and
+            // explain the missing animation once.
+            float duration = ResolveMantleDuration(probe);
+            if (!SlideAnimationBridge.BeginMantle(player, probe.Tall, duration))
                 PanicSlidePatch.NotifyMovementAnimationUnavailableOnce();
 
             _mantlePlayer = player;
@@ -562,7 +529,7 @@ namespace Y4NGZUpgrades.Patches
             _mantleLastSafePosition = probe.StartPosition;
             _mantleLedgeGripCenter = probe.LedgeGripCenter;
             _mantleWallNormal = probe.WallNormal;
-            _mantleDuration = ResolveMantleDuration(probe);
+            _mantleDuration = duration;
             _mantleStartedAt = Time.time;
             // F-ESCAPE-2: lets AbortMantle refund the stamina when the mantle dies on its first
             // Update frame instead of charging for a lift that never moved the player.
@@ -584,7 +551,7 @@ namespace Y4NGZUpgrades.Patches
             ApplyStaminaCost(player);
             PanicSlidePatch.BeginFirstPersonMovementPresentation(player, showBody: false);
 
-            float remoteSessionSeconds = _mantleDuration * MANTLE_FINISH_T;
+            float remoteSessionSeconds = EscapeArtistMovementRules.MantleGameplaySeconds(_mantleDuration);
             SendMantleStart(
                 player.playerClientId,
                 probe.Tall ? (byte)1 : (byte)0,
@@ -597,7 +564,7 @@ namespace Y4NGZUpgrades.Patches
         {
             if (player == null || player != _mantlePlayer)
             {
-                AbortMantle("player-changed");
+                AbortMantle("player-changed", MovementEndPath.Cancelled);
                 return;
             }
 
@@ -607,13 +574,13 @@ namespace Y4NGZUpgrades.Patches
             // the ledge — on the Inverse Teleporter that can be fatal. Bail without restoring.
             if (player.teleportingThisFrame || player.teleportedLastFrame)
             {
-                AbortMantle("teleported", restorePosition: false);
+                AbortMantle("teleported", MovementEndPath.Cancelled, restorePosition: false);
                 return;
             }
 
             if (ShouldAbortMantle(player))
             {
-                AbortMantle("aborted");
+                AbortMantle("aborted", player.isPlayerDead ? MovementEndPath.PlayerDied : MovementEndPath.SpecialInteract);
                 return;
             }
 
@@ -625,7 +592,7 @@ namespace Y4NGZUpgrades.Patches
             if (!HasSweptCapsuleClearance(player.thisController, player.transform.position, target, mask))
             {
                 SetPlayerPosition(player, _mantleLastSafePosition);
-                AbortMantle("path-blocked");
+                AbortMantle("path-blocked", MovementEndPath.Cancelled);
                 return;
             }
 
@@ -654,43 +621,15 @@ namespace Y4NGZUpgrades.Patches
 
         private static Vector3 EvaluateMantlePosition(float t)
         {
-            // Lift target overshoots above the ledge top so the body clears the lip before moving
-            // forward, then the over-segment settles it back down onto the ledge.
-            Vector3 liftTarget = _mantleLiftPosition + Vector3.up * MANTLE_LIFT_CLEARANCE;
+            float landingY = _mantleEndPosition.y;
+            EscapeArtistMovementRules.MantleCurve(
+                t, _mantleStartPosition.y - landingY, _mantleLiftPosition.y - landingY,
+                out float rise, out float over, out float heightAboveLanding);
 
-            Vector3 position;
-            if (t <= LIFT_SEGMENT_FRACTION)
-            {
-                float liftT = Mathf.Clamp01(t / LIFT_SEGMENT_FRACTION);
-                liftT = Mathf.SmoothStep(0f, 1f, liftT);
-                position = Vector3.Lerp(_mantleStartPosition, liftTarget, liftT);
-            }
-            else
-            {
-                // Complete the forward motion by MANTLE_FINISH_T (not 1.0) so control returns with
-                // the player already on the ledge instead of mid-settle.
-                float overSpan = Mathf.Max(0.0001f, MANTLE_FINISH_T - LIFT_SEGMENT_FRACTION);
-                float overT = Mathf.Clamp01((t - LIFT_SEGMENT_FRACTION) / overSpan);
-                overT = Mathf.SmoothStep(0f, 1f, overT);
-                position = Vector3.Lerp(liftTarget, _mantleEndPosition, overT);
-            }
-
-            position.y -= PanicSlideUpgrade.MANTLE_BODY_LOWER_METERS * EvaluateMantleBodyLowerWeight(t);
+            Vector3 liftTarget = _mantleLiftPosition + Vector3.up * EscapeArtistMovementRules.MantleLiftClearanceMeters;
+            Vector3 position = Vector3.Lerp(Vector3.Lerp(_mantleStartPosition, liftTarget, rise), _mantleEndPosition, over);
+            position.y = landingY + heightAboveLanding;
             return position;
-        }
-
-        private static float EvaluateMantleBodyLowerWeight(float t)
-        {
-            float rampOutFraction = Mathf.Clamp01(PanicSlideUpgrade.MANTLE_BODY_LOWER_RAMP_OUT_FRACTION);
-            if (rampOutFraction <= 0.0001f)
-                return t >= 1f ? 0f : 1f;
-
-            float rampStart = 1f - rampOutFraction;
-            if (t <= rampStart)
-                return 1f;
-
-            float rampT = Mathf.Clamp01((t - rampStart) / rampOutFraction);
-            return 1f - Mathf.SmoothStep(0f, 1f, rampT);
         }
 
         // Info level on purpose: the BepInEx disk logger drops Debug lines, and these numbers
@@ -1113,7 +1052,7 @@ namespace Y4NGZUpgrades.Patches
                 {
                     Renderer renderer = _mantleBodyLods[i];
                     if (renderer != null && renderer.gameObject != null)
-                        renderer.gameObject.layer = _mantleFpHiddenLayer;
+                        renderer.gameObject.layer = _mantleBodyLodLayers[i].Apply(renderer.gameObject.layer, _mantleFpHiddenLayer);
                 }
             }
 
@@ -1131,7 +1070,7 @@ namespace Y4NGZUpgrades.Patches
             {
                 Renderer renderer = _mantleHeadCosmetics[i];
                 if (renderer != null)
-                    renderer.enabled = false;
+                    renderer.enabled = _mantleHeadCosmeticEnabled[i].Apply(renderer.enabled, false);
             }
         }
 
@@ -1160,23 +1099,23 @@ namespace Y4NGZUpgrades.Patches
             for (int i = 0; i < _mantleBodyLods.Length; i++)
             {
                 Renderer renderer = _mantleBodyLods[i];
-                if (renderer != null && renderer.gameObject != null && i < _mantleBodyLodSavedLayers.Length)
-                    renderer.gameObject.layer = _mantleBodyLodSavedLayers[i];
+                if (renderer != null && renderer.gameObject != null && i < _mantleBodyLodLayers.Length)
+                    renderer.gameObject.layer = _mantleBodyLodLayers[i].End(renderer.gameObject.layer);
             }
 
             for (int i = 0; i < _mantleHeadCosmetics.Length; i++)
             {
                 Renderer renderer = _mantleHeadCosmetics[i];
-                if (renderer != null && i < _mantleHeadCosmeticSavedEnabled.Length)
-                    renderer.enabled = _mantleHeadCosmeticSavedEnabled[i];
+                if (renderer != null && i < _mantleHeadCosmeticEnabled.Length)
+                    renderer.enabled = _mantleHeadCosmeticEnabled[i].End(renderer.enabled);
             }
 
             _mantleHideResolved = false;
             _mantleBodyLods = Array.Empty<Renderer>();
-            _mantleBodyLodSavedLayers = Array.Empty<int>();
+            _mantleBodyLodLayers = Array.Empty<PresentationRestoreTarget<int>>();
             _mantleFpHiddenLayer = -1;
             _mantleHeadCosmetics = Array.Empty<Renderer>();
-            _mantleHeadCosmeticSavedEnabled = Array.Empty<bool>();
+            _mantleHeadCosmeticEnabled = Array.Empty<PresentationRestoreTarget<bool>>();
         }
 
         private static void ResolveMantleHideTargets(PlayerControllerB player)
@@ -1193,19 +1132,23 @@ namespace Y4NGZUpgrades.Patches
             AddRenderer(player.thisPlayerModelLOD1, lods);
             AddRenderer(player.thisPlayerModelLOD2, lods);
             _mantleBodyLods = lods.ToArray();
-            _mantleBodyLodSavedLayers = new int[_mantleBodyLods.Length];
+            _mantleBodyLodLayers = new PresentationRestoreTarget<int>[_mantleBodyLods.Length];
             for (int i = 0; i < _mantleBodyLods.Length; i++)
-                _mantleBodyLodSavedLayers[i] = _mantleBodyLods[i] != null && _mantleBodyLods[i].gameObject != null
-                    ? _mantleBodyLods[i].gameObject.layer
-                    : 0;
+                _mantleBodyLodLayers[i] = new PresentationRestoreTarget<int>(
+                    _mantleBodyLods[i] != null && _mantleBodyLods[i].gameObject != null
+                        ? _mantleBodyLods[i].gameObject.layer
+                        : 0,
+                    PresentationRestoreRule.LastOutsideWrite);
 
             var cosmetics = new System.Collections.Generic.List<Renderer>();
             AddRenderersUnder(player.localVisor, cosmetics);
             AddRenderersUnder(player.headCostumeContainerLocal, cosmetics);
             _mantleHeadCosmetics = cosmetics.ToArray();
-            _mantleHeadCosmeticSavedEnabled = new bool[_mantleHeadCosmetics.Length];
+            _mantleHeadCosmeticEnabled = new PresentationRestoreTarget<bool>[_mantleHeadCosmetics.Length];
             for (int i = 0; i < _mantleHeadCosmetics.Length; i++)
-                _mantleHeadCosmeticSavedEnabled[i] = _mantleHeadCosmetics[i] != null && _mantleHeadCosmetics[i].enabled;
+                _mantleHeadCosmeticEnabled[i] = new PresentationRestoreTarget<bool>(
+                    _mantleHeadCosmetics[i] != null && _mantleHeadCosmetics[i].enabled,
+                    PresentationRestoreRule.LastOutsideWrite);
         }
 
         private static void AddRenderer(Renderer renderer, System.Collections.Generic.List<Renderer> renderers)
@@ -1651,16 +1594,7 @@ namespace Y4NGZUpgrades.Patches
 
             // The body metarig is the "metarig" whose parent is "ScavengerModel" (NOT the
             // first-person "ScavengerModelArmsOnly" viewmodel rig).
-            Transform bodyMetarig = null;
-            foreach (Transform t in player.GetComponentsInChildren<Transform>(true))
-            {
-                if (string.Equals(t.name, "metarig", StringComparison.Ordinal) &&
-                    t.parent != null && string.Equals(t.parent.name, "ScavengerModel", StringComparison.Ordinal))
-                {
-                    bodyMetarig = t;
-                    break;
-                }
-            }
+            Transform bodyMetarig = EscapeArtistBodyMetarig.Resolve(player);
             if (bodyMetarig == null)
                 return;
 
@@ -1733,7 +1667,7 @@ namespace Y4NGZUpgrades.Patches
             _mantleOccluderCandidates = player.GetComponentsInChildren<Renderer>(true);
         }
 
-        private static Transform FindDeep(Transform root, string name)
+        internal static Transform FindDeep(Transform root, string name)
         {
             if (root == null)
                 return null;
@@ -1751,8 +1685,38 @@ namespace Y4NGZUpgrades.Patches
         // Reflection read of Y4NGZDebugTools.DebugGUI.ThirdPersonCam (a separate mod assembly;
         // absent when Diagnostics isn't installed → treated as false).
         private static bool _debugThirdPersonResolved;
-        private static System.Reflection.FieldInfo _debugThirdPersonField;
-        private static System.Reflection.FieldInfo _debugStaticCamField;
+        private static HarmonyLib.AccessTools.FieldRef<bool> _debugThirdPersonRef;
+        private static HarmonyLib.AccessTools.FieldRef<bool> _debugStaticCamRef;
+
+        private static HarmonyLib.AccessTools.FieldRef<bool> ResolveDebugBoolRef(Type type, string fieldName, string gateName)
+        {
+            try
+            {
+                System.Reflection.FieldInfo field = type.GetField(fieldName,
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (field == null)
+                {
+                    Plugin.Log?.LogWarning(
+                        "[Panic Slide] Y4NGZDebugTools.DebugGUI is loaded but its " + fieldName + " field could not be resolved; the " + gateName + " gate is disabled.");
+                    return null;
+                }
+
+                if (field.FieldType != typeof(bool))
+                {
+                    Plugin.Log?.LogWarning(
+                        "[Panic Slide] Y4NGZDebugTools.DebugGUI." + fieldName + " is not a bool; the " + gateName + " gate is disabled.");
+                    return null;
+                }
+
+                return HarmonyLib.AccessTools.StaticFieldRefAccess<bool>(field);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Panic Slide] failed to resolve Y4NGZDebugTools.DebugGUI." + fieldName + "; the " + gateName + " gate is disabled: " + ex.Message);
+                return null;
+            }
+        }
 
         internal static bool IsDebugThirdPersonCamActive()
         {
@@ -1774,42 +1738,39 @@ namespace Y4NGZUpgrades.Patches
 
                     if (type != null)
                     {
-                        _debugThirdPersonField = type.GetField("ThirdPersonCam",
-                            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                        _debugThirdPersonRef = ResolveDebugBoolRef(type, "ThirdPersonCam", "debug third-person camera");
                         // The debug tools have a second external-body view: "Freeze Camera Here"
                         // (StaticCamActive). Their own view-state patch treats the pair as one
                         // condition (ThirdPersonCam || StaticCamActive) — mirror that here so
                         // every debug-cam guard covers both modes.
-                        _debugStaticCamField = type.GetField("StaticCamActive",
-                            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                        if (_debugThirdPersonField == null)
-                            Plugin.Log?.LogWarning(
-                                "[Panic Slide] Y4NGZDebugTools.DebugGUI is loaded but its ThirdPersonCam field could not be resolved; the debug third-person camera gate is disabled.");
-                        if (_debugStaticCamField == null)
-                            Plugin.Log?.LogWarning(
-                                "[Panic Slide] Y4NGZDebugTools.DebugGUI is loaded but its StaticCamActive field could not be resolved; the frozen-camera gate is disabled.");
+                        _debugStaticCamRef = ResolveDebugBoolRef(type, "StaticCamActive", "frozen-camera");
                     }
                 }
                 catch (Exception ex)
                 {
-                    _debugThirdPersonField = null;
                     Plugin.Log?.LogWarning(
-                        "[Panic Slide] failed to resolve Y4NGZDebugTools.DebugGUI.ThirdPersonCam: " + ex.Message);
+                        "[Panic Slide] failed to resolve Y4NGZDebugTools.DebugGUI: " + ex.Message);
                 }
             }
 
             try
             {
-                if (_debugThirdPersonField != null &&
-                    _debugThirdPersonField.GetValue(null) is bool thirdPerson && thirdPerson)
+                HarmonyLib.AccessTools.FieldRef<bool> thirdPersonRef = _debugThirdPersonRef;
+                HarmonyLib.AccessTools.FieldRef<bool> staticCamRef = _debugStaticCamRef;
+                return (thirdPersonRef != null && thirdPersonRef()) || (staticCamRef != null && staticCamRef());
+            }
+            catch (Exception ex)
+            {
+                if (LogGate.Once("Y4NGZUpgrades.PanicSlide.debugCamRead", LogScope.Session))
                 {
-                    return true;
+                    Plugin.Log?.LogWarning(
+                        "[Y4NGZUpgrades.PanicSlide] Reading Y4NGZDebugTools.DebugGUI.ThirdPersonCam or StaticCamActive threw "
+                        + ex.GetType().Name + ": " + ex.Message + "; the debug-camera guard reads false; check the Y4NGZDebugTools version.");
+                    Plugin.Log?.LogDebug("[Y4NGZUpgrades.PanicSlide] Debug camera read exception: " + ex);
                 }
 
-                return _debugStaticCamField != null &&
-                    _debugStaticCamField.GetValue(null) is bool staticCam && staticCam;
+                return false;
             }
-            catch { return false; }
         }
 
         private static void AddRenderersUnder(Transform root, System.Collections.Generic.List<Renderer> renderers)
@@ -1863,28 +1824,31 @@ namespace Y4NGZUpgrades.Patches
             PlayerControllerB player = _mantlePlayer;
             if (player != null)
             {
-                SendMantleStop(player.playerClientId);
+                EscapeArtistLatencyProbe.Mark("exit_trigger", EscapeProbeKind.Mantle, player.playerClientId, EscapeProbeRole.Owner, "reason=finished");
                 SetPlayerPosition(player, _mantleEndPosition);
                 ZeroMovementForces(player);
                 ZeroFallValues(player);
-                // The kinematic mantle is complete at MANTLE_FINISH_T. Relinquish the shared
-                // body Animator at the same moment instead of leaving the authored controller
-                // active for the clip's remaining settle frames while vanilla movement resumes.
-                SlideAnimationBridge.End(player, "mantle-finished");
+                // The kinematic mantle is complete at MANTLE_FINISH_T. The animation session plays
+                // the clip's settle frames on, and SlideAnimationBridge ends it (here and on every
+                // observer) when the clip ends.
             }
 
             RestoreMantleState();
             _cooldownEnd = Time.time + PanicSlideUpgrade.MANTLE_COOLDOWN_SECONDS;
         }
 
-        private static void AbortMantle(string reason, bool restorePosition = true)
+        private static void AbortMantle(string reason, MovementEndPath path, bool restorePosition = true, bool sendStop = true)
         {
             if (!_mantleActive)
                 return;
 
             PlayerControllerB player = _mantlePlayer;
             if (player != null)
-                SendMantleStop(player.playerClientId);
+            {
+                EscapeArtistLatencyProbe.Mark("exit_trigger", EscapeProbeKind.Mantle, player.playerClientId, EscapeProbeRole.Owner, "reason=abort");
+                if (sendStop)
+                    SendMantleStop(player.playerClientId);
+            }
             // F-ESCAPE-2: a mantle that dies on its first Update frame never moved the player, so
             // the 8% is refunded rather than charged for nothing.
             if (_mantleStaminaCharged && Time.frameCount <= _mantleStartFrame + 1)
@@ -1893,8 +1857,8 @@ namespace Y4NGZUpgrades.Patches
                 SetPlayerPosition(player, _mantleLastSafePosition);
             if (player != null && _mantleAnimStarted)
             {
-                SlideAnimationBridge.TriggerExit(player);
-                SlideAnimationBridge.End(player, reason);
+                Plugin.Log?.LogDebug($"[Panic Slide] mantle aborted: reason={reason}.");
+                SlideAnimationBridge.End(player, path);
             }
 
             RestoreMantleState();
@@ -1987,18 +1951,28 @@ namespace Y4NGZUpgrades.Patches
                 return;
 
             CharacterController controller = player.thisController;
-            if (controller == null)
+            if (controller == null || !controller.enabled)
             {
                 player.transform.position = position;
                 return;
             }
 
-            bool wasEnabled = controller.enabled;
-            if (wasEnabled)
-                controller.enabled = false;
-            player.transform.position = position;
-            if (wasEnabled)
-                controller.enabled = true;
+            // Move through CharacterController.Move instead of toggling controller.enabled
+            // false -> true every frame: disabling and re-enabling a CharacterController every
+            // frame causes PhysX to fire OnTriggerExit + OnTriggerEnter on every overlapping
+            // ship/interior lighting, reverb, and culling volume, making lights flicker for the
+            // entire mantle. The path was already cleared by HasSweptCapsuleClearance.
+            Vector3 delta = position - player.transform.position;
+            if (delta.sqrMagnitude > 1e-8f)
+                controller.Move(delta);
+
+            // If a lip still blocked Move past a small tolerance, sync the transform directly
+            // without toggling controller.enabled.
+            if ((player.transform.position - position).sqrMagnitude > 0.0064f)
+            {
+                player.transform.position = position;
+                Physics.SyncTransforms();
+            }
         }
 
         private static void ApplyStaminaCost(PlayerControllerB player)
@@ -2030,11 +2004,7 @@ namespace Y4NGZUpgrades.Patches
                 return;
 
             player.externalForceAutoFade = Vector3.zero;
-            ResolveExternalForcesField();
-            if (_externalForcesField != null)
-            {
-                try { _externalForcesField.SetValue(player, Vector3.zero); } catch { }
-            }
+            player.externalForces = Vector3.zero;
         }
 
         private static void ZeroFallValues(PlayerControllerB player)
@@ -2042,15 +2012,8 @@ namespace Y4NGZUpgrades.Patches
             if (player == null)
                 return;
 
-            ResolveFallFields();
-            try
-            {
-                if (_fallValueField != null)
-                    _fallValueField.SetValue(player, 0f);
-                if (_fallValueUncappedField != null)
-                    _fallValueUncappedField.SetValue(player, 0f);
-            }
-            catch { }
+            player.fallValue = 0f;
+            player.fallValueUncapped = 0f;
         }
 
         private static float CalculateMantleCameraEnvelope()
@@ -2201,65 +2164,17 @@ namespace Y4NGZUpgrades.Patches
             return player != null && player.inVehicleAnimation;
         }
 
-        private static void ResolveFallFields()
+        internal static void OnDisconnected()
         {
-            if (_fallFieldsResolved)
-                return;
-
-            _fallFieldsResolved = true;
-            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-            _fallValueField = FindFloatField("fallValue", flags);
-            _fallValueUncappedField = FindFloatField("fallValueUncapped", flags);
-        }
-
-        private static void ResolveExternalForcesField()
-        {
-            if (_externalForcesResolved)
-                return;
-
-            _externalForcesResolved = true;
-            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-            FieldInfo field = typeof(PlayerControllerB).GetField("externalForces", flags);
-            if (field != null && field.FieldType == typeof(Vector3))
-                _externalForcesField = field;
-        }
-
-        private static FieldInfo FindFloatField(string name, BindingFlags flags)
-        {
-            FieldInfo field = typeof(PlayerControllerB).GetField(name, flags);
-            return field != null && field.FieldType == typeof(float) ? field : null;
-        }
-
-        /// <summary>
-        /// Netcode nulls the CustomMessagingManager on shutdown and builds a fresh one for the next
-        /// host/join, so this latch has to drop or the second lobby of a session never receives
-        /// remote mantles.
-        /// </summary>
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
-        {
-            _handlersRegistered = false;
+            AbortMantle("disconnect", MovementEndPath.Disconnect, sendStop: false);
             RemoteMantles.Clear();
         }
 
-        private static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            if (_handlersRegistered)
-                return;
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null)
-                return;
-
-            try
-            {
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_MANTLE_START, OnReceiveMantleStart);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_MANTLE_STOP, OnReceiveMantleStop);
-                _handlersRegistered = true;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"LedgeMantlePatch: RegisterNamedMessageHandler failed: {ex.Message}");
-            }
+            CustomMessagingManager messages = network.CustomMessagingManager;
+            messages.RegisterNamedMessageHandler(MSG_MANTLE_START, OnReceiveMantleStart);
+            messages.RegisterNamedMessageHandler(MSG_MANTLE_STOP, OnReceiveMantleStop);
         }
 
         private static void SendMantleStart(
@@ -2326,6 +2241,12 @@ namespace Y4NGZUpgrades.Patches
                     writer.WriteValueSafe(wallNormal.y);
                     writer.WriteValueSafe(wallNormal.z);
                 }
+                if (EscapeArtistLatencyProbe.Enabled)
+                {
+                    PlayerControllerB sendPlayer = ResolvePlayer(playerClientId);
+                    EscapeProbeRole sendRole = sendPlayer != null ? EscapeArtistLatencyProbe.RoleFor(sendPlayer) : EscapeProbeRole.Owner;
+                    EscapeArtistLatencyProbe.Mark("send", EscapeProbeKind.Mantle, playerClientId, sendRole, "msg=start");
+                }
                 if (clientId.HasValue)
                 {
                     NetworkManager.Singleton.CustomMessagingManager.SendNamedMessage(
@@ -2369,6 +2290,12 @@ namespace Y4NGZUpgrades.Patches
             try
             {
                 writer.WriteValueSafe(playerClientId);
+                if (EscapeArtistLatencyProbe.Enabled)
+                {
+                    PlayerControllerB sendPlayer = ResolvePlayer(playerClientId);
+                    EscapeProbeRole sendRole = sendPlayer != null ? EscapeArtistLatencyProbe.RoleFor(sendPlayer) : EscapeProbeRole.Owner;
+                    EscapeArtistLatencyProbe.Mark("send", EscapeProbeKind.Mantle, playerClientId, sendRole, "msg=stop");
+                }
                 if (clientId.HasValue)
                 {
                     NetworkManager.Singleton.CustomMessagingManager.SendNamedMessage(
@@ -2399,6 +2326,14 @@ namespace Y4NGZUpgrades.Patches
                 byte clipId;
                 reader.ReadValueSafe(out playerClientId);
                 reader.ReadValueSafe(out clipId);
+                if (EscapeArtistLatencyProbe.Enabled)
+                {
+                    PlayerControllerB recvPlayer = ResolvePlayer(playerClientId);
+                    EscapeProbeRole recvRole = recvPlayer != null
+                        ? EscapeArtistLatencyProbe.RoleFor(recvPlayer)
+                        : (NetworkManager.Singleton?.IsServer == true ? EscapeProbeRole.Host : EscapeProbeRole.Observer);
+                    EscapeArtistLatencyProbe.Recv(EscapeProbeKind.Mantle, playerClientId, recvRole, "msg=start");
+                }
                 // F-ESCAPE-4: only the connection that owns the named player (or the host relay)
                 // may drive that player's mantle presentation on this machine.
                 if (!PanicSlidePatch.IsAcceptedMovementSender(senderClientId, playerClientId, MSG_MANTLE_START))
@@ -2447,6 +2382,14 @@ namespace Y4NGZUpgrades.Patches
             {
                 ulong playerClientId;
                 reader.ReadValueSafe(out playerClientId);
+                if (EscapeArtistLatencyProbe.Enabled)
+                {
+                    PlayerControllerB recvPlayer = ResolvePlayer(playerClientId);
+                    EscapeProbeRole recvRole = recvPlayer != null
+                        ? EscapeArtistLatencyProbe.RoleFor(recvPlayer)
+                        : (NetworkManager.Singleton?.IsServer == true ? EscapeProbeRole.Host : EscapeProbeRole.Observer);
+                    EscapeArtistLatencyProbe.Recv(EscapeProbeKind.Mantle, playerClientId, recvRole, "msg=stop");
+                }
                 if (!PanicSlidePatch.IsAcceptedMovementSender(senderClientId, playerClientId, MSG_MANTLE_STOP))
                     return;
                 ApplyRemoteMantleStop(playerClientId);
@@ -2472,6 +2415,7 @@ namespace Y4NGZUpgrades.Patches
                 && network.IsServer
                 && senderClientId != network.LocalClientId)
             {
+                EscapeArtistLatencyProbe.Mark("relay", EscapeProbeKind.Mantle, playerClientId, EscapeProbeRole.Host, "msg=start");
                 SendMantleStart(
                     playerClientId,
                     clipId,
@@ -2490,6 +2434,7 @@ namespace Y4NGZUpgrades.Patches
                 && network.IsServer
                 && senderClientId != network.LocalClientId)
             {
+                EscapeArtistLatencyProbe.Mark("relay", EscapeProbeKind.Mantle, playerClientId, EscapeProbeRole.Host, "msg=stop");
                 SendMantleStop(playerClientId, null);
             }
         }
@@ -2513,7 +2458,7 @@ namespace Y4NGZUpgrades.Patches
                     durationValid ? sessionSeconds : 0f);
             bool bodyGrabConfigured = Plugin.RemoteMantleBodyGrabIk?.Value ?? true;
             PlayerControllerB player = ResolvePlayer(playerClientId);
-            if (player == null || IsLocalPlayer(player))
+            if (player == null || LocalPlayerCheck.IsLocal(player))
             {
                 Plugin.Log?.LogDebug(
                     "[Panic Slide.remote-mantle] start_gate: " +
@@ -2525,6 +2470,27 @@ namespace Y4NGZUpgrades.Patches
                     $"reason='{(player == null ? "player_missing" : "local_player")}'.");
                 return;
             }
+            // A start while this player's mantle gameplay runs repeats it: the host receives the
+            // owner's start and then its own relay of it. The running mantle and its body grab keep
+            // going.
+            if (!SlideAnimationBridge.MantleStartBeginsSession(player))
+            {
+                Plugin.Log?.LogDebug(
+                    "[Panic Slide.remote-mantle] start_gate: " +
+                    $"playerClientId={playerClientId} tall={tall} reason='mantle_running'.");
+                return;
+            }
+
+            // End any interaction session first, this player's slide or a mantle in its clip tail
+            // included, so the mantle session can start; one that refuses to end leaves the start to
+            // fail and log.
+            if (PanicSlidePatch.StopActiveInteractions(player))
+            {
+                Plugin.Log?.LogDebug(
+                    "[Panic Slide.remote-mantle] start_gate: " +
+                    $"playerClientId={playerClientId} reason='interaction_still_active'.");
+            }
+
             bool bridgeStarted =
                 SlideAnimationBridge.BeginMantle(player, tall, resolvedSessionSeconds);
             // F-ESCAPE-4: the grip and normal are fed straight into SolveArmBendPreservingBlended,
@@ -2558,9 +2524,10 @@ namespace Y4NGZUpgrades.Patches
             RemoteMantles.Remove(playerClientId);
             if (bodyGrabEnabled)
             {
+                // The grab holds for the owner's gameplay part of the mantle, not the clip's tail.
                 RemoteMantles[playerClientId] = new RemoteMantlePresentation(
                     player,
-                    resolvedSessionSeconds,
+                    EscapeArtistMovementRules.MantleGameplaySeconds(resolvedSessionSeconds),
                     ledgeGripCenter,
                     wallNormal.normalized);
             }
@@ -2573,6 +2540,8 @@ namespace Y4NGZUpgrades.Patches
                 $"duration={resolvedSessionSeconds:0.######} " +
                 $"bodyGrabConfigured={bodyGrabConfigured} bodyGrabEnabled={bodyGrabEnabled} " +
                 $"bodyGrabReason='{bodyGrabReason}'.");
+            if (EscapeArtistLatencyProbe.Enabled && bridgeStarted)
+                EscapeArtistLatencyProbe.Mark("remote_begin_done", EscapeProbeKind.Mantle, playerClientId, EscapeArtistLatencyProbe.RoleFor(player));
         }
 
         private static void ApplyRemoteMantleStop(ulong playerClientId)
@@ -2585,9 +2554,11 @@ namespace Y4NGZUpgrades.Patches
                     $"playerClientId={playerClientId} reason='stop_received'.");
             }
             PlayerControllerB player = ResolvePlayer(playerClientId);
-            bool bridgeEnded = player != null && !IsLocalPlayer(player);
+            bool bridgeEnded = player != null && !LocalPlayerCheck.IsLocal(player);
+            if (EscapeArtistLatencyProbe.Enabled && bridgeEnded)
+                EscapeArtistLatencyProbe.Mark("exit_trigger", EscapeProbeKind.Mantle, playerClientId, EscapeArtistLatencyProbe.RoleFor(player), "reason=remote-stop");
             if (bridgeEnded)
-                SlideAnimationBridge.End(player, "remote-mantle-stop");
+                SlideAnimationBridge.End(player, MovementEndPath.Cancelled);
 
             Plugin.Log?.LogDebug(
                 "[Panic Slide.remote-mantle] stop_gate: " +
@@ -2626,15 +2597,6 @@ namespace Y4NGZUpgrades.Patches
             }
 
             return null;
-        }
-
-        private static bool IsLocalPlayer(PlayerControllerB player)
-        {
-            if (player == null)
-                return false;
-
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
         }
 
         private sealed class RemoteMantlePresentation
@@ -2708,18 +2670,7 @@ namespace Y4NGZUpgrades.Patches
                 if (Player == null)
                     return;
 
-                Transform bodyMetarig = null;
-                foreach (Transform transform in Player.GetComponentsInChildren<Transform>(true))
-                {
-                    if (string.Equals(transform.name, "metarig", StringComparison.Ordinal)
-                        && transform.parent != null
-                        && string.Equals(transform.parent.name, "ScavengerModel", StringComparison.Ordinal))
-                    {
-                        bodyMetarig = transform;
-                        break;
-                    }
-                }
-
+                Transform bodyMetarig = EscapeArtistBodyMetarig.Resolve(Player);
                 if (bodyMetarig == null)
                     return;
 

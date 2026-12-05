@@ -11,8 +11,8 @@ namespace Y4NGZUpgrades
     /// "nobody", and a round reset clears it unless the battery is still broken - a break the
     /// crew carried into the next round is still that player's break.
     ///
-    /// The per-round cap is the ACTOR's rule, applied on the actor's own machine with the
-    /// actor's own config like every other capped XP source.
+    /// The per-round cap is the ACTOR's rule, applied on the actor's own machine with the values
+    /// in use there (the host's in a lobby) like every other capped XP source.
     /// </summary>
     public sealed class ShipBatteryXpPolicy
     {

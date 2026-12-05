@@ -15,7 +15,6 @@ internal static class AbilityControlTips
     internal static string Instruction(string id)
     {
         if (id == "ping") return "Ping: [" + UpgradeInput.DisplayLabel(Plugin.Keybinds?.ForemanPing, "Q") + "]";
-        if (id == "shadow_step") return "Cloak: [" + UpgradeInput.DisplayLabel(Plugin.Keybinds?.ShadowStep, "X") + "]";
         return null;
     }
 
@@ -48,7 +47,7 @@ internal static class AbilityControlTips
             }
             Pending.Dequeue();
             if (Y4NGZUpgradeManager.GetLevel(tip.Id) > 0)
-                HUDManager.Instance.DisplayTip("UPGRADE", Instruction(tip.Id), isWarning: false);
+                HUDManager.Instance.DisplayTip("PERK", Instruction(tip.Id), isWarning: false);
             yield return new WaitForSecondsRealtime(5f);
         }
         _routine = null;

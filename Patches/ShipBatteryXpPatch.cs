@@ -23,7 +23,9 @@ namespace Y4NGZUpgrades.Patches
     /// - <c>RestoreBatteryPower</c> captures whether power was down before the call (it restores
     ///   unconditionally, even with power on) and credits the restorer through the policy.
     ///
-    /// Without Ship Systems every <c>Prepare</c> declines: no hook, no message handler, no effect.
+    /// The battery state comes from Ship Systems' public calls through <see cref="ShipBatteryStateLink"/>,
+    /// which binds them with the three targets. Without Ship Systems every <c>Prepare</c> declines: no
+    /// hook, no message handler, no effect.
     /// </summary>
     internal static class ShipBatteryXpPatch
     {
@@ -31,14 +33,14 @@ namespace Y4NGZUpgrades.Patches
         private const string ShipSystemsAssemblyName = "Y4NGZShipSystems";
 
         private static readonly ShipBatteryXpPolicy Policy = new ShipBatteryXpPolicy();
+        private static readonly ShipBatteryStateLink BatteryState = new ShipBatteryStateLink(
+            () => OptionalPluginCapabilities.PluginLabel(OptionalPluginCapabilities.ShipSystemsGuid, "Ship Systems"),
+            message => Plugin.Log?.LogWarning(message),
+            message => Plugin.Log?.LogDebug(message));
 
-        private static bool _resolved;
-        private static bool _available;
         private static MethodBase _restoreMethod;
         private static MethodBase _breakMethod;
         private static MethodBase _playerHitMethod;
-        private static FieldInfo _batteryBrokenField;
-        private static FieldInfo _shipPowerOnlineField;
 
         // Set only while ApplyPlayerBatteryHit runs on the host.
         private static bool _playerHitActive;
@@ -50,7 +52,7 @@ namespace Y4NGZUpgrades.Patches
 
         internal static void OnRoundStarted()
         {
-            bool stillBroken = _latchedController != null && ReadBool(_batteryBrokenField, _latchedController);
+            bool stillBroken = _latchedController != null && BatteryState.IsBatteryBroken();
             Policy.ResetRound(stillBroken);
             if (!stillBroken)
                 _latchedController = null;
@@ -65,41 +67,27 @@ namespace Y4NGZUpgrades.Patches
 
         private static bool Resolve()
         {
-            if (_resolved)
-                return _available;
+            return BatteryState.Bind(
+                OptionalPluginCapabilities.ShipSystems,
+                () => FindShipSystemsType(ShipBatteryStateLink.ApiTypeName),
+                ResolveHooks);
+        }
 
-            _resolved = true;
-            if (!OptionalPluginCapabilities.ShipSystems)
-                return false;
-
-            Type controller = FindControllerType();
+        private static bool ResolveHooks()
+        {
+            Type controller = FindShipSystemsType(ControllerTypeName);
             _restoreMethod = AccessTools.Method(controller, "RestoreBatteryPower", new[] { typeof(bool), typeof(PlayerControllerB) });
             _breakMethod = AccessTools.Method(controller, "BreakBattery", new[] { typeof(string) });
             _playerHitMethod = AccessTools.Method(
                 controller,
                 "ApplyPlayerBatteryHit",
                 new[] { typeof(int), typeof(Vector3), typeof(PlayerControllerB), typeof(bool) });
-            _batteryBrokenField = AccessTools.Field(controller, "_batteryBroken");
-            _shipPowerOnlineField = AccessTools.Field(controller, "_shipPowerOnline");
-
-            _available = _restoreMethod != null
-                         && _breakMethod != null
-                         && _playerHitMethod != null
-                         && _batteryBrokenField?.FieldType == typeof(bool)
-                         && _shipPowerOnlineField?.FieldType == typeof(bool);
-            if (!_available)
-            {
-                Plugin.Log?.LogWarning(
-                    "[Progression] Ship Systems is installed but its battery restore/break members were not found; "
-                    + "ship battery XP is inactive.");
-            }
-
-            return _available;
+            return _restoreMethod != null && _breakMethod != null && _playerHitMethod != null;
         }
 
-        private static Type FindControllerType()
+        private static Type FindShipSystemsType(string typeName)
         {
-            Type resolved = Type.GetType(ControllerTypeName + ", " + ShipSystemsAssemblyName, throwOnError: false);
+            Type resolved = Type.GetType(typeName + ", " + ShipSystemsAssemblyName, throwOnError: false);
             if (resolved != null)
                 return resolved;
 
@@ -108,15 +96,7 @@ namespace Y4NGZUpgrades.Patches
                 if (assembly == null || assembly.GetName().Name != ShipSystemsAssemblyName)
                     continue;
 
-                try
-                {
-                    resolved = assembly.GetType(ControllerTypeName, throwOnError: false);
-                }
-                catch
-                {
-                    resolved = null;
-                }
-
+                resolved = assembly.GetType(typeName, throwOnError: false);
                 if (resolved != null)
                     return resolved;
             }
@@ -127,18 +107,6 @@ namespace Y4NGZUpgrades.Patches
         private static bool IsServer()
         {
             return NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer;
-        }
-
-        private static bool ReadBool(FieldInfo field, object instance)
-        {
-            try
-            {
-                return field != null && instance != null && field.GetValue(instance) is bool value && value;
-            }
-            catch
-            {
-                return false;
-            }
         }
 
         private static bool TryGetConnectedActor(PlayerControllerB player, out ulong clientId)
@@ -198,7 +166,7 @@ namespace Y4NGZUpgrades.Patches
             [HarmonyPrefix]
             private static void Prefix(object __instance)
             {
-                if (!IsServer() || ReadBool(_batteryBrokenField, __instance))
+                if (!IsServer() || BatteryState.IsBatteryBroken())
                     return;
 
                 if (_playerHitActive)
@@ -223,10 +191,9 @@ namespace Y4NGZUpgrades.Patches
             }
 
             [HarmonyPrefix]
-            private static void Prefix(object __instance, out bool __state)
+            private static void Prefix(out bool __state)
             {
-                __state = IsServer()
-                          && (ReadBool(_batteryBrokenField, __instance) || !ReadBool(_shipPowerOnlineField, __instance));
+                __state = IsServer() && (BatteryState.IsBatteryBroken() || !BatteryState.IsShipPowerOnline());
             }
 
             [HarmonyPostfix]

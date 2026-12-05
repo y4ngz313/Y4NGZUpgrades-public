@@ -5,8 +5,6 @@ namespace Y4NGZUpgrades
         public static int RankXp => ProgressionManager.CurrentRankXp;
         public static int UpgradeCurrency => ProgressionManager.CurrentUpgradeCurrency;
         public static int Tokens => UpgradeCurrency;
-        public static int Token => UpgradeCurrency;
-        public static int Marks => UpgradeCurrency;
         public static int Bxp => UpgradeCurrency;
         public static int AvailableTokens => ProgressionManager.AvailableUpgradeCurrency;
         public static int RankIndex => RankCatalog.GetRankIndex(RankXp);
@@ -67,31 +65,6 @@ namespace Y4NGZUpgrades
             return ProgressionManager.TrySetUpgradeCurrencyForTesting(amount);
         }
 
-        internal static void AddToken(int amount)
-        {
-            AddUpgradeCurrency(amount);
-        }
-
-        internal static void SetToken(int amount)
-        {
-            SetUpgradeCurrency(amount);
-        }
-
-        internal static void AddMarks(int amount)
-        {
-            AddUpgradeCurrency(amount);
-        }
-
-        internal static void SetMarks(int amount)
-        {
-            SetUpgradeCurrency(amount);
-        }
-
-        internal static void AddBxp(int amount)
-        {
-            AddUpgradeCurrency(amount);
-        }
-
         internal static void SetBxp(int amount)
         {
             SetUpgradeCurrency(amount);
@@ -103,14 +76,30 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Multiplier the Scavenger upgrade applies to a picked-up ammo box, 1 when it is not
-        /// owned. Better Armory owns ammo pickups and reads this by name (#267); the effect is
-        /// declared here rather than left on the internal accessor so a rename inside
+        /// Multiplier the Scavenger upgrade applies to eligible ammo pickups, 1 when it is not
+        /// owned. Better Armory reads this by name (#267) for non-throwable, non-rocket ammo,
+        /// including flamethrower fuel and vanilla shells. The effect is declared here rather
+        /// than left on the internal accessor so a rename inside
         /// <c>Y4NGZCustomUpgradeAccessors</c> cannot silently drop the bonus.
         /// </summary>
         public static float GetScavengerAmmoMultiplier()
         {
             return Upgrades.ScavengerUpgrade.GetAmmoMultiplier();
+        }
+
+        /// <summary>
+        /// The version of the contract reward XP contract Contracted reads by reflection: the
+        /// <c>ContractRewardXp</c> progression event with its amount in <c>Count</c>.
+        /// </summary>
+        public const int ContractRewardXpVersion = 1;
+
+        /// <summary>
+        /// True when this peer pays contract reward XP now: progression is enabled and
+        /// <c>Contract Work</c> is on (on the host, its own value).
+        /// </summary>
+        public static bool CanAwardContractRewardXp()
+        {
+            return ProgressionManager.CanAwardContractRewardXp();
         }
     }
 }

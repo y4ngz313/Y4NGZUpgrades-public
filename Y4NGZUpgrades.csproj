@@ -7,7 +7,7 @@
     <AssemblyName>Y4NGZUpgrades</AssemblyName>
     <RootNamespace>Y4NGZUpgrades</RootNamespace>
     <Description>Native Y4NGZ progression and upgrade framework spine</Description>
-    <Version>1.2.0</Version>
+    <Version>1.2.4</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -24,15 +24,15 @@
       https://nuget.bepinex.dev/v3/index.json
     </RestoreAdditionalProjectSources>
     <GameManagedDir>C:\Program Files (x86)\Steam\steamapps\common\Lethal Company\Lethal Company_Data\Managed</GameManagedDir>
-    <GaleProfile Condition="'$(GaleProfile)' == ''">$(AppData)\com.kesomannen.gale\lethal-company\profiles\Current</GaleProfile>
-    <BepInExPlugins>$(GaleProfile)\BepInEx\plugins</BepInExPlugins>
+    <!-- GaleProfile comes from src/Directory.Build.props (Y4NGZ_GALE_PROFILE or -p:GaleProfile); no default (#714). -->
+    <BepInExPlugins Condition="'$(GaleProfile)' != ''">$(GaleProfile)\BepInEx\plugins</BepInExPlugins>
     <!-- Gale names a locally imported package's plugin directory after the package, so a
          re-imported profile holds `Y4NGZUpgrades` while older profiles hold the hand-made
          `y4ngz-Y4NGZUpgrades`. Deploying into the directory the profile does not load from is
          silent: BepInEx keeps running the other copy and the build looks applied. Prefer the
          directory that exists, newest layout first. -->
-    <DeployTarget Condition="'$(DeployTarget)' == '' and Exists('$(BepInExPlugins)\Y4NGZUpgrades')">$(BepInExPlugins)\Y4NGZUpgrades</DeployTarget>
-    <DeployTarget Condition="'$(DeployTarget)' == ''">$(BepInExPlugins)\y4ngz-Y4NGZUpgrades</DeployTarget>
+    <DeployTarget Condition="'$(DeployTarget)' == '' and '$(GaleProfile)' != '' and Exists('$(BepInExPlugins)\Y4NGZUpgrades')">$(BepInExPlugins)\Y4NGZUpgrades</DeployTarget>
+    <DeployTarget Condition="'$(DeployTarget)' == '' and '$(GaleProfile)' != ''">$(BepInExPlugins)\y4ngz-Y4NGZUpgrades</DeployTarget>
   </PropertyGroup>
 
   <ItemGroup>
@@ -81,11 +81,20 @@
     <ProjectReference Include="$(Y4NGZInteractionsProjectPath)" Private="false" />
   </ItemGroup>
 
+  <!-- Helpers compiled into Y4NGZUpgrades and Better Armory alike; PortalGun uses Better Armory's copies. -->
+  <ItemGroup>
+    <!-- A public mirror carries the helpers in its own Shared folder, which the default glob compiles, so
+         this line is off there. Never create a Shared folder inside a plugin folder here (preflight fails on it). -->
+    <Compile Include="..\Shared\**\*.cs" Link="Shared\%(RecursiveDir)%(Filename)%(Extension)" Condition="!Exists('Shared')" />
+  </ItemGroup>
+
   <Target Name="ValidateY4NGZBuildInputs" BeforeTargets="ResolveReferences">
     <Error Text="Missing Y4NGZInteractions project. Set Y4NGZInteractionsProjectPath to the 1.x API project." Condition="!Exists('$(Y4NGZInteractionsProjectPath)')" />
   </Target>
 
   <Target Name="DeployToGaleProfile" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <Error Text="Y4NGZ_GALE_PROFILE is not set (full Gale profile folder path) and no -p:GaleProfile was passed; deploying to 'Current' is retired (#714)."
+           Condition="'$(DeployTarget)' == ''" />
     <MakeDir Directories="$(DeployTarget)" />
     <!-- Ambience playback moved to Y4NGZAtmosphere. Keep the tracked source WAVs in this
          repository, but remove any stale deployed copy and never copy it back. -->
@@ -104,6 +113,8 @@
       <ConsumerAnimationAssets Include="..\..\runtime-assets\*-fp-finger-poses.json" />
     </ItemGroup>
     <Copy SourceFiles="@(InteractiveAssets)" DestinationFiles="@(InteractiveAssets->'$(DeployTarget)\Assets\%(RecursiveDir)%(Filename)%(Extension)')" Condition="'@(InteractiveAssets)' != ''" />
+    <!-- The outline bundle is y4ngz-outlinehalo now; retire the old y4ngz-outlineeffect copy an earlier deploy left. -->
+    <Delete Files="$(DeployTarget)\y4ngz-outlineeffect.lethalbundle" TreatErrorsAsWarnings="true" />
     <Copy SourceFiles="@(RuntimeBundles)" DestinationFiles="@(RuntimeBundles->'$(DeployTarget)\%(Filename)%(Extension)')" Condition="'@(RuntimeBundles)' != ''" />
     <Copy SourceFiles="@(ConsumerAnimationAssets)" DestinationFiles="@(ConsumerAnimationAssets->'$(DeployTarget)\%(Filename)%(Extension)')" Condition="'@(ConsumerAnimationAssets)' != ''" />
   </Target>

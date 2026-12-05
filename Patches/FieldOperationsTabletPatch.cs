@@ -10,6 +10,7 @@ using UnityEngine.InputSystem;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.HighDefinition;
 using Y4NGZInteractions.InteractionAnimationApi;
+using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Interactive;
 using Y4NGZUpgrades.Interactive.Hud;
 using Y4NGZUpgrades.Upgrades;
@@ -19,7 +20,7 @@ using Y4NGZUpgrades.Upgrades;
 namespace Y4NGZUpgrades.Patches
 {
     /// <summary>
-    /// F-TABLET-18: single source for the MAINFRAME cooldowns and the Company presence gate.
+    /// F-TABLET-18: single source for the OPS cooldowns and the Company presence gate.
     /// FieldTabletMainframeNet enforces the cooldowns host-side and FieldTabletScreenRuntime
     /// mirrors them for the row UI; they used to be declared twice, which is a drift hazard
     /// (change one and the UI and the host disagree about when a row comes back).
@@ -28,7 +29,6 @@ namespace Y4NGZUpgrades.Patches
     {
         internal const float CameraDisableSeconds = 20f;
         internal const float LockdownSeconds = 30f;
-        internal const float TrapsDisableSeconds = 90f;
         // The alarm rows had no cooldown at all, so a held Enter spammed SetAlarmServerRpc at
         // input rate (F-TABLET-10). Short by design: this is a spam guard, not a gameplay gate.
         internal const float AlarmSeconds = 2f;
@@ -80,7 +80,6 @@ namespace Y4NGZUpgrades.Patches
         private const float StowTimeoutSeconds = 900f;
 
         private static bool _packRegistered;
-        private static bool _networkHandlersRegistered;
         private static bool _missingManifestLogged;
         private static bool _startFailureLogged;
         private static bool _hardwareOfflineTipShown;
@@ -92,7 +91,7 @@ namespace Y4NGZUpgrades.Patches
         private static Vector3 _currentArmsOffset;
         private static bool _actionReadyApplied;
         private static bool _pilotActionReadyHold;
-        private static bool _commandScreenActionReadyHold;
+        private static bool _listActionReadyHold;
         private static float _gestureRaiseUntil;
         private static int _nextActionIndex = 1;
         private static float _nextRegistrationAttemptAt;
@@ -102,6 +101,8 @@ namespace Y4NGZUpgrades.Patches
         private static readonly List<TabletRendererState> ThirdPersonRendererStates =
             new List<TabletRendererState>();
         private static bool _thirdPersonPresentationSaved;
+        // Set when the saved tablet renderers include Interactions' local body copy (#806).
+        private static bool _thirdPersonBodyCopyPresent;
         private static HeldItemStowHandle _tabletStow;
         private static DepthOfField _tabletDepthOfField;
         private static float _savedNearFocusEnd;
@@ -129,7 +130,6 @@ namespace Y4NGZUpgrades.Patches
         internal static void Initialize()
         {
             EnsurePackRegistered();
-            RegisterNetworkHandlers();
             FieldTabletAudio.Preload();
         }
 
@@ -139,24 +139,17 @@ namespace Y4NGZUpgrades.Patches
             FieldTabletAudio.Shutdown();
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
-        {
-            RegisterNetworkHandlers();
-        }
-
         internal static void TrySetPilotActionReadyHold(bool hold)
         {
             _pilotActionReadyHold = hold;
-            if (!hold && !_commandScreenActionReadyHold)
+            if (!hold && !_listActionReadyHold)
                 _gestureRaiseUntil = 0f;
             ApplyActionReadyState();
         }
 
-        internal static void TrySetCommandScreenActionReadyHold(bool hold)
+        internal static void TrySetListActionReadyHold(bool hold)
         {
-            _commandScreenActionReadyHold = hold;
+            _listActionReadyHold = hold;
             if (!hold && !_pilotActionReadyHold)
                 _gestureRaiseUntil = 0f;
             ApplyActionReadyState();
@@ -168,7 +161,7 @@ namespace Y4NGZUpgrades.Patches
                 return;
 
             bool wantRaised = _pilotActionReadyHold
-                || _commandScreenActionReadyHold
+                || _listActionReadyHold
                 || _wallRaiseActive
                 || Time.unscaledTime < _gestureRaiseUntil;
             if (wantRaised == _actionReadyApplied)
@@ -178,27 +171,21 @@ namespace Y4NGZUpgrades.Patches
             _actionReadyApplied = wantRaised;
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            if (!IsLocalPlayer(__instance))
+            if (!IsLocalPlayer(player))
                 return;
 
-            long perfStartedAt = FieldTabletPerfMeter.Timestamp();
-            UpdateLocalPlayer(__instance);
-            FieldTabletPerfMeter.AddPatchUpdate(perfStartedAt);
+            UpdateLocalPlayer(player);
         }
 
-        // The Update postfix body, split out so PostPlayerUpdate can time every return path.
         private static void UpdateLocalPlayer(PlayerControllerB player)
         {
-            RegisterNetworkHandlers();
             ClearInactiveHandle(player);
             ClearInactiveRemoteHandles();
             bool togglePressed = Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.FieldTablet);
             UpdateTabletPrompt(player);
-            FieldTabletScreenRuntime.TickUplinkState(player);
+            FieldTabletScreenRuntime.TickBackground(player);
 
             if (togglePressed)
                 ToggleTablet(player);
@@ -219,13 +206,28 @@ namespace Y4NGZUpgrades.Patches
             if (!IsLocalPlayer(__instance))
                 return;
 
-            long perfStartedAt = FieldTabletPerfMeter.Timestamp();
             ApplyTabletArmsOffset(__instance);
-            bool held = IsTabletActive;
-            if (held)
+            if (IsTabletActive)
                 FieldTabletAudio.FollowBoundAnchor();
             UpdateLocalThirdPersonPresentation(__instance);
-            FieldTabletPerfMeter.EndPatchFrame(perfStartedAt, held);
+        }
+
+        /// <summary>
+        /// True while the tablet should keep the vanilla first-person arms shown over First-Person
+        /// View, which hides them whenever the player stands still holding no item. PanicSlidePatch
+        /// applies it after First-Person View's LateUpdate and render passes.
+        /// </summary>
+        internal static bool WantsFirstPersonArmsHold(PlayerControllerB player)
+        {
+            bool tabletActive = IsTabletActive;
+            // With the tablet put away the rule refuses the hold without running the First-Person
+            // View or debug-camera probe.
+            return FirstPersonArmsHoldRules.TabletWantsArmsHeld(
+                tabletActive,
+                tabletActive && SlideAnimationBridge.IsFirstPersonViewLocalBodyShown(),
+                player.isPlayerDead,
+                CourierDronePatch.IsLocalPilotModeActive,
+                tabletActive && LedgeMantlePatch.IsDebugThirdPersonCamActive());
         }
 
         /// <summary>
@@ -430,9 +432,7 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             SendTabletState(MsgTabletStop);
             StopTabletImmediate();
@@ -440,14 +440,11 @@ namespace Y4NGZUpgrades.Patches
             FieldTabletScreenRuntime.ResetUplinkState();
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
             StopTabletImmediate();
             StopAllRemoteTablets(InteractionAnimationStopReason.Shutdown);
             FieldTabletScreenRuntime.ResetUplinkState();
-            _networkHandlersRegistered = false;
             _packRegistered = false;
         }
 
@@ -468,14 +465,34 @@ namespace Y4NGZUpgrades.Patches
         private const float PromptRepublishSeconds = 0.5f;
 
         private static readonly FieldTabletPromptPlan PromptPlan = new FieldTabletPromptPlan();
-        // EffectivePath per tablet binding, compared each frame so the display labels (which
-        // allocate) are resolved again only after a rebind.
-        private static readonly string[] CachedTabletBindingPaths = new string[10];
+        // EffectivePath per tablet and drone pilot binding, compared each frame so the display
+        // labels (which allocate) are resolved again only after a rebind.
+        private static readonly string[] CachedTabletBindingPaths = new string[15];
+        // Vanilla Move is a composite: its own path never changes on a rebind, its parts' do, so
+        // every one of its bindings' effective paths is folded into this hash.
+        private static int _cachedPilotMovePathsHash;
         private static bool _tabletLabelsResolved;
+        private static FieldTabletPromptLabels _promptLabels = FieldTabletPromptLabels.Defaults;
         private static bool _tabletPromptPublished;
         private static string[] _publishedTabletPrompt;
         private static string _publishedCursorTip;
         private static float _nextTabletPromptRepublishAt;
+
+        /// <summary>
+        /// The live tablet and pilot binding labels (the defaults until the first resolve), cached
+        /// until a rebind. The drone HUD builds its control legend from this same set, so the HUD
+        /// legend and the tablet's DronePilot block always show the same keys.
+        /// </summary>
+        internal static FieldTabletPromptLabels CurrentPromptLabels => _promptLabels;
+
+        /// <summary>The "[key]" line above the world reticle on an aimed tablet target, from the
+        /// same rebind-aware labels as the HUD block.</summary>
+        internal static string TabletWorldKey => PromptPlan.WorldKey;
+
+        /// <summary>The tablet screen's key legend for a state, from the same rebind-aware labels as
+        /// the HUD block. The array is cached per state and replaced after a rebind.</summary>
+        internal static FieldTabletLegendEntry[] TabletLegend(FieldTabletPromptState state, int seconds)
+            => PromptPlan.GetLegend(state, seconds);
 
         private static void UpdateTabletPrompt(PlayerControllerB player)
         {
@@ -494,7 +511,7 @@ namespace Y4NGZUpgrades.Patches
             Gui.IngameKeybinds keybinds = Gui.Plugin.Keybinds;
             if (TabletBindingPathsChanged(keybinds))
             {
-                PromptPlan.SetLabels(new FieldTabletPromptLabels(
+                _promptLabels = new FieldTabletPromptLabels(
                     Gui.UpgradeInput.DisplayLabel(keybinds?.FieldTablet, "Y"),
                     Gui.UpgradeInput.DisplayLabel(keybinds?.TabletPreviousTab, "LEFT"),
                     Gui.UpgradeInput.DisplayLabel(keybinds?.TabletNextTab, "RIGHT"),
@@ -504,40 +521,61 @@ namespace Y4NGZUpgrades.Patches
                     Gui.UpgradeInput.DisplayLabel(keybinds?.TabletPrimaryAction, "LMB"),
                     Gui.UpgradeInput.DisplayLabel(keybinds?.TabletBack, "BKSP"),
                     Gui.UpgradeInput.DisplayLabel(keybinds?.TabletZoomIn, "="),
-                    Gui.UpgradeInput.DisplayLabel(keybinds?.TabletZoomOut, "-")));
+                    Gui.UpgradeInput.DisplayLabel(keybinds?.TabletZoomOut, "-"),
+                    Gui.UpgradeInput.VanillaCompositeDisplayLabel("Move", "W/A/S/D"),
+                    Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotAscend, "SPACE"),
+                    Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotDescend, "CTRL"),
+                    Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotFlame, "LMB"),
+                    Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotLift, "E"),
+                    Gui.UpgradeInput.DisplayLabel(keybinds?.DronePilotExit, "BKSP"));
+                PromptPlan.SetLabels(_promptLabels);
             }
 
             bool active = IsTabletActive;
-            string[] block = PromptPlan.GetLines(active
-                ? FieldTabletScreenRuntime.PromptState
-                : FieldTabletPromptState.Stowed);
+            string[] block = active
+                ? PromptPlan.GetLines(FieldTabletScreenRuntime.PromptState, FieldTabletScreenRuntime.PromptSeconds)
+                : PromptPlan.GetLines(FieldTabletPromptState.Stowed);
             // Nothing can be interacted with or grabbed while the tablet is out, so any hover cue
             // vanilla still produces would be a lie. Say what the player actually has to do.
             string cursorTip = active ? StowTabletCursorTip : null;
 
             float now = Time.unscaledTime;
-            if (_tabletPromptPublished
-                && ReferenceEquals(block, _publishedTabletPrompt)
-                && string.Equals(cursorTip, _publishedCursorTip, StringComparison.Ordinal)
-                && now < _nextTabletPromptRepublishAt)
-                return;
+            bool republish = !_tabletPromptPublished || now >= _nextTabletPromptRepublishAt;
+            if (republish || !ReferenceEquals(block, _publishedTabletPrompt))
+            {
+                _tabletPromptPublished = true;
+                _publishedTabletPrompt = block;
+                _nextTabletPromptRepublishAt = now + PromptRepublishSeconds;
+                Y4ngzPromptOverlay.SetPostPlayerMenuPromptLines(PromptKey, block);
+                // The held tablet's controls must not fade on the fallback stack; the stowed cue does.
+                // Holding and stowing always change the block, so this runs on every transition.
+                Y4ngzPromptOverlay.SetPostPlayerMenuPromptHoldOpen(PromptKey, active);
+            }
 
-            _tabletPromptPublished = true;
-            _publishedTabletPrompt = block;
+            // The tablet is the one writer of this cursor-tip override (#806: the drone pointer no
+            // longer writes one). It writes STOW TABLET while held (again on the republish cadence)
+            // and null only on the edge where it holds the tip; it never republishes null while
+            // stowed.
+            if (cursorTip != null)
+            {
+                if (republish || !string.Equals(cursorTip, _publishedCursorTip, StringComparison.Ordinal))
+                    Y4ngzPromptOverlay.SetCursorTipOverride(cursorTip);
+            }
+            else if (_publishedCursorTip != null)
+            {
+                Y4ngzPromptOverlay.SetCursorTipOverride(null);
+            }
+
             _publishedCursorTip = cursorTip;
-            _nextTabletPromptRepublishAt = now + PromptRepublishSeconds;
-            Y4ngzPromptOverlay.SetPostPlayerMenuPromptLines(PromptKey, block);
-            // The held tablet's controls must not fade on the fallback stack; the stowed cue does.
-            // Holding and stowing always change the block, so this runs on every transition.
-            Y4ngzPromptOverlay.SetPostPlayerMenuPromptHoldOpen(PromptKey, active);
-            Y4ngzPromptOverlay.SetCursorTipOverride(cursorTip);
         }
 
         private static void ClearTabletPrompt()
         {
             // Clearing the key also drops its hold-open on the fallback stack.
             Y4ngzPromptOverlay.ClearPostPlayerMenuPrompt(PromptKey);
-            Y4ngzPromptOverlay.SetCursorTipOverride(null);
+            // Null only the tip the tablet holds.
+            if (_publishedCursorTip != null)
+                Y4ngzPromptOverlay.SetCursorTipOverride(null);
             _tabletPromptPublished = false;
             _publishedTabletPrompt = null;
             _publishedCursorTip = null;
@@ -557,6 +595,12 @@ namespace Y4NGZUpgrades.Patches
             changed |= TabletBindingPathChanged(7, keybinds?.TabletBack);
             changed |= TabletBindingPathChanged(8, keybinds?.TabletZoomIn);
             changed |= TabletBindingPathChanged(9, keybinds?.TabletZoomOut);
+            changed |= TabletBindingPathChanged(10, keybinds?.DronePilotAscend);
+            changed |= TabletBindingPathChanged(11, keybinds?.DronePilotDescend);
+            changed |= TabletBindingPathChanged(12, keybinds?.DronePilotFlame);
+            changed |= TabletBindingPathChanged(13, keybinds?.DronePilotLift);
+            changed |= TabletBindingPathChanged(14, keybinds?.DronePilotExit);
+            changed |= PilotMovePathsChanged();
             _tabletLabelsResolved = true;
             return changed;
         }
@@ -567,6 +611,26 @@ namespace Y4NGZUpgrades.Patches
             if (string.Equals(CachedTabletBindingPaths[index], path, StringComparison.Ordinal))
                 return false;
             CachedTabletBindingPaths[index] = path;
+            return true;
+        }
+
+        private static bool PilotMovePathsChanged()
+        {
+            InputAction move = Gui.UpgradeInput.ResolveVanillaAction("Move");
+            int hash = 0;
+            if (move != null)
+            {
+                unchecked
+                {
+                    hash = 17;
+                    for (int index = 0; index < move.bindings.Count; index++)
+                        hash = hash * 31 + (move.bindings[index].effectivePath?.GetHashCode() ?? 0);
+                }
+            }
+
+            if (hash == _cachedPilotMovePathsHash)
+                return false;
+            _cachedPilotMovePathsHash = hash;
             return true;
         }
 
@@ -682,6 +746,7 @@ namespace Y4NGZUpgrades.Patches
         {
             RestoreLocalThirdPersonPresentation(player);
             CourierDronePatch.StopLocalPilotMode(notifyOwner: false);
+            PanicSlidePatch.SetTabletArmsHold(player, hold: false, "tablet session ended");
             _activeHandle = InteractionAnimationHandle.Empty;
             ReleaseTabletNearFocus();
             FieldTabletScreenRuntime.Destroy();
@@ -696,7 +761,7 @@ namespace Y4NGZUpgrades.Patches
             _currentWallExtraPull = 0f;
             _actionReadyApplied = false;
             _pilotActionReadyHold = false;
-            _commandScreenActionReadyHold = false;
+            _listActionReadyHold = false;
             _gestureRaiseUntil = 0f;
         }
 
@@ -853,25 +918,11 @@ namespace Y4NGZUpgrades.Patches
             return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
         }
 
-        private static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            if (_networkHandlersRegistered)
-                return;
-
-            CustomMessagingManager messaging = NetworkManager.Singleton?.CustomMessagingManager;
-            if (messaging == null)
-                return;
-
-            try
-            {
-                messaging.RegisterNamedMessageHandler(MsgTabletStart, OnReceiveTabletStart);
-                messaging.RegisterNamedMessageHandler(MsgTabletStop, OnReceiveTabletStop);
-                _networkHandlersRegistered = true;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning("[Field Tablet] network handler registration failed: " + ex.Message);
-            }
+            CustomMessagingManager messaging = network.CustomMessagingManager;
+            messaging.RegisterNamedMessageHandler(MsgTabletStart, OnReceiveTabletStart);
+            messaging.RegisterNamedMessageHandler(MsgTabletStop, OnReceiveTabletStop);
         }
 
         private static void SendTabletState(string messageName)
@@ -1057,7 +1108,7 @@ namespace Y4NGZUpgrades.Patches
             return null;
         }
 
-        private static PlayerControllerB ResolvePlayerByActualClientId(ulong actualClientId)
+        internal static PlayerControllerB ResolvePlayerByActualClientId(ulong actualClientId)
         {
             PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
             if (players == null)
@@ -1100,11 +1151,21 @@ namespace Y4NGZUpgrades.Patches
             {
                 _thirdPersonPresentationSaved = true;
                 ThirdPersonRendererStates.Clear();
+                _thirdPersonBodyCopyPresent = false;
                 Renderer[] renderers = player.GetComponentsInChildren<Renderer>(includeInactive: true);
                 for (int i = 0; i < renderers.Length; i++)
                 {
-                    if (IsTabletRenderer(renderers[i]))
-                        ThirdPersonRendererStates.Add(new TabletRendererState(renderers[i]));
+                    if (!IsTabletRenderer(renderers[i]))
+                        continue;
+
+                    ThirdPersonRendererStates.Add(new TabletRendererState(renderers[i]));
+                    for (Transform current = renderers[i].transform;
+                         current != null && !_thirdPersonBodyCopyPresent;
+                         current = current.parent)
+                    {
+                        if ((current.name ?? string.Empty).IndexOf(FieldTabletScreenRuntime.BodyPropInstanceName, StringComparison.OrdinalIgnoreCase) >= 0)
+                            _thirdPersonBodyCopyPresent = true;
+                    }
                 }
             }
 
@@ -1119,7 +1180,12 @@ namespace Y4NGZUpgrades.Patches
                     continue;
 
                 renderer.enabled = true;
-                renderer.forceRenderingOff = false;
+                // While the body copy exists, Interactions owns forceRenderingOff on both the
+                // first-person tablet and the copy and sets it per camera (#806). Saving,
+                // forcing or restoring it here could write back a stale "hidden" and leave the
+                // first-person tablet invisible after this camera exits.
+                if (!_thirdPersonBodyCopyPresent)
+                    renderer.forceRenderingOff = false;
                 renderer.shadowCastingMode = ShadowCastingMode.On;
                 renderer.gameObject.layer = defaultLayer;
             }
@@ -1134,9 +1200,10 @@ namespace Y4NGZUpgrades.Patches
                 return;
 
             for (int i = 0; i < ThirdPersonRendererStates.Count; i++)
-                ThirdPersonRendererStates[i].Restore();
+                ThirdPersonRendererStates[i].Restore(restoreForceRenderingOff: !_thirdPersonBodyCopyPresent);
             ThirdPersonRendererStates.Clear();
             _thirdPersonPresentationSaved = false;
+            _thirdPersonBodyCopyPresent = false;
         }
 
         private static bool IsThirdPersonCamera(PlayerControllerB player)
@@ -1180,12 +1247,13 @@ namespace Y4NGZUpgrades.Patches
                 _layer = renderer != null && renderer.gameObject != null ? renderer.gameObject.layer : 0;
             }
 
-            internal void Restore()
+            internal void Restore(bool restoreForceRenderingOff)
             {
                 if (Renderer == null)
                     return;
                 Renderer.enabled = _enabled;
-                Renderer.forceRenderingOff = _forceRenderingOff;
+                if (restoreForceRenderingOff)
+                    Renderer.forceRenderingOff = _forceRenderingOff;
                 Renderer.shadowCastingMode = _shadowCastingMode;
                 if (Renderer.gameObject != null)
                     Renderer.gameObject.layer = _layer;
@@ -1195,11 +1263,10 @@ namespace Y4NGZUpgrades.Patches
     }
 
     /// <summary>
-    /// Client -> host routing for the Field Operations tablet MAINFRAME tab.
+    /// Client -> host routing for the Field Operations tablet OPS tab.
     /// The uplink itself is local-authoritative (client-side channel); the host
     /// validates the requester's Field Operations tier via UpgradeTierSync and
     /// enforces the per-function cooldowns before touching Company/vanilla state.
-    /// Idiom mirrors FieldMechanicCompanyPatch.CameraHackPatch.
     /// </summary>
     [HarmonyPatch]
     internal static class FieldTabletMainframeNet
@@ -1207,19 +1274,26 @@ namespace Y4NGZUpgrades.Patches
         private const string MsgCameraDisable = "Y4NGZFieldTablet.CameraDisableServerRpc";
         private const string MsgAlarm = "Y4NGZFieldTablet.AlarmServerRpc";
         private const string MsgLockdown = "Y4NGZFieldTablet.LockdownServerRpc";
+        // #806 S6a: DISABLE TRAPS is retired. The name stays registered on the host so an older
+        // client's request is dropped with one warning instead of vanishing unexplained.
         private const string MsgTrapsDisable = "Y4NGZFieldTablet.TrapsDisableServerRpc";
         private const string MsgActionResult = "Y4NGZFieldTablet.ActionResultClientRpc";
 
         internal const byte ActionLockdownBegin = 1;
         internal const byte ActionLockdownEnd = 2;
-        internal const byte ActionTraps = 3;
+        // 3 was DISABLE TRAPS (retired in #806 S6a). Never reuse it: an older client still reads 3
+        // as a trap sweep result.
         // F-TABLET-4: camera and alarm used to have no action code at all, because the host never
         // replied on those paths. Append-only: never renumber an existing code.
         internal const byte ActionCamera = 4;
         internal const byte ActionAlarm = 5;
+        // #806 S6a: aim-to-act results, handled by FieldTabletDeviceNet.
+        internal const byte ActionDeviceDisable = 6;
+        internal const byte ActionDoorToggle = 7;
 
         // F-TABLET-4: every host rejection now names itself, so the client can say why instead of
-        // printing "SENT" over a request that was silently dropped. Append-only.
+        // printing "SENT" over a request that was silently dropped. Append-only. The aim-to-act
+        // results add 6-8 (FieldTabletDeviceRule).
         internal const byte ReasonNone = 0;
         internal const byte ReasonNoTier = 1;
         internal const byte ReasonCooldown = 2;
@@ -1231,144 +1305,66 @@ namespace Y4NGZUpgrades.Patches
         internal const byte AlarmOpOn = 1;
         internal const byte AlarmOpSilence = 2;
 
-        private const float TrapDisableFallbackSeconds = 12f;
-
-        private static bool _handlersRegistered;
         private static float _hostCameraReadyAt;
         private static float _hostLockdownReadyAt;
-        private static float _hostTrapsReadyAt;
         private static float _hostAlarmReadyAt;
-        private static readonly List<PendingTrapReenable> PendingReenables = new List<PendingTrapReenable>();
+        private static bool _retiredTrapsRequestLogged;
 
-        private struct PendingTrapReenable
+        internal static void OnDisconnected()
         {
-            internal Component Trap;
-            internal byte Kind; // 0 turret, 1 landmine, 2 spike trap
-            internal float ReenableAt;
-        }
-
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
-        {
-            RegisterNetworkHandlers();
-        }
-
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
-        {
-            _handlersRegistered = false;
             ClearHostState();
+            FieldTabletDeviceNet.ClearAll();
+        }
+
+        // The level unloads with its devices: the host forgets its device records and cooldowns,
+        // every peer its device mirrors and pending request. The camera, alarm and lockdown host
+        // cooldowns keep their round-start reset.
+        internal static void OnEndOfGame()
+        {
+            FieldTabletDeviceNet.ClearAll();
         }
 
         /// <summary>
-        /// Per-round reset (RoundLifecycle.RoundStarted, every peer). The host cooldowns and the
-        /// direct-RPC re-enable queue used to clear only on disconnect, so a cooldown or a
-        /// still-disabled trap carried into the next round. The host first restores every trap it
-        /// still holds disabled (a trap from the previous level is already destroyed and skipped),
-        /// then forgets both; every peer drops its tablet cooldown mirrors with it.
+        /// Per-round reset (RoundLifecycle.RoundStarted, every peer). The host cooldowns used to
+        /// clear only on disconnect, so a cooldown carried into the next round. The device net
+        /// first lets the host turn back on every device the tablet still holds off (a device from
+        /// the previous level is already destroyed and skipped) and forgets its records; then the
+        /// host cooldowns go, and every peer drops its tablet cooldown mirrors with them.
         /// </summary>
         internal static void OnRoundStarted()
         {
-            NetworkManager network = NetworkManager.Singleton;
-            if (network != null && network.IsServer)
-            {
-                int failures = 0;
-                string firstError = null;
-                for (int i = 0; i < PendingReenables.Count; i++)
-                {
-                    PendingTrapReenable pending = PendingReenables[i];
-                    if (pending.Trap == null)
-                        continue;
-                    try
-                    {
-                        ToggleTrap(pending.Trap, pending.Kind, enable: true);
-                    }
-                    catch (Exception ex)
-                    {
-                        failures++;
-                        firstError ??= ex.Message;
-                    }
-                }
-                if (failures > 0)
-                    Plugin.Log?.LogDebug("[Field Tablet] round-start trap re-enable failed for " + failures + " trap(s): " + firstError);
-            }
-
+            FieldTabletDeviceNet.OnRoundStarted();
             ClearHostState();
             FieldTabletScreenRuntime.ResetMainframeCooldownMirrors();
         }
 
         private static void ClearHostState()
         {
-            PendingReenables.Clear();
             _hostCameraReadyAt = 0f;
             _hostLockdownReadyAt = 0f;
-            _hostTrapsReadyAt = 0f;
             _hostAlarmReadyAt = 0f;
         }
 
-        // Host tick for the direct-RPC fallback re-enables (objects without a
-        // TerminalAccessibleObject; the TAO path re-enables itself like the ship
-        // terminal does).
+        // Host tick for the device net's re-enable queue (aim-to-act disables).
         [HarmonyPatch(typeof(StartOfRound), "Update")]
         [HarmonyPostfix]
         private static void PostStartOfRoundUpdate()
         {
-            if (PendingReenables.Count == 0)
-                return;
-            NetworkManager network = NetworkManager.Singleton;
-            if (network == null || !network.IsServer)
-            {
-                PendingReenables.Clear();
-                return;
-            }
-
-            float now = Time.unscaledTime;
-            for (int i = PendingReenables.Count - 1; i >= 0; i--)
-            {
-                PendingTrapReenable pending = PendingReenables[i];
-                if (now < pending.ReenableAt)
-                    continue;
-                PendingReenables.RemoveAt(i);
-                if (pending.Trap == null)
-                    continue;
-                try
-                {
-                    ToggleTrap(pending.Trap, pending.Kind, enable: true);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogDebug("[Field Tablet] trap re-enable failed: " + ex.Message);
-                }
-            }
+            FieldTabletDeviceNet.HostTick();
         }
 
-        private static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            if (_handlersRegistered)
-                return;
-
-            CustomMessagingManager messaging = NetworkManager.Singleton?.CustomMessagingManager;
-            if (messaging == null)
-                return;
-
-            try
+            CustomMessagingManager messaging = network.CustomMessagingManager;
+            messaging.RegisterNamedMessageHandler(MsgActionResult, OnActionResult);
+            if (network.IsServer)
             {
-                messaging.RegisterNamedMessageHandler(MsgActionResult, OnActionResult);
-                if (NetworkManager.Singleton.IsServer)
-                {
-                    messaging.RegisterNamedMessageHandler(MsgCameraDisable, OnCameraDisableRequest);
-                    messaging.RegisterNamedMessageHandler(MsgAlarm, OnAlarmRequest);
-                    messaging.RegisterNamedMessageHandler(MsgLockdown, OnLockdownRequest);
-                    messaging.RegisterNamedMessageHandler(MsgTrapsDisable, OnTrapsDisableRequest);
-                }
-                _handlersRegistered = true;
+                messaging.RegisterNamedMessageHandler(MsgCameraDisable, OnCameraDisableRequest);
+                messaging.RegisterNamedMessageHandler(MsgAlarm, OnAlarmRequest);
+                messaging.RegisterNamedMessageHandler(MsgLockdown, OnLockdownRequest);
+                messaging.RegisterNamedMessageHandler(MsgTrapsDisable, OnRetiredTrapsDisableRequest);
             }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning("[Field Tablet] mainframe net handler registration failed: " + ex.Message);
-            }
+            FieldTabletDeviceNet.RegisterHandlers(messaging, network.IsServer);
         }
 
         // - Client entry points (host handles locally) -
@@ -1433,27 +1429,6 @@ namespace Y4NGZUpgrades.Patches
             {
                 writer.WriteValueSafe(begin ? (byte)1 : (byte)0);
                 messaging.SendNamedMessage(MsgLockdown, NetworkManager.ServerClientId, writer);
-            }
-        }
-
-        internal static void RequestTrapsDisable()
-        {
-            NetworkManager network = NetworkManager.Singleton;
-            if (network == null)
-                return;
-            if (network.IsServer)
-            {
-                HandleTrapsDisable(network.LocalClientId);
-                return;
-            }
-
-            CustomMessagingManager messaging = network.CustomMessagingManager;
-            if (messaging == null)
-                return;
-            using (var writer = new FastBufferWriter(sizeof(byte), Allocator.Temp))
-            {
-                writer.WriteValueSafe((byte)1);
-                messaging.SendNamedMessage(MsgTrapsDisable, NetworkManager.ServerClientId, writer);
             }
         }
 
@@ -1634,133 +1609,25 @@ namespace Y4NGZUpgrades.Patches
                 ok ? ReasonNone : ReasonRefused);
         }
 
-        private static void OnTrapsDisableRequest(ulong senderClientId, FastBufferReader reader)
+        // DISABLE TRAPS is retired (#806 S6a): an older client's request gets no reply and no sweep.
+        // One warning per game session, so a stale build in the lobby is diagnosable.
+        private static void OnRetiredTrapsDisableRequest(ulong senderClientId, FastBufferReader reader)
         {
             if (NetworkManager.Singleton == null || !NetworkManager.Singleton.IsServer)
                 return;
-            HandleTrapsDisable(senderClientId);
-        }
-
-        /// <summary>
-        /// Vanilla temporary disable for every Turret/Landmine/SpikeRoofTrap: prefer
-        /// the object's own TerminalAccessibleObject flash-code path (event disables,
-        /// cooldown coroutine re-enables — exactly what the ship terminal does); fall
-        /// back to the Toggle*ServerRpc(false) + scheduled re-enable for objects
-        /// without one.
-        /// </summary>
-        private static void HandleTrapsDisable(ulong senderClientId)
-        {
-            if (!SenderHasFieldOperations(senderClientId))
-            {
-                SendActionResult(senderClientId, ActionTraps, success: false, 0f, 0, ReasonNoTier);
+            if (_retiredTrapsRequestLogged)
                 return;
-            }
-            float now = Time.unscaledTime;
-            if (now < _hostTrapsReadyAt)
-            {
-                SendActionResult(senderClientId, ActionTraps, success: false, _hostTrapsReadyAt - now, 0, ReasonCooldown);
-                return;
-            }
-
-            _hostTrapsReadyAt = now + FieldTabletCooldowns.TrapsDisableSeconds;
-
-            int affected = 0;
-            float maxDuration = 0f;
-            SweepTraps<Turret>(0, "turret", turret => turret.turretActive, ref affected, ref maxDuration);
-            SweepTraps<Landmine>(1, "landmine", mine => !mine.hasExploded, ref affected, ref maxDuration);
-            SweepTraps<SpikeRoofTrap>(2, "spike trap", spikes => true, ref affected, ref maxDuration);
-
-            SendActionResult(senderClientId, ActionTraps, affected > 0, maxDuration, affected,
-                affected > 0 ? ReasonNone : ReasonRefused);
-        }
-
-        // One sweep per trap kind, guarded per trap and around the Find: one bad trap or one
-        // failing sweep used to abort every sweep after it. Failures are counted, not logged per
-        // trap; a sweep that had any logs one warning with the count and the first message.
-        private static void SweepTraps<T>(byte kind, string label, Func<T, bool> isArmed, ref int affected, ref float maxDuration)
-            where T : Component
-        {
-            int failures = 0;
-            string firstError = null;
-            try
-            {
-                T[] traps = UnityEngine.Object.FindObjectsByType<T>(FindObjectsSortMode.None);
-                for (int i = 0; i < traps.Length; i++)
-                {
-                    T trap = traps[i];
-                    if (trap == null)
-                        continue;
-                    try
-                    {
-                        if (isArmed(trap) && DisableTrapVanillaStyle(trap, kind, ref maxDuration))
-                            affected++;
-                    }
-                    catch (Exception ex)
-                    {
-                        failures++;
-                        firstError ??= ex.Message;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                failures++;
-                firstError ??= ex.Message;
-            }
-
-            if (failures > 0)
-                Plugin.Log?.LogWarning("[Field Tablet] traps disable " + label + " sweep: " + failures + " failure(s), first: " + firstError);
-        }
-
-        private static bool DisableTrapVanillaStyle(Component trap, byte kind, ref float maxDuration)
-        {
-            TerminalAccessibleObject accessible = trap.GetComponent<TerminalAccessibleObject>()
-                ?? trap.GetComponentInParent<TerminalAccessibleObject>()
-                ?? trap.GetComponentInChildren<TerminalAccessibleObject>();
-            if (accessible != null && !accessible.inCooldown)
-            {
-                accessible.CallFunctionFromTerminal();
-                float duration = accessible.codeAccessCooldownTimer > 0f
-                    ? accessible.codeAccessCooldownTimer
-                    : TrapDisableFallbackSeconds;
-                maxDuration = Mathf.Max(maxDuration, duration);
-                return true;
-            }
-            if (accessible != null)
-                return false; // Already flashing/cooling down; leave the vanilla cycle alone.
-
-            ToggleTrap(trap, kind, enable: false);
-            PendingReenables.Add(new PendingTrapReenable
-            {
-                Trap = trap,
-                Kind = kind,
-                ReenableAt = Time.unscaledTime + TrapDisableFallbackSeconds
-            });
-            maxDuration = Mathf.Max(maxDuration, TrapDisableFallbackSeconds);
-            return true;
-        }
-
-        private static void ToggleTrap(Component trap, byte kind, bool enable)
-        {
-            switch (kind)
-            {
-                case 0:
-                    ((Turret)trap).ToggleTurretServerRpc(enable);
-                    break;
-                case 1:
-                    ((Landmine)trap).ToggleMineServerRpc(enable);
-                    break;
-                case 2:
-                    ((SpikeRoofTrap)trap).ToggleSpikesServerRpc(enable);
-                    break;
-            }
+            _retiredTrapsRequestLogged = true;
+            Plugin.Log?.LogWarning(
+                "[Field Tablet] dropped a retired DISABLE TRAPS request from client " + senderClientId
+                + " (an older Y4NGZUpgrades build); further ones are dropped silently.");
         }
 
         // - Result feedback -
 
         // F-TABLET-4: `reason` is appended to the existing action/success/value/count payload
         // (append-only wire format - nothing before it moved or changed meaning).
-        private static void SendActionResult(ulong targetClientId, byte action, bool success, float value, int count, byte reason)
+        internal static void SendActionResult(ulong targetClientId, byte action, bool success, float value, int count, byte reason)
         {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null)
@@ -1768,7 +1635,7 @@ namespace Y4NGZUpgrades.Patches
 
             if (targetClientId == network.LocalClientId)
             {
-                FieldTabletScreenRuntime.OnMainframeActionResult(action, success, value, count, reason);
+                DispatchActionResult(action, success, value, count, reason);
                 return;
             }
 
@@ -1789,6 +1656,10 @@ namespace Y4NGZUpgrades.Patches
 
         private static void OnActionResult(ulong senderClientId, FastBufferReader reader)
         {
+            // Only the host replies, and a host routes its own results locally (SendActionResult),
+            // so a result from anyone else is forged: it must not move a mirror or credit a stat.
+            if (senderClientId != NetworkManager.ServerClientId)
+                return;
             try
             {
                 reader.ReadValueSafe(out byte action);
@@ -1798,7 +1669,7 @@ namespace Y4NGZUpgrades.Patches
                 byte reason = ReasonNone;
                 if (reader.TryBeginRead(sizeof(byte)))
                     reader.ReadValue(out reason);
-                FieldTabletScreenRuntime.OnMainframeActionResult(action, success != 0, value, count, reason);
+                DispatchActionResult(action, success != 0, value, count, reason);
             }
             catch (Exception ex)
             {
@@ -1806,8 +1677,18 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        // - Company calls (non-inlined behind FieldTabletCooldowns.IsCompanyPresent, FieldMechanic
-        //   idiom: the reads below only JIT once the gate has said the CCTV plugin is loaded) -
+        // The aim-to-act codes belong to the device net; every other code to the screen runtime.
+        private static void DispatchActionResult(byte action, bool success, float value, int count, byte reason)
+        {
+            if (action == ActionDeviceDisable || action == ActionDoorToggle)
+                FieldTabletDeviceNet.OnActionResult(action, success, value, count, reason);
+            else
+                FieldTabletScreenRuntime.OnMainframeActionResult(action, success, value, count, reason);
+        }
+
+        // - Company calls (non-inlined behind FieldTabletCooldowns.IsCompanyPresent, the
+        //   soft-dependency idiom: the reads below only JIT once the gate has said the CCTV
+        //   plugin is loaded) -
 
         private static bool HostIsMainframeHacked()
         {

@@ -62,7 +62,6 @@ namespace Y4NGZUpgrades.Patches
         private static readonly List<ObjectiveCandidate> PendingObjectiveCandidates = new List<ObjectiveCandidate>();
         private static readonly HashSet<int> SeenThisRefresh = new HashSet<int>();
         private static readonly HashSet<int> SeenObjectiveRootsThisRefresh = new HashSet<int>();
-        private static EntranceTeleport[] _cachedEntrances = Array.Empty<EntranceTeleport>();
         private static Turret[] _cachedTurrets = Array.Empty<Turret>();
         private static Landmine[] _cachedMines = Array.Empty<Landmine>();
         private static GrabbableObject[] _cachedItems = Array.Empty<GrabbableObject>();
@@ -82,7 +81,7 @@ namespace Y4NGZUpgrades.Patches
         {
             EnsureSceneCacheInvalidationHooked();
 
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(__instance))
                 return;
 
             if (!IsActiveRound())
@@ -104,8 +103,7 @@ namespace Y4NGZUpgrades.Patches
             RefreshTargets(__instance);
         }
 
-        // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
-        // StartOfRound.StartGame, which never runs on a client (#214).
+        // Per-round reset, dispatched by RoundLifecycle.RoundStarted.
         internal static void OnRoundStarted()
         {
             EnsureSceneCacheInvalidationHooked();
@@ -113,9 +111,7 @@ namespace Y4NGZUpgrades.Patches
             ClearAll();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             ClearRenderableTargetCache();
             ClearAll();
@@ -141,9 +137,7 @@ namespace Y4NGZUpgrades.Patches
 
         private static void ScanEntrances(PlayerControllerB player)
         {
-            EnsureStaticTargetCacheFresh();
-
-            EntranceTeleport[] entrances = _cachedEntrances;
+            EntranceTeleport[] entrances = RoundEntrances.Get();
             for (int i = 0; i < entrances.Length; i++)
             {
                 EntranceTeleport entrance = entrances[i];
@@ -153,7 +147,7 @@ namespace Y4NGZUpgrades.Patches
                 ResolveRenderableTarget(
                     entrance.gameObject,
                     entrance.gameObject,
-                    ResolveEntranceCenter(entrance),
+                    RenderableTargetGeometry.ResolveEntranceCenter(entrance),
                     out GameObject root,
                     out Vector3 center);
                 ConsiderTarget(player, root, center, SixthSenseUpgrade.BASE_RANGE, UpgradeOutlineChannel.Utility);
@@ -275,7 +269,7 @@ namespace Y4NGZUpgrades.Patches
                 ConsiderTarget(
                     player,
                     enemy.gameObject,
-                    ResolveEnemyCenter(enemy),
+                    RenderableTargetGeometry.ResolveEnemyCenter(enemy),
                     SixthSenseUpgrade.ENEMY_RANGE,
                     UpgradeOutlineChannel.Danger);
             }
@@ -412,14 +406,8 @@ namespace Y4NGZUpgrades.Patches
             _objectiveRebuildNextTypeIndex = 0;
         }
 
-        // F-GHOST-9: this used to refuse to rebuild whenever an objective rescan was due and push
-        // _nextStaticRescanTime out by 2.5s instead. Because ClearTargetDiscoveryCaches() also
-        // armed that same 2.5s offset and sets _nextObjectiveRescanTime to 0, the very first refresh
-        // after landing ALWAYS deferred - entrances, turrets and mines stayed Array.Empty for at
-        // least 2.5s every round - and with providers installed the objective rebuild occupies
-        // roughly 2 of every 5 seconds, so the static caches then refreshed on a jittery cadence
-        // rather than the nominal 5s. Three FindObjectsByType calls every 5s is cheaper than the
-        // dodge was, so they now run unconditionally.
+        // Turrets and mines are rescanned at most every StaticRescanInterval; a clear makes the next
+        // refresh rescan at once.
         private static void EnsureStaticTargetCacheFresh()
         {
             if (Time.time < _nextStaticRescanTime)
@@ -431,7 +419,6 @@ namespace Y4NGZUpgrades.Patches
         private static void RebuildStaticTargetCaches()
         {
             _nextStaticRescanTime = Time.time + StaticRescanInterval;
-            _cachedEntrances = UnityEngine.Object.FindObjectsByType<EntranceTeleport>(FindObjectsSortMode.None);
             _cachedTurrets = UnityEngine.Object.FindObjectsByType<Turret>(FindObjectsSortMode.None);
             _cachedMines = UnityEngine.Object.FindObjectsByType<Landmine>(FindObjectsSortMode.None);
         }
@@ -564,12 +551,10 @@ namespace Y4NGZUpgrades.Patches
                 center = root != null ? root.transform.position : component.transform.position;
             }
 
-            // F-GHOST-17: the ObjectiveNeedles list also matches non-world types - MainframeAudio,
-            // Y4NGZCompanyHost, HUD presenters - which have nothing to draw. Accepting them created
-            // an outline driver with zero renderers on each, and every one of those churned through
-            // Show/ApplyChannel every 0.25s for no visible result. An outline is meaningless without
-            // a renderer somewhere in the hierarchy, so require one.
-            return root != null && HasUsableRenderer(root);
+            // The ObjectiveNeedles list also matches non-world types - MainframeAudio,
+            // Y4NGZCompanyHost, HUD presenters - which have nothing to draw. An outline is
+            // meaningless without a renderer somewhere in the hierarchy, so require one.
+            return root != null && RenderableTargetGeometry.HasUsableRenderer(root);
         }
 
         private static void ResolveRenderableTarget(
@@ -604,93 +589,19 @@ namespace Y4NGZUpgrades.Patches
             if (RenderableTargetCache.Count >= MaxRenderableCacheEntries)
                 RenderableTargetCache.Clear();
 
-            root = ResolveRenderableRootUncached(preferredRoot, fallbackRoot);
+            root = RenderableTargetGeometry.ResolveRenderableRoot(preferredRoot, fallbackRoot);
             if (root == null)
             {
                 center = fallbackCenter;
                 return;
             }
 
-            center = ResolveRendererCenterUncached(root, fallbackCenter);
+            center = RenderableTargetGeometry.ResolveRendererCenter(root, fallbackCenter);
             RenderableTargetCache[key] = new RenderableTargetCacheEntry
             {
                 Root = root,
                 CenterOffset = center - root.transform.position
             };
-        }
-
-        private static GameObject ResolveRenderableRootUncached(GameObject preferredRoot, GameObject fallbackRoot)
-        {
-            if (HasUsableRenderer(preferredRoot))
-                return preferredRoot;
-
-            if (HasUsableRenderer(fallbackRoot))
-                return fallbackRoot;
-
-            Transform cursor = preferredRoot != null ? preferredRoot.transform.parent : null;
-            while (cursor != null)
-            {
-                if (HasUsableRenderer(cursor.gameObject))
-                    return cursor.gameObject;
-
-                NetworkObject networkObject = cursor.GetComponent<NetworkObject>();
-                if (networkObject != null)
-                    return cursor.gameObject;
-
-                cursor = cursor.parent;
-            }
-
-            return preferredRoot != null ? preferredRoot : fallbackRoot;
-        }
-
-        private static bool HasUsableRenderer(GameObject root)
-        {
-            if (root == null)
-                return false;
-
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(includeInactive: false);
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Renderer renderer = renderers[i];
-                if (renderer == null || !renderer.enabled)
-                    continue;
-                if (renderer is ParticleSystemRenderer || renderer is LineRenderer || renderer is TrailRenderer)
-                    continue;
-
-                return true;
-            }
-
-            return false;
-        }
-
-        private static Vector3 ResolveRendererCenterUncached(GameObject root, Vector3 fallback)
-        {
-            if (root == null)
-                return fallback;
-
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(includeInactive: false);
-            Bounds bounds = default;
-            bool hasBounds = false;
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Renderer renderer = renderers[i];
-                if (renderer == null || !renderer.enabled)
-                    continue;
-                if (renderer is ParticleSystemRenderer || renderer is LineRenderer || renderer is TrailRenderer)
-                    continue;
-
-                if (!hasBounds)
-                {
-                    bounds = renderer.bounds;
-                    hasBounds = true;
-                }
-                else
-                {
-                    bounds.Encapsulate(renderer.bounds);
-                }
-            }
-
-            return hasBounds ? bounds.center : fallback;
         }
 
         private static void EnsureSceneCacheInvalidationHooked()
@@ -726,60 +637,13 @@ namespace Y4NGZUpgrades.Patches
             PendingObjectiveCandidates.Clear();
             _objectiveRebuildInProgress = false;
             _objectiveRebuildNextTypeIndex = 0;
-            _cachedEntrances = Array.Empty<EntranceTeleport>();
             _cachedTurrets = Array.Empty<Turret>();
             _cachedMines = Array.Empty<Landmine>();
             _cachedItems = Array.Empty<GrabbableObject>();
             _nextObjectiveRescanTime = 0f;
-            // F-GHOST-9: no phase offset. This was the other half of the 2.5s blind window after
-            // every round start and scene change.
+            // No phase offset: the first refresh after a clear rescans at once.
             _nextStaticRescanTime = 0f;
             _nextItemRescanTime = 0f;
-        }
-
-        private static Vector3 ResolveEntranceCenter(EntranceTeleport entrance)
-        {
-            if (entrance == null)
-                return Vector3.zero;
-
-            return entrance.entrancePoint != null
-                ? entrance.entrancePoint.position + Vector3.up * 1.2f
-                : entrance.transform.position + Vector3.up * 1.2f;
-        }
-
-        private static Vector3 ResolveEnemyCenter(EnemyAI enemy)
-        {
-            if (enemy == null)
-                return Vector3.zero;
-            if (enemy.eye != null)
-                return enemy.eye.position;
-
-            Renderer renderer = null;
-            if (enemy.skinnedMeshRenderers != null)
-            {
-                for (int i = 0; i < enemy.skinnedMeshRenderers.Length; i++)
-                {
-                    if (enemy.skinnedMeshRenderers[i] == null)
-                        continue;
-
-                    renderer = enemy.skinnedMeshRenderers[i];
-                    break;
-                }
-            }
-
-            if (renderer == null && enemy.meshRenderers != null)
-            {
-                for (int i = 0; i < enemy.meshRenderers.Length; i++)
-                {
-                    if (enemy.meshRenderers[i] == null)
-                        continue;
-
-                    renderer = enemy.meshRenderers[i];
-                    break;
-                }
-            }
-
-            return renderer != null ? renderer.bounds.center : enemy.transform.position + Vector3.up * 1.2f;
         }
 
         private static void ClearStale()
@@ -828,15 +692,6 @@ namespace Y4NGZUpgrades.Patches
         {
             StartOfRound round = StartOfRound.Instance;
             return round != null && !round.inShipPhase && round.shipDoorsEnabled;
-        }
-
-        private static bool IsLocalPlayer(PlayerControllerB player)
-        {
-            if (player == null)
-                return false;
-
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
         }
     }
 }

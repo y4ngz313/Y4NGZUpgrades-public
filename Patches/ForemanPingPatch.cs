@@ -8,6 +8,7 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Interactive;
+using Y4NGZUpgrades.Interactive.Hud;
 using Y4NGZUpgrades.Upgrades;
 
 #pragma warning disable Harmony003
@@ -15,51 +16,50 @@ using Y4NGZUpgrades.Upgrades;
 namespace Y4NGZUpgrades.Patches
 {
     [HarmonyPatch]
-    internal static class ForemanPingPatch
+    internal static partial class ForemanPingPatch
     {
         private const string MSG_MARK_SYNC = "ForemanPing_Mark";
         private const string MSG_REVIVE_REQUEST = "ForemanPing_InspireRequest";
         private const string MSG_REVIVE_RESULT = "ForemanPing_InspireResult";
         private const string MSG_REVIVE_SYNC = "ForemanPing_Revive";
         private const string MSG_POINT_SYNC = "ForemanPing_Point";
+        private const string MSG_INSPIRE_GESTURE = "ForemanPing_InspireGesture";
+        private const string MSG_GESTURE_CANCEL = "ForemanPing_GestureCancel";
         private const int POINT_EMOTE_ID = 2;
         private const float POINT_DURATION = 1.0f;
         private const float POINT_RAISE_SECONDS = 0.14f;
         private const float POINT_RETURN_SECONDS = 0.20f;
         private const string STOW_REASON = "foreman-ping-point";
+        private const string PROMPT_KEY = "foreman_ping";
         // Backstop for a pointing layer that never finishes fading out.
         private const float POINT_STOW_TIMEOUT_SECONDS = 4f;
         private const float TARGET_SPHERE_RADIUS = 0.75f;
         private const float TARGET_MAX_ANGLE = 22f;
         private const float TARGET_NETWORK_FALLBACK_RADIUS = 4f;
+        // Vanilla StartOfRound.collidersAndRoomMaskAndDefault (Default, Room, Colliders, Terrain, Vehicle).
+        private const int LEVEL_GEOMETRY_MASK_FALLBACK = 1107298561;
+        // Vanilla layer 28 Railing: interior catwalks, stairs and rails, ship railings; vanilla's drop and walkable rays include it.
+        private const int RAILING_LAYER_MASK = 1 << 28;
+        // Inspire's floor probe under a revived body: straight down from this far above its centre, this far.
+        private const float REVIVE_FLOOR_PROBE_LIFT = 0.3f;
+        private const float REVIVE_FLOOR_PROBE_LENGTH = 4f;
         // F-FOREMAN-A-19: melee that routes through a ServerRpc -> ClientRpc round trip
         // (Nutcracker's leg kick) can land well after OnCollideWithPlayer on a laggy link,
         // so the contact window has to outlive one RTT rather than a single physics step.
         private const float ENEMY_CONTACT_WINDOW_SECONDS = 1.5f;
-        // Location marker idle bob, so a static world marker still reads as "placed just now".
-        private const float LOCATION_MARKER_BOB_SPEED = 2.2f;
-        private const float LOCATION_MARKER_BOB_HEIGHT = 0.12f;
 
-        private enum MarkKind
-        {
-            Location = 0,
-            Enemy = 1,
-            Player = 2,
-            Item = 3,
-            Interactable = 4,
-            Trap = 5,
-            Entrance = 6
-        }
-
-        private enum InspireResult : byte
+        // Wire byte of MSG_REVIVE_RESULT: values are fixed and append-only. 2 is retired (the
+        // once-per-round limit removed in #701); never reuse it.
+        internal enum InspireResult : byte
         {
             Success = 0,
             NoResponse = 1,
-            AlreadyUsed = 2,
             InvalidTarget = 3,
             OutOfRange = 4,
-            // Append-only: the server's own retry stamp rejected the request (F-FOREMAN-A-2).
-            OnCooldown = 5
+            // The host's own attempt stamp rejected the request (F-FOREMAN-A-2).
+            OnCooldown = 5,
+            // #701: BloodFX gibbed the body, so the host refuses it before rolling.
+            BodyTooDamaged = 6
         }
 
         private struct PingTarget
@@ -90,106 +90,142 @@ namespace Y4NGZUpgrades.Patches
             internal float BlendTarget;
             internal float BlendStartedAt;
             internal HeldItemStowHandle Stow;
+            internal bool UsesGesture;
+        }
+
+        // Another machine's Inspire-revived player while it waits for the wake-up: the kept corpse
+        // and whether each chest badge was active before the wait hid it.
+        private struct PendingReveal
+        {
+            internal DeadBodyInfo Corpse;
+            internal bool BadgeActive;
+            internal bool BetaBadgeActive;
         }
 
         private static readonly Dictionary<ulong, float> MarkedEnemies = new Dictionary<ulong, float>();
         private static readonly Dictionary<int, float> MarkedPlayers = new Dictionary<int, float>();
         private static readonly Dictionary<int, RemotePointState> RemotePointStates = new Dictionary<int, RemotePointState>();
         private static HeldItemStowHandle _localPointStow;
-        private static readonly HashSet<ulong> InspireUsedThisRoundByClient = new HashSet<ulong>();
-        // F-FOREMAN-A-2: server-side retry stamp per client, so a modified client that ignores
-        // its own cooldown cannot re-roll the 50% every frame.
-        private static readonly Dictionary<ulong, float> InspireRetryAtByClient = new Dictionary<ulong, float>();
+        // #701: bound once so the host's revive decision allocates nothing per request.
+        private static readonly Func<int, bool> InspireBodyGibbed = OptionalBloodFxBridge.IsBodyGibbed;
+        private static readonly Func<float> InspireRoll = () => UnityEngine.Random.value;
         // F-FOREMAN-A-19: keyed per enemy instead of a single "most recent" slot, so a second
         // enemy touching the player cannot evict the marked one out of the window.
         private static readonly Dictionary<EnemyAI, float> RecentEnemyContacts = new Dictionary<EnemyAI, float>();
         private static readonly List<EnemyAI> ExpiredContactBuffer = new List<EnemyAI>();
+        // #806: ForemanPing_Mark is encoded into and decoded from these, so a mark allocates
+        // nothing beyond the writer it always used.
+        private static readonly byte[] MarkSendBuffer = new byte[MARK_PAYLOAD_WITH_PINGER_BYTES];
+        private static readonly byte[] MarkReceiveBuffer = new byte[MARK_PAYLOAD_WITH_PINGER_BYTES];
+        // #806: bound once so a received mark's pinger check allocates nothing.
+        private static readonly Func<int, bool> IsRealPlayerSlot = IsRealPlayer;
+        // #806: reused by every location ping's hit pick; grows to the largest hit count seen.
+        private static LocationHit[] _locationHits = new LocationHit[16];
+        // Another machine's Inspire-revived player, by allPlayerScripts slot: the kept corpse, the
+        // badge states and the revive time, until this copy of the player plays the owner's wake-up.
+        private static readonly RevealSlots<PendingReveal> PendingReveals = new RevealSlots<PendingReveal>();
+        private static readonly Action<int, PendingReveal> ReleasePendingRevealAction = ReleasePendingReveal;
+        // Vanilla's wake-up state on the SpecialAnimations layer.
+        private static readonly int SpawnPlayerStateHash = Animator.StringToHash("SpawnPlayer");
 
         private static float _nextPingTime;
-        private static float _nextInspireTime;
         private static float _nextInspireTipTime;
-        private static bool _handlersRegistered;
+        // The body the local player's latest revive request named; the host's answer's tip reads it.
+        private static DeadBodyInfo _inspireRequestBody;
         private static bool _pointingLayerActive;
         private static float _localPointUntil;
         private static float _localPointWeight;
         private static float _localPointBlendFrom;
         private static float _localPointBlendTarget;
         private static float _localPointBlendStartedAt;
+        // The pack's point interaction owns EmotesNoArms; the vanilla layer writes stand down.
+        private static bool _localPointUsesGesture;
+        // Until when peers may still play a Foreman gesture the local player broadcast (0: none).
+        // The first cancel inside it tells them to stop, whether the local copy ran the pack's
+        // gesture or the vanilla point.
+        private static float _peerGestureUntil;
+        private static string _cachedPromptText;
+        private static string _cachedPromptPath;
 
-        // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
-        // StartOfRound.StartGame, which never runs on a client (#214).
+        // Per-round reset, dispatched by RoundLifecycle.RoundStarted.
         internal static void OnRoundStarted()
         {
-            RegisterNetworkHandlers();
             _nextPingTime = 0f;
-            _nextInspireTime = 0f;
+            InspireAttemptRules.ResetClient();
             _nextInspireTipTime = 0f;
-            ClearServerInspireUses();
+            _inspireRequestBody = null;
+            ResetServerInspireCooldowns();
             _pointingLayerActive = false;
             _localPointUntil = 0f;
             _localPointWeight = 0f;
             _localPointBlendFrom = 0f;
             _localPointBlendTarget = 0f;
             _localPointBlendStartedAt = 0f;
+            _localPointUsesGesture = false;
+            _peerGestureUntil = 0f;
+            ForemanGesturePack.StopAll();
             _localPointStow.Dispose();
             _localPointStow = default;
             RemotePointStates.Clear();
             MarkedEnemies.Clear();
             MarkedPlayers.Clear();
             RecentEnemyContacts.Clear();
-            LocationMarker.DestroyAll();
+            ForemanPingScanNodes.ClearAll();
+            PendingReveals.ClearAll(ReleasePendingRevealAction);
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        // Subscribed to RoundLifecycle.EndOfGameFirst, which runs before every EndOfGame subscriber
+        // (HeldItemStowPatches among them), so a Foreman gesture stops (and restores its animator
+        // snapshot) before AbortAll restores held items.
+        internal static void OnEndOfGame()
         {
-            _nextInspireTime = 0f;
+            InspireAttemptRules.ResetClient();
             _nextInspireTipTime = 0f;
-            ClearServerInspireUses();
+            _inspireRequestBody = null;
+            ResetServerInspireCooldowns();
             _pointingLayerActive = false;
             _localPointUntil = 0f;
             _localPointWeight = 0f;
             _localPointBlendFrom = 0f;
             _localPointBlendTarget = 0f;
             _localPointBlendStartedAt = 0f;
+            _localPointUsesGesture = false;
+            _peerGestureUntil = 0f;
+            ForemanGesturePack.StopAll();
             _localPointStow.Dispose();
             _localPointStow = default;
             RemotePointStates.Clear();
             MarkedEnemies.Clear();
             MarkedPlayers.Clear();
             RecentEnemyContacts.Clear();
-            LocationMarker.DestroyAll();
+            ForemanPingScanNodes.ClearAll();
+            PendingReveals.ClearAll(ReleasePendingRevealAction);
+            Y4ngzPromptOverlay.ClearPostPlayerMenuPrompt(PROMPT_KEY);
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        // Subscribed to RoundLifecycle.DisconnectedFirst, which runs before every Disconnected
+        // subscriber (HeldItemStowPatches among them), so a Foreman gesture stops (and restores its
+        // animator snapshot) before AbortAll restores held items.
+        internal static void OnDisconnected()
         {
-            _nextInspireTime = 0f;
+            InspireAttemptRules.ResetClient();
             _nextInspireTipTime = 0f;
-            InspireUsedThisRoundByClient.Clear();
-            InspireRetryAtByClient.Clear();
+            _inspireRequestBody = null;
+            InspireAttemptRules.ResetHost();
             RecentEnemyContacts.Clear();
-            LocationMarker.DestroyAll();
-            _handlersRegistered = false;
+            ForemanPingScanNodes.ClearAll();
+            ForemanGesturePack.StopAll();
+            _localPointUsesGesture = false;
+            _peerGestureUntil = 0f;
+            PendingReveals.ClearAll(ReleasePendingRevealAction);
+            Y4ngzPromptOverlay.ClearPostPlayerMenuPrompt(PROMPT_KEY);
         }
 
-        private static void ClearServerInspireUses()
+        private static void ResetServerInspireCooldowns()
         {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || network.IsServer)
-            {
-                InspireUsedThisRoundByClient.Clear();
-                InspireRetryAtByClient.Clear();
-            }
-        }
-
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
-        {
-            RegisterNetworkHandlers();
+                InspireAttemptRules.ResetHost();
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "Update")]
@@ -201,6 +237,11 @@ namespace Y4NGZUpgrades.Patches
                 if (__instance == null)
                     return;
 
+                if (__instance.isPlayerDead)
+                    ForemanGesturePack.Stop(__instance);
+
+                UpdatePendingReveal(__instance);
+
                 PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController;
                 if (__instance != player)
                 {
@@ -209,6 +250,7 @@ namespace Y4NGZUpgrades.Patches
                 }
 
                 UpdateLocalPointingLayer(player, advanceWeight: true);
+                UpdatePrompt(player);
 
                 if (!Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.ForemanPing))
                     return;
@@ -251,6 +293,62 @@ namespace Y4NGZUpgrades.Patches
                 UpdateLocalPointingLayer(player, advanceWeight: false);
             else
                 UpdateRemotePointingLayer(__instance, advanceWeight: false);
+        }
+
+        /// <summary>
+        /// The single cancel entry point: ends this body's Foreman gesture before another
+        /// animation writes over it (<see cref="ForemanGestureCancelPatch"/>). Stopping restores
+        /// every animator parameter Interactions captured at the start, so the stop has to land
+        /// before the other animation's writes, not after them. On the local player, while peers
+        /// may still play a gesture it broadcast, the first cancel also tells them to stop
+        /// (<c>ForemanPing_GestureCancel</c>); a copy of another player never sends. Never throws.
+        /// </summary>
+        internal static void CancelGestureForOtherAnimation(PlayerControllerB player)
+        {
+            try
+            {
+                ForemanGesturePack.Stop(player);
+                if (IsPeerGestureWindowOpen(player))
+                {
+                    _peerGestureUntil = 0f;
+                    SendPlayerIdToPeers(MSG_GESTURE_CANCEL, (int)player.playerClientId);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogDebug($"ForemanPingPatch: gesture stop before another animation failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// True when a cancel hook has something to end on this body: a running Foreman gesture,
+        /// or, on the local player, a gesture peers may still play.
+        /// </summary>
+        internal static bool HasGestureToCancel(PlayerControllerB player)
+        {
+            return ForemanGesturePack.IsActive(player) || IsPeerGestureWindowOpen(player);
+        }
+
+        private static bool IsPeerGestureWindowOpen(PlayerControllerB player)
+        {
+            if (_peerGestureUntil <= 0f || player == null)
+                return false;
+            if (Time.time >= _peerGestureUntil)
+            {
+                _peerGestureUntil = 0f;
+                return false;
+            }
+
+            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
+            return local != null && player == local;
+        }
+
+        // Peers start a broadcast gesture one relay later than this client and play it for its
+        // full length; cancel messages take the same route, so the window is that length.
+        private static void OpenPeerGestureWindow(float seconds)
+        {
+            if (seconds > 0f)
+                _peerGestureUntil = Time.time + seconds;
         }
 
         [HarmonyPatch(typeof(EnemyAI), "OnCollideWithPlayer")]
@@ -355,6 +453,9 @@ namespace Y4NGZUpgrades.Patches
                 && !player.isPlayerDead
                 && !player.isTypingChat
                 && !player.inTerminalMenu
+                && !player.inSpecialInteractAnimation
+                && !CourierDronePatch.IsLocalInputCaptured
+                && !Y4NGZInteractions.InteractionAnimationApi.LCInteractionAnimationAPI.IsPlayerBodyClaimed(player, out _)
                 && (player.quickMenuManager == null || !player.quickMenuManager.isMenuOpen);
         }
 
@@ -363,24 +464,22 @@ namespace Y4NGZUpgrades.Patches
             return PingUpgrade.IsUnlocked() || InspireUpgrade.IsUnlocked();
         }
 
-        /// <summary>Returns true only when a mark was actually produced (F-FOREMAN-A-10).</summary>
+        /// <summary>
+        /// Returns true only when a mark was actually produced (F-FOREMAN-A-10). A miss (open air,
+        /// or a surface closer than <see cref="MIN_PING_DISTANCE"/>) does nothing at all: no mark,
+        /// scan node, tip, gesture or cooldown (#806).
+        /// </summary>
         private static bool TryHandlePing(PlayerControllerB player)
         {
             if (!PingUpgrade.IsUnlocked())
                 return false;
 
-            if (TryFindPingTarget(player, out PingTarget target))
-            {
-                ApplyMark(target, PingUpgrade.GetTier(), fromNetwork: false);
-                BroadcastMark(target, PingUpgrade.GetTier());
-                return true;
-            }
+            if (!TryFindPingTarget(player, out PingTarget target))
+                return false;
 
-            // With the Location fallback in place this is only reachable when there is no camera
-            // or nothing at all in front of the player; say so instead of failing silently.
-            HUDManager.Instance?.DisplayTip("PING", "Nothing to mark.", isWarning: true);
-            Plugin.Log?.LogDebug("ForemanPingPatch: no valid ping target and no location fallback.");
-            return false;
+            ApplyMark(target, PingUpgrade.GetTier(), fromNetwork: false, showScanNode: true, pinger: player);
+            BroadcastMark(target, PingUpgrade.GetTier(), player);
+            return true;
         }
 
         private static bool TryHandleInspire(PlayerControllerB player)
@@ -395,12 +494,14 @@ namespace Y4NGZUpgrades.Patches
             // F-FOREMAN-A-10: on cooldown the press used to be swallowed, so a player standing
             // near any corpse could not ping at all. Fall through to the normal ping instead,
             // with a throttled tip explaining why no revive was attempted.
-            if (Time.time < _nextInspireTime)
+            // #701: an attempt that starts pays its cooldown here, before the request and the
+            // host's roll, whatever the host answers.
+            if (!InspireAttemptRules.TryStartClientAttempt(Time.time))
             {
                 if (Time.time >= _nextInspireTipTime)
                 {
                     _nextInspireTipTime = Time.time + 5f;
-                    int remainingSeconds = Mathf.CeilToInt(_nextInspireTime - Time.time);
+                    int remainingSeconds = Mathf.CeilToInt(InspireAttemptRules.ClientReadyAt - Time.time);
                     HUDManager.Instance?.DisplayTip(
                         "INSPIRE",
                         $"Ready in {remainingSeconds}s.",
@@ -411,7 +512,10 @@ namespace Y4NGZUpgrades.Patches
             }
 
             int playerId = (int)body.playerScript.playerClientId;
+            _inspireRequestBody = body;
             RequestRevive(playerId);
+            StartInspireGesture(player);
+            BroadcastInspireGesture(player);
             return true;
         }
 
@@ -480,13 +584,12 @@ namespace Y4NGZUpgrades.Patches
 
             if (candidates.Count <= 0)
             {
-                // F-FOREMAN-A-3: MarkKind.Location was declared, scored and coloured but never
-                // constructed, so pinging a wall, a floor or any unrecognised object was a silent
-                // no-op. Fall back to a world marker on whatever the ray actually hit.
-                if (TryBuildLocationTarget(ray, rayHits, out target))
+                // F-FOREMAN-A-3: pinging a wall, a floor or any unrecognised object marks the
+                // spot the aim ray hit. #806: open air, or a surface at the pinger's feet, is a miss.
+                if (TryBuildLocationTarget(player, ray, out target))
                 {
                     Plugin.Log?.LogDebug(
-                        $"ForemanPingPatch: no object target; falling back to location marker at {target.Position}.");
+                        $"ForemanPingPatch: no object target; marking location at {target.Position}.");
                     return true;
                 }
 
@@ -504,40 +607,58 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// F-FOREMAN-A-3: the Location half of "Mark a location, or outline ...". Uses the first
-        /// solid thing the aim ray hit; the mark message already carries a position and
-        /// ResolveNetworkTarget already tolerates a null root, so this replicates like any other
-        /// mark and every peer spawns its own marker object.
+        /// F-FOREMAN-A-3: the Location half of "Mark a location, or outline ...". #806: marks the
+        /// nearest hit of the aim ray on vanilla's level-geometry mask plus the Railing layer that
+        /// is not the pinger's own body (<see cref="PickLocationHit"/>); open air, or a nearest
+        /// surface closer than <see cref="MIN_PING_DISTANCE"/> to the pinger's feet, is a miss.
+        /// The mark message carries the position and ResolveNetworkTarget tolerates a null root, so
+        /// this replicates like any other mark.
         /// </summary>
-        private static bool TryBuildLocationTarget(Ray ray, RaycastHit[] rayHits, out PingTarget target)
+        private static bool TryBuildLocationTarget(PlayerControllerB player, Ray ray, out PingTarget target)
         {
             target = default;
 
-            // rayHits was already distance-sorted by AddPingCandidates.
-            for (int i = 0; i < rayHits.Length; i++)
-            {
-                Collider collider = rayHits[i].collider;
-                if (collider == null || collider.isTrigger)
-                    continue;
+            RaycastHit[] hits = Physics.RaycastAll(
+                ray,
+                PingUpgrade.TARGET_RANGE,
+                LevelGeometryAndRailingMask(),
+                QueryTriggerInteraction.Ignore);
+            if (_locationHits.Length < hits.Length)
+                _locationHits = new LocationHit[hits.Length];
 
-                target = BuildTarget(MarkKind.Location, null, 0UL, -1, rayHits[i].point, "location");
-                return true;
+            Vector3 feet = player.transform.position;
+            for (int i = 0; i < hits.Length; i++)
+            {
+                Collider collider = hits[i].collider;
+                _locationHits[i] = new LocationHit
+                {
+                    RayDistance = hits[i].distance,
+                    FeetDistance = Vector3.Distance(feet, hits[i].point),
+                    // A hit without a collider is nothing solid to mark.
+                    IsTrigger = collider == null || collider.isTrigger,
+                    IsSelf = collider != null && IsPingerCollider(collider, player)
+                };
             }
 
-            // Nothing solid within reach: drop the marker at the far end of the aim ray so the
-            // press still communicates a direction rather than doing nothing.
-            RaycastHit blocking;
-            Vector3 point = Physics.Raycast(
-                ray,
-                out blocking,
-                PingUpgrade.TARGET_RANGE,
-                SquadSightPatch.ScannerLineOfSightMask,
-                QueryTriggerInteraction.Ignore)
-                ? blocking.point
-                : ray.origin + ray.direction * PingUpgrade.TARGET_RANGE;
+            int chosen = PickLocationHit(_locationHits, hits.Length);
+            if (chosen < 0)
+                return false;
 
-            target = BuildTarget(MarkKind.Location, null, 0UL, -1, point, "location");
+            target = BuildTarget(MarkKind.Location, null, 0UL, -1, hits[chosen].point, "location");
             return true;
+        }
+
+        /// <summary>Vanilla's level-geometry mask plus the Railing layer.</summary>
+        private static int LevelGeometryAndRailingMask()
+        {
+            StartOfRound round = StartOfRound.Instance;
+            return (round != null ? round.collidersAndRoomMaskAndDefault : LEVEL_GEOMETRY_MASK_FALLBACK) | RAILING_LAYER_MASK;
+        }
+
+        private static bool IsPingerCollider(Collider collider, PlayerControllerB pinger)
+        {
+            return collider.transform.IsChildOf(pinger.transform)
+                || collider.GetComponentInParent<PlayerControllerB>() == pinger;
         }
 
         private static void AddPingCandidates(
@@ -635,31 +756,31 @@ namespace Y4NGZUpgrades.Patches
             EnemyAI enemy = collider.GetComponentInParent<EnemyAI>();
             if (enemy != null && !enemy.isEnemyDead)
             {
-                target = BuildTarget(MarkKind.Enemy, enemy.gameObject, enemy.NetworkObjectId, -1, ResolveEnemyCenter(enemy), "enemy");
+                target = BuildTarget(MarkKind.Enemy, enemy.gameObject, enemy.NetworkObjectId, -1, RenderableTargetGeometry.ResolveEnemyCenter(enemy), "enemy");
                 return true;
             }
 
             PlayerControllerB player = collider.GetComponentInParent<PlayerControllerB>();
             if (player != null && player.isPlayerControlled && !player.isPlayerDead && PingUpgrade.CanMarkTeammates())
             {
-                target = BuildTarget(MarkKind.Player, player.gameObject, player.NetworkObjectId, (int)player.playerClientId, ResolvePlayerCenter(player), player.playerUsername);
+                target = BuildTarget(MarkKind.Player, player.gameObject, player.NetworkObjectId, (int)player.playerClientId, RenderableTargetGeometry.ResolvePlayerCenter(player), player.playerUsername);
                 return true;
             }
 
             GrabbableObject item = collider.GetComponentInParent<GrabbableObject>();
             if (item != null)
             {
-                GameObject root = ResolveRenderableRoot(item.gameObject, item.gameObject);
-                target = BuildTarget(MarkKind.Item, root, item.NetworkObjectId, -1, ResolveRendererCenter(root, item.transform.position), item.itemProperties != null ? item.itemProperties.itemName : "item");
+                GameObject root = RenderableTargetGeometry.ResolveRenderableRoot(item.gameObject, item.gameObject);
+                target = BuildTarget(MarkKind.Item, root, item.NetworkObjectId, -1, RenderableTargetGeometry.ResolveRendererCenter(root, item.transform.position), item.itemProperties != null ? item.itemProperties.itemName : "item");
                 return true;
             }
 
             EntranceTeleport entrance = collider.GetComponentInParent<EntranceTeleport>();
             if (entrance != null)
             {
-                GameObject root = ResolveRenderableRoot(entrance.gameObject, entrance.gameObject);
+                GameObject root = RenderableTargetGeometry.ResolveRenderableRoot(entrance.gameObject, entrance.gameObject);
                 string label = entrance.entranceId == 0 ? "main entrance" : "fire exit";
-                target = BuildTarget(MarkKind.Entrance, root, entrance.NetworkObjectId, -1, ResolveRendererCenter(root, ResolveEntranceCenter(entrance)), label);
+                target = BuildTarget(MarkKind.Entrance, root, entrance.NetworkObjectId, -1, RenderableTargetGeometry.ResolveRendererCenter(root, RenderableTargetGeometry.ResolveEntranceCenter(entrance)), label);
                 return true;
             }
 
@@ -673,13 +794,13 @@ namespace Y4NGZUpgrades.Patches
             InteractTrigger interact = collider.GetComponentInParent<InteractTrigger>();
             if (interact != null)
             {
-                GameObject root = ResolveRenderableRoot(interact.gameObject, interact.gameObject);
+                GameObject root = RenderableTargetGeometry.ResolveRenderableRoot(interact.gameObject, interact.gameObject);
                 target = BuildTarget(
                     MarkKind.Interactable,
                     root,
                     interact.NetworkObjectId,
                     -1,
-                    ResolveRendererCenter(root, interact.transform.position),
+                    RenderableTargetGeometry.ResolveRendererCenter(root, interact.transform.position),
                     string.IsNullOrWhiteSpace(interact.hoverTip) ? "interactable" : interact.hoverTip);
                 return true;
             }
@@ -694,24 +815,24 @@ namespace Y4NGZUpgrades.Patches
             Turret turret = collider.GetComponentInParent<Turret>();
             if (turret != null)
             {
-                GameObject root = ResolveRenderableRoot(turret.gameObject, turret.gameObject);
-                target = BuildTarget(MarkKind.Trap, root, turret.NetworkObjectId, -1, ResolveRendererCenter(root, turret.transform.position), "turret");
+                GameObject root = RenderableTargetGeometry.ResolveRenderableRoot(turret.gameObject, turret.gameObject);
+                target = BuildTarget(MarkKind.Trap, root, turret.NetworkObjectId, -1, RenderableTargetGeometry.ResolveRendererCenter(root, turret.transform.position), "turret");
                 return true;
             }
 
             Landmine mine = collider.GetComponentInParent<Landmine>();
             if (mine != null && !mine.hasExploded)
             {
-                GameObject root = ResolveRenderableRoot(mine.gameObject, mine.gameObject);
-                target = BuildTarget(MarkKind.Trap, root, mine.NetworkObjectId, -1, ResolveRendererCenter(root, mine.transform.position), "landmine");
+                GameObject root = RenderableTargetGeometry.ResolveRenderableRoot(mine.gameObject, mine.gameObject);
+                target = BuildTarget(MarkKind.Trap, root, mine.NetworkObjectId, -1, RenderableTargetGeometry.ResolveRendererCenter(root, mine.transform.position), "landmine");
                 return true;
             }
 
             SpikeRoofTrap spikes = collider.GetComponentInParent<SpikeRoofTrap>();
             if (spikes != null)
             {
-                GameObject root = ResolveRenderableRoot(spikes.gameObject, spikes.gameObject);
-                target = BuildTarget(MarkKind.Trap, root, spikes.NetworkObjectId, -1, ResolveRendererCenter(root, spikes.transform.position), "spike trap");
+                GameObject root = RenderableTargetGeometry.ResolveRenderableRoot(spikes.gameObject, spikes.gameObject);
+                target = BuildTarget(MarkKind.Trap, root, spikes.NetworkObjectId, -1, RenderableTargetGeometry.ResolveRendererCenter(root, spikes.transform.position), "spike trap");
                 return true;
             }
 
@@ -757,15 +878,20 @@ namespace Y4NGZUpgrades.Patches
             return net != null ? net.NetworkObjectId : 0UL;
         }
 
-        private static void ApplyMark(PingTarget target, int pingTier, bool fromNetwork)
+        private static void ApplyMark(PingTarget target, int pingTier, bool fromNetwork, bool showScanNode, PlayerControllerB pinger)
         {
             float expiresAt = Time.time + PingUpgrade.MARK_DURATION;
 
-            if (target.Kind == MarkKind.Enemy && target.NetworkObjectId != 0UL && pingTier >= 2)
+            if (target.Kind == MarkKind.Enemy && target.NetworkObjectId != 0UL && pingTier >= 1)
                 MarkedEnemies[target.NetworkObjectId] = expiresAt;
 
-            if (target.Kind == MarkKind.Player && target.PlayerId >= 0 && pingTier >= 3)
+            if (target.Kind == MarkKind.Player && target.PlayerId >= 0 && pingTier >= 2)
                 MarkedPlayers[target.PlayerId] = expiresAt;
+
+            // #806: every real ping shows one vanilla scan node, with or without a root. A Command
+            // Net damage outline is not a ping and shows none.
+            if (showScanNode)
+                ForemanPingScanNodes.Show(target.Kind, target.Root, target.Position, pinger);
 
             if (target.Root != null)
             {
@@ -781,16 +907,11 @@ namespace Y4NGZUpgrades.Patches
                 return;
             }
 
-            // F-FOREMAN-A-3: an outline needs renderers, so a Location mark (and any object mark
-            // whose root did not survive replication) gets a spawned world marker instead.
-            LocationMarker.Spawn(target.Position, OutlineChannelFor(target.Kind), PingUpgrade.MARK_DURATION);
+            // A Location mark (or an object mark whose root did not survive replication) has
+            // nothing to outline; its scan node is the whole presentation.
             Plugin.Log?.LogDebug(
-                $"ForemanPingPatch: mark {(fromNetwork ? "recv" : "local")} kind={target.Kind} label={target.Label} had no root; spawned world marker at {target.Position}.");
+                $"ForemanPingPatch: mark {(fromNetwork ? "recv" : "local")} kind={target.Kind} label={target.Label} had no root; position {target.Position}.");
         }
-
-        // WP12 dead-code sweep: MarkTeammateFromCommandNet(PlayerControllerB) is deleted. It was
-        // the pre-F-FOREMAN-B-3 mark-and-rebroadcast entry point; CommandNetPatch now calls only
-        // MarkTeammateFromCommandNetLocal, which CommandNetChecks asserts.
 
         /// <summary>
         /// F-FOREMAN-B-3: the receive-only half of the Command Net damage mark. Command
@@ -812,10 +933,12 @@ namespace Y4NGZUpgrades.Patches
                 damaged.gameObject,
                 ResolveNetworkObjectId(damaged.gameObject),
                 (int)damaged.playerClientId,
-                ResolvePlayerCenter(damaged),
+                RenderableTargetGeometry.ResolvePlayerCenter(damaged),
                 "damaged teammate");
 
-            ApplyMark(target, pingTier: 2, fromNetwork: true);
+            // Command Net grants an outline only: not Ping's rank-2 teammate resistance, and no
+            // scan node, because it is not a ping.
+            ApplyMark(target, pingTier: 1, fromNetwork: true, showScanNode: false, pinger: null);
 
             if (outlineSeconds > 0f && target.Root != null)
             {
@@ -827,13 +950,44 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        // PurchaseMenu owns the one-shot activation tooltip.  These are intentionally small
-        // read-only hooks so it uses the live binding without recreating the old persistent HUD.
-        internal static bool IsPingUnlockedForTooltip() => PingUpgrade.IsUnlocked();
-
-        internal static string GetPingBindingLabelForTooltip()
+        private static bool ShouldStowHeldItemForPoint(PlayerControllerB player, bool willUseOverlayGesture)
         {
-            return Gui.UpgradeInput.DisplayLabel(Gui.Plugin.Keybinds?.ForemanPing, "Q");
+            GrabbableObject held = player != null ? player.currentlyHeldObjectServer : null;
+            if (held == null)
+                return false;
+
+            if (!willUseOverlayGesture)
+                return true;
+
+            // Y4NGZ_Foreman_Point runs on PlayableOverlay and strictly animates ONLY the left arm
+            // (never touching the right arm or weapon prop). Keeping Better Armory weapons and
+            // one-handed items in hand avoids tearing down the weapon session and flashing a
+            // sideways re-equip; only vanilla two-handed non-weapon items need stowing.
+            if (ArmoryItemProbe.IsArmoryWeapon(held))
+                return false;
+
+            return held.itemProperties != null && held.itemProperties.twoHandedAnimation;
+        }
+
+        private static void UpdatePrompt(PlayerControllerB player)
+        {
+            if (!HasAnyPingFeature()
+                || !CanUsePingInput(player))
+            {
+                Y4ngzPromptOverlay.ClearPostPlayerMenuPrompt(PROMPT_KEY);
+                return;
+            }
+
+            string bindingPath = Gui.UpgradeInput.EffectivePath(Gui.Plugin.Keybinds?.ForemanPing);
+            if (_cachedPromptText == null
+                || !string.Equals(_cachedPromptPath, bindingPath, StringComparison.Ordinal))
+            {
+                _cachedPromptPath = bindingPath;
+                string key = Gui.UpgradeInput.DisplayLabel(Gui.Plugin.Keybinds?.ForemanPing, "Q");
+                _cachedPromptText = $"Ping: [{key}]";
+            }
+
+            Y4ngzPromptOverlay.SetPostPlayerMenuPrompt(PROMPT_KEY, _cachedPromptText);
         }
 
         private static void PulsePointing(PlayerControllerB player)
@@ -841,10 +995,12 @@ namespace Y4NGZUpgrades.Patches
             if (player == null || player.playerBodyAnimator == null)
                 return;
 
-            // Stow before the emote claims the arms, so a held weapon's third-person session
-            // tears down instead of pointing along with the hand.
-            if (!_localPointStow.IsActive)
+            bool canUseOverlay = ForemanGesturePack.CanStart(player, allowAlongsideHeldItem: true);
+            if (!_localPointStow.IsActive && ShouldStowHeldItemForPoint(player, canUseOverlay))
             {
+                // A running Inspire restores its own (holding) snapshot when TryStartPoint
+                // interrupts it, so it ends before the stow writes the stowed parameters.
+                ForemanGesturePack.Stop(player);
                 _localPointStow = HeldItemStowService.Begin(
                     player,
                     STOW_REASON,
@@ -853,11 +1009,33 @@ namespace Y4NGZUpgrades.Patches
             }
 
             _localPointUntil = Time.time + POINT_DURATION;
-            _pointingLayerActive = true;
-            SetLocalPointBlendTarget(1f);
             Animator animator = player.playerBodyAnimator;
-            animator.SetInteger("emoteNumber", POINT_EMOTE_ID);
-            ApplyPointingLayer(player, animator, EvaluateLocalPointWeight());
+            _localPointUsesGesture = false;
+            if (canUseOverlay && ForemanGesturePack.CanStart(player, allowAlongsideHeldItem: true))
+            {
+                // The interaction snapshots the body animator as it starts, so a vanilla point
+                // still fading from an earlier ping is cleared first.
+                ClearLocalVanillaPoint(player);
+                _localPointUsesGesture = ForemanGesturePack.TryStartPoint(player);
+            }
+
+            if (!_localPointUsesGesture)
+            {
+                if (!_localPointStow.IsActive && ShouldStowHeldItemForPoint(player, willUseOverlayGesture: false))
+                {
+                    ForemanGesturePack.Stop(player);
+                    _localPointStow = HeldItemStowService.Begin(
+                        player,
+                        STOW_REASON,
+                        POINT_STOW_TIMEOUT_SECONDS,
+                        force: true);
+                }
+                _pointingLayerActive = true;
+                SetLocalPointBlendTarget(1f);
+                animator.SetInteger("emoteNumber", POINT_EMOTE_ID);
+                ApplyPointingLayer(player, animator, EvaluateLocalPointWeight());
+            }
+
             BroadcastPointing(player, POINT_DURATION);
         }
 
@@ -865,6 +1043,17 @@ namespace Y4NGZUpgrades.Patches
         {
             if (player == null || player.playerBodyAnimator == null)
                 return;
+
+            if (_localPointUsesGesture)
+            {
+                if (advanceWeight && Time.time >= _localPointUntil && !ForemanGesturePack.IsActive(player))
+                {
+                    _localPointUsesGesture = false;
+                    _localPointStow.Dispose();
+                    _localPointStow = default;
+                }
+                return;
+            }
 
             Animator animator = player.playerBodyAnimator;
             bool shouldPoint = Time.time < _localPointUntil;
@@ -901,17 +1090,44 @@ namespace Y4NGZUpgrades.Patches
             if (playerId < 0)
                 return;
 
+            PlayerControllerB player = ResolvePlayerById(playerId);
             RemotePointState state;
-            RemotePointStates.TryGetValue(playerId, out state);
+            bool hadState = RemotePointStates.TryGetValue(playerId, out state);
             state.Until = Time.time + Mathf.Clamp(duration, 0.1f, POINT_DURATION + 0.25f);
-            SetRemotePointBlendTarget(ref state, 1f);
-            if (!state.Stow.IsActive)
+            bool canUseOverlay = ForemanGesturePack.CanStart(player, allowAlongsideHeldItem: true);
+            if (!state.Stow.IsActive && ShouldStowHeldItemForPoint(player, canUseOverlay))
             {
+                // A running Inspire restores its own (holding) snapshot when TryStartPoint
+                // interrupts it, so it ends before the stow writes the stowed parameters.
+                ForemanGesturePack.Stop(player);
                 state.Stow = HeldItemStowService.Begin(
-                    ResolvePlayerById(playerId),
+                    player,
                     STOW_REASON,
                     POINT_STOW_TIMEOUT_SECONDS,
                     force: true);
+            }
+
+            bool usesGesture = false;
+            if (canUseOverlay && ForemanGesturePack.CanStart(player, allowAlongsideHeldItem: true))
+            {
+                if (hadState && !state.UsesGesture)
+                    ClearRemoteVanillaPoint(player, ref state);
+                usesGesture = ForemanGesturePack.TryStartPoint(player);
+            }
+
+            state.UsesGesture = usesGesture;
+            if (!state.UsesGesture)
+            {
+                if (!state.Stow.IsActive && ShouldStowHeldItemForPoint(player, willUseOverlayGesture: false))
+                {
+                    ForemanGesturePack.Stop(player);
+                    state.Stow = HeldItemStowService.Begin(
+                        player,
+                        STOW_REASON,
+                        POINT_STOW_TIMEOUT_SECONDS,
+                        force: true);
+                }
+                SetRemotePointBlendTarget(ref state, 1f);
             }
             RemotePointStates[playerId] = state;
         }
@@ -925,6 +1141,16 @@ namespace Y4NGZUpgrades.Patches
             RemotePointState state;
             if (!RemotePointStates.TryGetValue(playerId, out state))
                 return;
+
+            if (state.UsesGesture)
+            {
+                if (advanceWeight && Time.time >= state.Until && !ForemanGesturePack.IsActive(player))
+                {
+                    state.Stow.Dispose();
+                    RemotePointStates.Remove(playerId);
+                }
+                return;
+            }
 
             Animator animator = player.playerBodyAnimator;
             bool shouldPoint = Time.time < state.Until;
@@ -954,12 +1180,98 @@ namespace Y4NGZUpgrades.Patches
             RemotePointStates[playerId] = state;
         }
 
+        // Shared by the local inspirer and relayed remote inspirers; failure plays nothing.
+        private static void StartInspireGesture(PlayerControllerB player)
+        {
+            // An unavailable gesture leaves the body (and any vanilla point) untouched.
+            if (!ForemanGesturePack.CanStart(player))
+                return;
+
+            // End any Foreman interaction and point on this body first so two writers never
+            // drive EmotesNoArms. Stop comes before the point's stow is disposed: Interactions
+            // restores the animator snapshot it took when the point started (the stowed
+            // parameters), and that restore must land before the stow writes its holding
+            // parameters back, not over them.
+            ForemanGesturePack.Stop(player);
+
+            GameNetworkManager gameNetwork = GameNetworkManager.Instance;
+            PlayerControllerB local = gameNetwork != null ? gameNetwork.localPlayerController : null;
+            if (player == local)
+                EndLocalPoint(player);
+            else
+                EndRemotePoint(player);
+
+            ForemanGesturePack.TryStartInspire(player);
+        }
+
+        private static void EndLocalPoint(PlayerControllerB player)
+        {
+            ClearLocalVanillaPoint(player);
+            _localPointUntil = 0f;
+            _localPointUsesGesture = false;
+            _localPointStow.Dispose();
+            _localPointStow = default;
+        }
+
+        private static void EndRemotePoint(PlayerControllerB player)
+        {
+            int playerId = (int)player.playerClientId;
+            RemotePointState state;
+            if (!RemotePointStates.TryGetValue(playerId, out state))
+                return;
+
+            if (!state.UsesGesture)
+                ClearRemoteVanillaPoint(player, ref state);
+            state.Stow.Dispose();
+            RemotePointStates.Remove(playerId);
+        }
+
+        // The same animator reset the vanilla fade-out ends with, applied at once. A gesture
+        // point never raises the vanilla layer, so this writes nothing while one runs.
+        private static void ClearLocalVanillaPoint(PlayerControllerB player)
+        {
+            Animator animator = player.playerBodyAnimator;
+            if (animator != null && (_pointingLayerActive || _localPointWeight > 0f))
+            {
+                animator.SetInteger("emoteNumber", 0);
+                ApplyPointingLayer(player, animator, 0f);
+            }
+
+            _pointingLayerActive = false;
+            _localPointWeight = 0f;
+            _localPointBlendFrom = 0f;
+            _localPointBlendTarget = 0f;
+            _localPointBlendStartedAt = 0f;
+        }
+
+        private static void ClearRemoteVanillaPoint(PlayerControllerB player, ref RemotePointState state)
+        {
+            Animator animator = player.playerBodyAnimator;
+            if (animator != null)
+            {
+                animator.SetInteger("emoteNumber", 0);
+                ApplyPointingLayer(player, animator, 0f);
+            }
+
+            state.Weight = 0f;
+            state.BlendFrom = 0f;
+            state.BlendTarget = 0f;
+            state.BlendStartedAt = 0f;
+        }
+
         private static PlayerControllerB ResolvePlayerById(int playerId)
         {
             PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
             if (players == null || playerId < 0 || playerId >= players.Length)
                 return null;
             return players[playerId];
+        }
+
+        // #806: a slot a received pinger field may name: a seated player, alive or dead.
+        private static bool IsRealPlayer(int slot)
+        {
+            PlayerControllerB player = ResolvePlayerById(slot);
+            return player != null && (player.isPlayerControlled || player.isPlayerDead);
         }
 
         private static void SetLocalPointBlendTarget(float target)
@@ -1028,138 +1340,6 @@ namespace Y4NGZUpgrades.Patches
                 animator.SetLayerWeight(layer, weight);
         }
 
-        private static UpgradeOutlineChannel OutlineChannelFor(MarkKind kind)
-        {
-            switch (kind)
-            {
-                case MarkKind.Enemy:
-                case MarkKind.Trap:
-                    return UpgradeOutlineChannel.Danger;
-                case MarkKind.Player:
-                    return UpgradeOutlineChannel.Friendly;
-                default:
-                    return UpgradeOutlineChannel.Utility;
-            }
-        }
-
-        private static Vector3 ResolveEnemyCenter(EnemyAI enemy)
-        {
-            if (enemy == null) return Vector3.zero;
-            if (enemy.eye != null) return enemy.eye.position;
-
-            Renderer renderer = null;
-            if (enemy.skinnedMeshRenderers != null)
-            {
-                for (int i = 0; i < enemy.skinnedMeshRenderers.Length; i++)
-                {
-                    if (enemy.skinnedMeshRenderers[i] == null) continue;
-                    renderer = enemy.skinnedMeshRenderers[i];
-                    break;
-                }
-            }
-
-            if (renderer == null && enemy.meshRenderers != null)
-            {
-                for (int i = 0; i < enemy.meshRenderers.Length; i++)
-                {
-                    if (enemy.meshRenderers[i] == null) continue;
-                    renderer = enemy.meshRenderers[i];
-                    break;
-                }
-            }
-
-            return renderer != null ? renderer.bounds.center : enemy.transform.position + Vector3.up * 1.2f;
-        }
-
-        private static GameObject ResolveRenderableRoot(GameObject preferredRoot, GameObject fallbackRoot)
-        {
-            if (HasUsableRenderer(preferredRoot))
-                return preferredRoot;
-
-            if (HasUsableRenderer(fallbackRoot))
-                return fallbackRoot;
-
-            Transform cursor = preferredRoot != null ? preferredRoot.transform.parent : null;
-            while (cursor != null)
-            {
-                if (HasUsableRenderer(cursor.gameObject))
-                    return cursor.gameObject;
-
-                NetworkObject networkObject = cursor.GetComponent<NetworkObject>();
-                if (networkObject != null)
-                    return cursor.gameObject;
-
-                cursor = cursor.parent;
-            }
-
-            return preferredRoot != null ? preferredRoot : fallbackRoot;
-        }
-
-        private static bool HasUsableRenderer(GameObject root)
-        {
-            if (root == null)
-                return false;
-
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(includeInactive: false);
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Renderer renderer = renderers[i];
-                if (renderer == null || !renderer.enabled)
-                    continue;
-                if (renderer is ParticleSystemRenderer || renderer is LineRenderer || renderer is TrailRenderer)
-                    continue;
-
-                return true;
-            }
-
-            return false;
-        }
-
-        private static Vector3 ResolveRendererCenter(GameObject root, Vector3 fallback)
-        {
-            if (root == null)
-                return fallback;
-
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(includeInactive: false);
-            Bounds bounds = default;
-            bool hasBounds = false;
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Renderer renderer = renderers[i];
-                if (renderer == null || !renderer.enabled)
-                    continue;
-                if (renderer is ParticleSystemRenderer || renderer is LineRenderer || renderer is TrailRenderer)
-                    continue;
-
-                if (!hasBounds)
-                {
-                    bounds = renderer.bounds;
-                    hasBounds = true;
-                }
-                else
-                {
-                    bounds.Encapsulate(renderer.bounds);
-                }
-            }
-
-            return hasBounds ? bounds.center : fallback;
-        }
-
-        private static Vector3 ResolvePlayerCenter(PlayerControllerB player)
-        {
-            if (player == null) return Vector3.zero;
-            if (player.playerGlobalHead != null) return player.playerGlobalHead.position;
-            if (player.thisPlayerBody != null) return player.thisPlayerBody.position + Vector3.up * 1.4f;
-            return player.transform.position + Vector3.up * 1.4f;
-        }
-
-        private static Vector3 ResolveEntranceCenter(EntranceTeleport entrance)
-        {
-            if (entrance == null) return Vector3.zero;
-            if (entrance.entrancePoint != null) return entrance.entrancePoint.position + Vector3.up * 1.2f;
-            return entrance.transform.position + Vector3.up * 1.2f;
-        }
-
         private static Vector3 ResolveBodyCenter(DeadBodyInfo body)
         {
             if (body == null) return Vector3.zero;
@@ -1168,7 +1348,7 @@ namespace Y4NGZUpgrades.Patches
             return body.transform.position + Vector3.up * 0.8f;
         }
 
-        private static void RevivePlayerLocal(int playerId, Vector3 revivePosition)
+        private static void RevivePlayerLocal(int playerId, Vector3 bodyCentre, float standHeight)
         {
             if (StartOfRound.Instance == null || playerId < 0 || playerId >= StartOfRound.Instance.allPlayerScripts.Length)
                 return;
@@ -1182,8 +1362,7 @@ namespace Y4NGZUpgrades.Patches
             // This stands in for vanilla's StartOfRound.ReviveDeadPlayers, whose health literal an
             // external provider may rewrite - LGU's Stimpack restores its flat health exactly
             // there. Reviving to the bare literal would delete that health until the next round.
-            // The composition deliberately starts from vanilla's 100, not our own raised maximum:
-            // a Foreman revive has never granted Resilience's extra health and still does not.
+            // Compose the vanilla ceiling with Stimpack's synchronized health bonus.
             player.health = LguEffectCompatibility.TryComposeMaxHealth(100, out int revivedHealth)
                 ? revivedHealth
                 : 100;
@@ -1212,6 +1391,12 @@ namespace Y4NGZUpgrades.Patches
             player.overridePoisonValue = false;
             player.clampLooking = false;
             player.inVehicleAnimation = false;
+            // Vanilla's revive also zeroes the gameplay camera's local yaw.
+            if (player.gameplayCamera != null)
+            {
+                Vector3 cameraAngles = player.gameplayCamera.transform.localEulerAngles;
+                player.gameplayCamera.transform.localEulerAngles = new Vector3(cameraAngles.x, 0f, cameraAngles.z);
+            }
             player.ResetZAndXRotation();
             player.activatingItem = false;
             player.twoHanded = false;
@@ -1236,14 +1421,22 @@ namespace Y4NGZUpgrades.Patches
 
             // F-FOREMAN-A-4: these were hardcoded to false regardless of where the body actually
             // lay, so reviving someone inside the ship desynced every isInHangarShipRoom check.
-            ApplyRevivePositionFlags(player, revivePosition);
+            ApplyRevivePositionFlags(player, bodyCentre);
 
             if (player.thisController != null)
                 player.thisController.enabled = true;
 
-            player.DisablePlayerModel(player.gameObject, enable: true, disableLocalArms: true);
+            // Another machine shows the player once its copy plays the wake-up (UpdatePendingReveal).
+            // The owner's wake-up layer starts at full weight, so its camera's first frame is already
+            // the wake-up pose rather than a blend from standing.
+            if (player.IsOwner)
+            {
+                player.DisablePlayerModel(player.gameObject, enable: true, disableLocalArms: true);
+                player.specialAnimationWeight = 1f;
+            }
             player.Crouch(crouch: false);
-            player.TeleportPlayer(revivePosition + Vector3.up * 0.25f);
+            // Vanilla applies no gravity during the wake-up lock, so the revive starts on the floor.
+            player.TeleportPlayer(new Vector3(bodyCentre.x, standHeight, bodyCentre.z));
 
             if (player.playerBodyAnimator != null)
             {
@@ -1254,19 +1447,51 @@ namespace Y4NGZUpgrades.Patches
             if (player.mapRadarDotAnimator != null)
                 player.mapRadarDotAnimator.SetBool("dead", false);
 
+            // A corpse the item's despawn already took (it reached this machine before the revive)
+            // is null here; the player then waits below with no corpse.
             DeadBodyInfo body = player.deadBody;
             player.deadBody = null;
-            if (body != null)
-                UnityEngine.Object.Destroy(body.gameObject);
+            RagdollGrabbableObject bodyItem = BodyItemOf(body, out bool bodyHeld);
+            DetachBodyItem(body, bodyItem, bodyHeld);
+            if (InspireReviveRules.KeepsCorpse(player.IsOwner, bodyHeld))
+            {
+                KeepCorpseStill(body);
+                MoveKeptCorpse(body, playerId, bodyCentre, standHeight);
+            }
+            else
+            {
+                DestroyCorpse(body);
+                body = null;
+            }
+
+            // Another machine keeps the player hidden, chest badges included, until
+            // UpdatePendingReveal shows it; a second revive before that removes the older kept corpse
+            // and keeps the badge states saved before the first.
+            if (!player.IsOwner)
+            {
+                PendingReveal reveal = PendingReveals.TryGet(playerId, out PendingReveal pending, out _)
+                    ? pending
+                    : HideBadges(player);
+                reveal.Corpse = body;
+                DestroyCorpse(PendingReveals.Start(playerId, reveal, Time.time, StartOfRound.Instance.allPlayerScripts.Length).Corpse);
+            }
 
             StartOfRound.Instance.livingPlayers = Mathf.Min(
                 StartOfRound.Instance.connectedPlayersAmount + 1,
                 StartOfRound.Instance.livingPlayers + 1);
             StartOfRound.Instance.allPlayersDead = false;
             StartOfRound.Instance.SendChangedWeightEvent();
+            // Lifts the enemy muffle and resets the voice pitch as vanilla's revive does;
+            // UpdatePlayerVoiceEffects then clears the voice low-pass.
+            player.voiceMuffledByEnemy = false;
+            if (SoundManager.Instance != null)
+            {
+                SoundManager.Instance.playerVoicePitchTargets[playerId] = 1f;
+                SoundManager.Instance.SetPlayerPitch(1f, playerId);
+            }
             StartOfRound.Instance.UpdatePlayerVoiceEffects();
 
-            if (player.IsOwner)
+            if (InspireReviveRules.RestoresOwnScreen(player.IsOwner))
             {
                 // F-FOREMAN-A-4: vanilla only resets these on the owner - they are the movement
                 // state that made a quicksand death revive into a permanent crawl.
@@ -1283,12 +1508,224 @@ namespace Y4NGZUpgrades.Patches
                     hud.SetCracksOnVisor(100f);
                     if (hud.gasHelmetAnimator != null)
                         hud.gasHelmetAnimator.SetBool("gasEmitting", false);
+                    // The owner's own screen and ear effects that vanilla's revive clears.
+                    if (InspireReviveRules.UnhidesHud(player.IsOwner, StartOfRound.Instance.shipIsLeaving))
+                        hud.HideHUD(false);
+                    if (hud.audioListenerLowPass != null)
+                        hud.audioListenerLowPass.enabled = false;
+                    hud.spitOnCameraAlpha = 1f;
+                    hud.cadaverFilter = 0f;
+                    StartOfRound.Instance.SetSpectateCameraToGameOverMode(false, player);
+                    if (SoundManager.Instance != null)
+                    {
+                        SoundManager.Instance.earsRingingTimer = 0f;
+                        SoundManager.Instance.alternateEarsRinging = false;
+                    }
                 }
             }
             else if (GameNetworkManager.Instance?.localPlayerController != null
                      && GameNetworkManager.Instance.localPlayerController.isPlayerDead)
             {
                 HUDManager.Instance?.UpdateBoxesSpectateUI();
+            }
+        }
+
+        /// <summary>
+        /// On a machine other than the revived player's own: shows the player in the frame its
+        /// copy plays the owner's wake-up, or at the timeout, and removes the kept corpse and puts
+        /// the chest badges back in that frame. A player who died again only loses the corpse; one
+        /// no longer controlled loses the corpse and shows.
+        /// </summary>
+        private static void UpdatePendingReveal(PlayerControllerB player)
+        {
+            int slot = (int)player.playerClientId;
+            if (!PendingReveals.TryGet(slot, out PendingReveal reveal, out float startedAt))
+                return;
+
+            float elapsed = Time.time - startedAt;
+            InspireRevealRules.Outcome outcome = InspireRevealRules.Decide(
+                player.isPlayerDead, player.isPlayerControlled, IsWakeUpShowing(player), elapsed);
+            if (outcome == InspireRevealRules.Outcome.Wait)
+                return;
+
+            PendingReveals.Take(slot);
+            RestoreBadges(player, reveal);
+            if (InspireRevealRules.ShowsModelOnRelease(player.isPlayerDead))
+                player.DisablePlayerModel(player.gameObject, enable: true, disableLocalArms: true);
+            DestroyCorpse(reveal.Corpse);
+
+            string result = outcome == InspireRevealRules.Outcome.RevealStateSeen ? "state seen"
+                : outcome == InspireRevealRules.Outcome.RevealTimeout ? "timeout"
+                : player.isPlayerDead ? "corpse dropped (dead)"
+                : "corpse dropped (not controlled)";
+            Plugin.Log?.LogInfo($"ForemanPingPatch: revive reveal player {slot} {result} after {Mathf.RoundToInt(elapsed * 1000f)} ms");
+        }
+
+        // The wake-up as vanilla's animation sync plays it on this copy of another player.
+        private static bool IsWakeUpShowing(PlayerControllerB player)
+        {
+            Animator animator = player.playerBodyAnimator;
+            if (animator == null)
+                return false;
+
+            int layer = animator.GetLayerIndex("SpecialAnimations");
+            if (layer < 0)
+                return false;
+
+            return InspireRevealRules.StateSeen(
+                player.inSpecialInteractAnimation,
+                animator.GetCurrentAnimatorStateInfo(layer).shortNameHash == SpawnPlayerStateHash,
+                animator.GetLayerWeight(layer));
+        }
+
+        // A round boundary or disconnect ends a pending reveal at once: the kept corpse goes, the
+        // chest badges come back and a player who is not dead shows.
+        private static void ReleasePendingReveal(int slot, PendingReveal reveal)
+        {
+            DestroyCorpse(reveal.Corpse);
+
+            PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+            PlayerControllerB player = players != null && slot < players.Length ? players[slot] : null;
+            if (player == null)
+                return;
+
+            RestoreBadges(player, reveal);
+            if (InspireRevealRules.ShowsModelOnRelease(player.isPlayerDead))
+                player.DisablePlayerModel(player.gameObject, enable: true, disableLocalArms: true);
+        }
+
+        // Vanilla's death leaves the chest badges (plain renderers, not the hidden skinned model) on,
+        // so another machine hides their objects for the wait and returns their active states.
+        // Vanilla owns the renderers' enabled flags; they stay untouched.
+        private static PendingReveal HideBadges(PlayerControllerB player)
+        {
+            PendingReveal reveal = default;
+            if (player.playerBadgeMesh != null)
+            {
+                reveal.BadgeActive = player.playerBadgeMesh.gameObject.activeSelf;
+                player.playerBadgeMesh.gameObject.SetActive(false);
+            }
+            if (player.playerBetaBadgeMesh != null)
+            {
+                reveal.BetaBadgeActive = player.playerBetaBadgeMesh.gameObject.activeSelf;
+                player.playerBetaBadgeMesh.gameObject.SetActive(false);
+            }
+            return reveal;
+        }
+
+        private static void RestoreBadges(PlayerControllerB player, PendingReveal reveal)
+        {
+            if (player.playerBadgeMesh != null)
+                player.playerBadgeMesh.gameObject.SetActive(reveal.BadgeActive);
+            if (player.playerBetaBadgeMesh != null)
+                player.playerBetaBadgeMesh.gameObject.SetActive(reveal.BetaBadgeActive);
+        }
+
+        // The corpse's grabbable item on this machine, and whether a player or an enemy holds it.
+        private static RagdollGrabbableObject BodyItemOf(DeadBodyInfo body, out bool held)
+        {
+            RagdollGrabbableObject item = body != null ? body.grabBodyObject as RagdollGrabbableObject : null;
+            held = item != null && (item.isHeld || item.heldByEnemy);
+            return item;
+        }
+
+        // Whether a player or an enemy holds this machine's copy of the body item, which the host
+        // refuses a revive for. Only the host reads the server's hold flag: vanilla sets it when the
+        // host accepts a grab, before the host's copy of the grab runs, and clears it on every drop.
+        private static bool IsRefusedAsHeld(DeadBodyInfo body)
+        {
+            RagdollGrabbableObject item = BodyItemOf(body, out _);
+            if (item == null)
+                return false;
+
+            NetworkManager network = NetworkManager.Singleton;
+            bool grabbedOnServer = network != null && network.IsServer && item.heldByPlayerOnServer;
+            return InspireReviveRules.RefusesHeldBody(item.isHeld, grabbedOnServer, item.heldByEnemy);
+        }
+
+        // The body item is a spawned network object only the host removes, so it leaves the
+        // corpse's hierarchy before the corpse can be destroyed (an enemy's hold keeps it there).
+        // An unheld item is cut loose for good: its OnDestroy no longer takes the corpse, its
+        // Update stops at the missing ragdoll, it follows no body part, nobody can grab it, and
+        // it rests where it is, as GrabbableObject.Start leaves an item that does not fall,
+        // until the host's despawn removes it. The corpse no longer makes it grabbable again.
+        private static void DetachBodyItem(DeadBodyInfo body, RagdollGrabbableObject item, bool held)
+        {
+            if (item == null)
+                return;
+
+            if (item.transform.IsChildOf(body.transform))
+                item.transform.SetParent(null, worldPositionStays: true);
+            if (held)
+                return;
+
+            item.ragdoll = null;
+            item.parentObject = null;
+            item.grabbable = false;
+            item.grabbableToEnemies = false;
+            item.fallTime = 1f;
+            item.hasHitGround = true;
+            item.reachedFloorTarget = true;
+            item.targetFloorPosition = item.transform.localPosition;
+            body.grabBodyObject = null;
+        }
+
+        // A kept corpse lies still where it is (moving with the ship when parented to it) and
+        // cannot be scanned.
+        private static void KeepCorpseStill(DeadBodyInfo body)
+        {
+            if (body == null)
+                return;
+
+            body.SetBodyPartsKinematic(setKinematic: true);
+            ScanNodeProperties[] scanNodes = body.GetComponentsInChildren<ScanNodeProperties>(includeInactive: true);
+            for (int i = 0; i < scanNodes.Length; i++)
+            {
+                Collider scanCollider = scanNodes[i].GetComponent<Collider>();
+                if (scanCollider != null)
+                    scanCollider.enabled = false;
+            }
+        }
+
+        // A kept corpse moves in world space (it may lie in the ship) by the host's body centre minus
+        // this copy's, so the revived player rises from it; on the host the move is 0. The frozen
+        // parts follow the root, a detached head kept outside the corpse moves by the same amount,
+        // and the physics sync puts them there before the centre is read again. The floor blood
+        // lies outside the corpse and stays; the blood decals on the corpse itself move with it.
+        private static void MoveKeptCorpse(DeadBodyInfo body, int playerId, Vector3 bodyCentre, float standHeight)
+        {
+            if (body == null)
+                return;
+
+            Vector3 before = ResolveBodyCenter(body);
+            Vector3 delta = bodyCentre - before;
+            body.transform.position += delta;
+            if (body.detachedHead && body.detachedHeadObject != null && !body.detachedHeadObject.IsChildOf(body.transform))
+                body.detachedHeadObject.position += delta;
+            Physics.SyncTransforms();
+            Plugin.Log?.LogInfo(
+                $"ForemanPingPatch: revive corpse player {playerId} moved from {before.ToString("F2")} to {ResolveBodyCenter(body).ToString("F2")}, stand spot {new Vector3(bodyCentre.x, standHeight, bodyCentre.z).ToString("F2")}");
+        }
+
+        private static void DestroyCorpse(DeadBodyInfo body)
+        {
+            if (body != null)
+                UnityEngine.Object.Destroy(body.gameObject);
+        }
+
+        // Run by the host after the revive sync left, so every client has cut the item loose from
+        // its corpse before the despawn reaches it.
+        private static void RemoveBodyItemAfterRevive(RagdollGrabbableObject item, bool held)
+        {
+            bool hasItem = item != null;
+            switch (InspireReviveRules.BodyItemRemovalAfterRevive(hasItem, held, hasItem && item.NetworkObject.IsSpawned))
+            {
+                case InspireReviveRules.BodyItemRemoval.Despawn:
+                    item.NetworkObject.Despawn();
+                    break;
+                case InspireReviveRules.BodyItemRemoval.Destroy:
+                    UnityEngine.Object.Destroy(item.gameObject);
+                    break;
             }
         }
 
@@ -1312,170 +1749,20 @@ namespace Y4NGZUpgrades.Patches
             player.isInsideFactory = !inElevator && FacilityPositionQuery.IsInsideFactory(revivePosition);
         }
 
-        /// <summary>
-        /// F-FOREMAN-A-3: a short-lived world marker for marks that cannot be outlined, built
-        /// from primitives with an unlit material tinted to the same channel colours the outline
-        /// effect uses. Self-destructs; no netcode (each peer spawns its own from the replicated
-        /// mark position).
-        /// </summary>
-        private sealed class LocationMarker : MonoBehaviour
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            // Mirrors OutlineEffectBridge's private line colours; that bridge owns the outline
-            // channels and does not expose them, so the constants are duplicated here.
-            private static readonly Color DangerColor = new Color(1f, 0.18f, 0.12f, 1f);
-            private static readonly Color FriendlyColor = new Color(0.2f, 1f, 0.45f, 1f);
-            private static readonly Color UtilityColor = new Color(0.25f, 0.85f, 1f, 1f);
-
-            private static readonly List<LocationMarker> Live = new List<LocationMarker>();
-
-            private float _expiresAt;
-            private Vector3 _basePosition;
-            // Review pass: owned so OnDestroy can reclaim it - see the note there.
-            private Material _material;
-
-            internal static void Spawn(Vector3 position, UpgradeOutlineChannel channel, float duration)
-            {
-                if (duration <= 0f || position == Vector3.zero)
-                    return;
-
-                try
-                {
-                    GameObject root = new GameObject("Y4NGZ_PingLocationMarker");
-                    root.transform.position = position + Vector3.up * 0.25f;
-
-                    Material material = CreateMaterial(ColorFor(channel));
-                    AddPart(root.transform, PrimitiveType.Sphere, Vector3.zero, new Vector3(0.35f, 0.35f, 0.35f), material);
-                    AddPart(root.transform, PrimitiveType.Cylinder, new Vector3(0f, 0.75f, 0f), new Vector3(0.045f, 0.75f, 0.045f), material);
-
-                    LocationMarker marker = root.AddComponent<LocationMarker>();
-                    marker._material = material;
-                    marker._expiresAt = Time.time + duration;
-                    marker._basePosition = root.transform.position;
-                    Live.Add(marker);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogWarning($"ForemanPingPatch: location marker spawn failed: {ex.Message}");
-                }
-            }
-
-            internal static void DestroyAll()
-            {
-                for (int i = 0; i < Live.Count; i++)
-                {
-                    LocationMarker marker = Live[i];
-                    if (marker != null)
-                        UnityEngine.Object.Destroy(marker.gameObject);
-                }
-
-                Live.Clear();
-            }
-
-            private static Color ColorFor(UpgradeOutlineChannel channel)
-            {
-                switch (channel)
-                {
-                    case UpgradeOutlineChannel.Danger: return DangerColor;
-                    case UpgradeOutlineChannel.Friendly: return FriendlyColor;
-                    default: return UtilityColor;
-                }
-            }
-
-            private static void AddPart(Transform parent, PrimitiveType shape, Vector3 localPosition, Vector3 localScale, Material material)
-            {
-                GameObject part = GameObject.CreatePrimitive(shape);
-                Collider collider = part.GetComponent<Collider>();
-                if (collider != null)
-                    UnityEngine.Object.Destroy(collider);
-
-                part.transform.SetParent(parent, worldPositionStays: false);
-                part.transform.localPosition = localPosition;
-                part.transform.localScale = localScale;
-
-                Renderer renderer = part.GetComponent<Renderer>();
-                if (renderer == null)
-                    return;
-
-                renderer.sharedMaterial = material;
-                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-                renderer.receiveShadows = false;
-            }
-
-            private static Material CreateMaterial(Color color)
-            {
-                Shader shader = Shader.Find("HDRP/Unlit")
-                    ?? Shader.Find("Unlit/Color")
-                    ?? Shader.Find("Sprites/Default")
-                    ?? Shader.Find("Standard");
-
-                Material material = shader != null
-                    ? new Material(shader)
-                    : new Material(Shader.Find("Standard"));
-                material.name = "M_Y4NGZPingLocationMarker";
-                material.hideFlags = HideFlags.HideAndDontSave;
-                material.color = color;
-                // HDRP/Unlit reads _UnlitColor; the built-in fallbacks read _Color / _BaseColor.
-                if (material.HasProperty("_UnlitColor")) material.SetColor("_UnlitColor", color);
-                if (material.HasProperty("_BaseColor")) material.SetColor("_BaseColor", color);
-                if (material.HasProperty("_EmissiveColor")) material.SetColor("_EmissiveColor", color * 4f);
-                return material;
-            }
-
-            private void LateUpdate()
-            {
-                if (Time.time >= _expiresAt)
-                {
-                    Destroy(gameObject);
-                    return;
-                }
-
-                transform.position = _basePosition
-                    + Vector3.up * (Mathf.Sin(Time.time * LOCATION_MARKER_BOB_SPEED) * LOCATION_MARKER_BOB_HEIGHT);
-            }
-
-            private void OnDestroy()
-            {
-                Live.Remove(this);
-
-                // Review pass: CreateMaterial runs once per marker and the result is attached with
-                // renderer.sharedMaterial, which Destroy(gameObject) does not touch, and stamped
-                // HideAndDontSave - which includes DontUnloadUnusedAsset, so the
-                // Resources.UnloadUnusedAssets between rounds cannot reclaim it either. Every
-                // location ping (the default outcome whenever the aim ray hits plain geometry, on
-                // every peer, for every crew member) leaked one Material for the rest of the
-                // process.
-                if (_material != null)
-                {
-                    Destroy(_material);
-                    _material = null;
-                }
-            }
-        }
-
-        private static void RegisterNetworkHandlers()
-        {
-            if (_handlersRegistered) return;
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null) return;
-
-            try
-            {
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_MARK_SYNC, OnReceiveMark);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_REVIVE_REQUEST, OnReceiveReviveRequest);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_REVIVE_RESULT, OnReceiveReviveResult);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_REVIVE_SYNC, OnReceiveRevive);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_POINT_SYNC, OnReceivePointing);
-                _handlersRegistered = true;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"ForemanPingPatch: RegisterNamedMessageHandler failed: {ex.Message}");
-            }
+            CustomMessagingManager messages = network.CustomMessagingManager;
+            messages.RegisterNamedMessageHandler(MSG_MARK_SYNC, OnReceiveMark);
+            messages.RegisterNamedMessageHandler(MSG_REVIVE_REQUEST, OnReceiveReviveRequest);
+            messages.RegisterNamedMessageHandler(MSG_REVIVE_RESULT, OnReceiveReviveResult);
+            messages.RegisterNamedMessageHandler(MSG_REVIVE_SYNC, OnReceiveRevive);
+            messages.RegisterNamedMessageHandler(MSG_POINT_SYNC, OnReceivePointing);
+            messages.RegisterNamedMessageHandler(MSG_INSPIRE_GESTURE, OnReceiveInspireGesture);
+            messages.RegisterNamedMessageHandler(MSG_GESTURE_CANCEL, OnReceiveGestureCancel);
         }
 
         private static void RequestRevive(int playerId)
         {
-            RegisterNetworkHandlers();
-
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || network.CustomMessagingManager == null)
                 return;
@@ -1507,7 +1794,6 @@ namespace Y4NGZUpgrades.Patches
 
         private static void BroadcastPointing(PlayerControllerB player, float duration)
         {
-            RegisterNetworkHandlers();
             if (player == null)
                 return;
 
@@ -1520,6 +1806,7 @@ namespace Y4NGZUpgrades.Patches
                 SendPointMessage(playerId, duration, null);
             else
                 SendPointMessage(playerId, duration, NetworkManager.ServerClientId);
+            OpenPeerGestureWindow(duration);
         }
 
         private static void SendPointMessage(int playerId, float duration, ulong? clientId)
@@ -1584,28 +1871,198 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static void BroadcastMark(PingTarget target, int pingTier)
+        private static void BroadcastInspireGesture(PlayerControllerB player)
         {
-            RegisterNetworkHandlers();
+            if (player == null)
+                return;
 
+            if (SendPlayerIdToPeers(MSG_INSPIRE_GESTURE, (int)player.playerClientId))
+                OpenPeerGestureWindow(ForemanGesturePack.InspireDurationSeconds);
+        }
+
+        // A local player's message for every peer: a client sends it to the host, which checks and
+        // relays it; the host sends it to every client itself. True when it was sent.
+        private static bool SendPlayerIdToPeers(string messageName, int playerId)
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || !network.IsClient || network.CustomMessagingManager == null)
+                return false;
+
+            if (network.IsServer)
+            {
+                RelayToClients(messageName, playerId, NetworkManager.ServerClientId);
+                return true;
+            }
+
+            FastBufferWriter writer = new FastBufferWriter(sizeof(int), Allocator.Temp);
+            try
+            {
+                writer.WriteValueSafe(playerId);
+                network.CustomMessagingManager.SendNamedMessage(
+                    messageName,
+                    NetworkManager.ServerClientId,
+                    writer,
+                    NetworkDelivery.ReliableSequenced);
+            }
+            finally
+            {
+                writer.Dispose();
+            }
+
+            return true;
+        }
+
+        // Host fan-out to every client except the originator and the host, which already applied it.
+        private static void RelayToClients(string messageName, int playerId, ulong excludeClientId)
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || !network.IsServer || network.CustomMessagingManager == null)
+                return;
+
+            IReadOnlyList<ulong> clients = network.ConnectedClientsIds;
+            FastBufferWriter writer = new FastBufferWriter(sizeof(int), Allocator.Temp);
+            try
+            {
+                writer.WriteValueSafe(playerId);
+                for (int i = 0; i < clients.Count; i++)
+                {
+                    ulong clientId = clients[i];
+                    if (clientId == excludeClientId || clientId == NetworkManager.ServerClientId)
+                        continue;
+
+                    network.CustomMessagingManager.SendNamedMessage(
+                        messageName,
+                        clientId,
+                        writer,
+                        NetworkDelivery.ReliableSequenced);
+                }
+            }
+            finally
+            {
+                writer.Dispose();
+            }
+        }
+
+        private static void OnReceiveInspireGesture(ulong senderClientId, FastBufferReader reader)
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || senderClientId == network.LocalClientId)
+                return;
+
+            try
+            {
+                int playerId;
+                reader.ReadValueSafe(out playerId);
+
+                if (network.IsServer)
+                {
+                    // Same ownership gate as a revive request: the transport sender, never the payload.
+                    PlayerControllerB sender = FindPlayerByClientId(senderClientId);
+                    InspireGestureVerdict verdict = ForemanGestureRelayRules.EvaluateHostInspireGesture(
+                        sender != null,
+                        sender != null && !sender.isPlayerDead && sender.isPlayerControlled,
+                        sender != null ? (int)sender.playerClientId : -1,
+                        playerId,
+                        UpgradeTierSync.GetTier(senderClientId, InspireUpgrade.UPGRADE_ID));
+                    if (verdict != InspireGestureVerdict.Relay)
+                    {
+                        Plugin.Log?.LogWarning(
+                            $"ForemanPingPatch: inspire gesture from client {senderClientId} for player {playerId} refused ({verdict}).");
+                        return;
+                    }
+
+                    StartInspireGesture(ResolvePlayerById(playerId));
+                    RelayToClients(MSG_INSPIRE_GESTURE, playerId, senderClientId);
+                    return;
+                }
+
+                if (senderClientId != NetworkManager.ServerClientId)
+                    return;
+
+                GameNetworkManager gameNetwork = GameNetworkManager.Instance;
+                PlayerControllerB local = gameNetwork != null ? gameNetwork.localPlayerController : null;
+                if (local != null && (int)local.playerClientId == playerId)
+                    return;
+
+                StartInspireGesture(ResolvePlayerById(playerId));
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogDebug($"ForemanPingPatch: malformed inspire gesture sync: {ex.Message}");
+            }
+        }
+
+        private static void OnReceiveGestureCancel(ulong senderClientId, FastBufferReader reader)
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || senderClientId == network.LocalClientId)
+                return;
+
+            try
+            {
+                int playerId;
+                reader.ReadValueSafe(out playerId);
+
+                if (network.IsServer)
+                {
+                    // The transport sender, never the payload, names whose gesture ends.
+                    PlayerControllerB sender = FindPlayerByClientId(senderClientId);
+                    GestureCancelVerdict verdict = ForemanGestureRelayRules.EvaluateHostGestureCancel(
+                        sender != null,
+                        sender != null ? (int)sender.playerClientId : -1,
+                        playerId);
+                    if (verdict != GestureCancelVerdict.Relay)
+                    {
+                        Plugin.Log?.LogWarning(
+                            $"ForemanPingPatch: gesture cancel from client {senderClientId} for player {playerId} refused ({verdict}).");
+                        return;
+                    }
+
+                    // The sender's player is never the host's local player, so this never re-sends.
+                    CancelGestureForOtherAnimation(ResolvePlayerById(playerId));
+                    RelayToClients(MSG_GESTURE_CANCEL, playerId, senderClientId);
+                    return;
+                }
+
+                if (senderClientId != NetworkManager.ServerClientId)
+                    return;
+
+                GameNetworkManager gameNetwork = GameNetworkManager.Instance;
+                PlayerControllerB local = gameNetwork != null ? gameNetwork.localPlayerController : null;
+                if (local != null && (int)local.playerClientId == playerId)
+                    return;
+
+                CancelGestureForOtherAnimation(ResolvePlayerById(playerId));
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogDebug($"ForemanPingPatch: malformed gesture cancel: {ex.Message}");
+            }
+        }
+
+        private static void BroadcastMark(PingTarget target, int pingTier, PlayerControllerB pinger)
+        {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || !network.IsClient) return;
             if (network.CustomMessagingManager == null) return;
 
             if (network.IsServer)
             {
-                SendMarkMessageToAll(target, pingTier);
+                // #806: the host is the only writer of the pinger slot.
+                int pingerSlot = pinger != null ? (int)pinger.playerClientId : -1;
+                SendMarkMessageToAll(BuildMarkPayload(target, pingTier, hasPinger: true, pingerSlot));
             }
             else
             {
-                SendMarkMessage(target, pingTier, NetworkManager.ServerClientId);
+                // A client's ping carries the seven fields only; the host credits the sender.
+                SendMarkMessage(BuildMarkPayload(target, pingTier, hasPinger: false, -1), NetworkManager.ServerClientId);
             }
         }
 
-        private static void SendMarkMessageToAll(PingTarget target, int pingTier)
+        private static void SendMarkMessageToAll(MarkPayload payload)
         {
             if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null) return;
-            SendMarkMessage(target, pingTier, null);
+            SendMarkMessage(payload, null);
         }
 
         /// <summary>
@@ -1613,35 +2070,48 @@ namespace Y4NGZUpgrades.Patches
         /// own ApplyMark already ran) and the host itself. Mirrors
         /// <c>ForemanSupportPatch.RelaySupportState</c>; SendNamedMessageToAll would echo the
         /// mark back to the sender, refreshing its 5s timer and re-running the outline work.
+        /// #806: the relay names the originator's slot as the pinger.
         /// </summary>
-        private static void RelayMark(ulong excludeClientId, PingTarget target, int pingTier)
+        private static void RelayMark(ulong excludeClientId, PingTarget target, int pingTier, int pingerSlot)
         {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || !network.IsServer || network.CustomMessagingManager == null) return;
 
+            MarkPayload payload = BuildMarkPayload(target, pingTier, hasPinger: true, pingerSlot);
             foreach (ulong clientId in network.ConnectedClientsIds)
             {
                 if (clientId == excludeClientId || clientId == network.LocalClientId)
                     continue;
 
-                SendMarkMessage(target, pingTier, clientId);
+                SendMarkMessage(payload, clientId);
             }
         }
 
-        private static void SendMarkMessage(PingTarget target, int pingTier, ulong? clientId)
+        private static MarkPayload BuildMarkPayload(PingTarget target, int pingTier, bool hasPinger, int pingerSlot)
+        {
+            return new MarkPayload
+            {
+                Kind = (int)target.Kind,
+                NetworkObjectId = target.NetworkObjectId,
+                PlayerId = target.PlayerId,
+                X = target.Position.x,
+                Y = target.Position.y,
+                Z = target.Position.z,
+                Tier = pingTier,
+                HasPinger = hasPinger,
+                PingerSlot = pingerSlot
+            };
+        }
+
+        private static void SendMarkMessage(MarkPayload payload, ulong? clientId)
         {
             if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null) return;
 
-            FastBufferWriter writer = new FastBufferWriter(sizeof(int) * 3 + sizeof(ulong) + sizeof(float) * 3, Allocator.Temp);
+            int length = WriteMarkPayload(payload, MarkSendBuffer);
+            FastBufferWriter writer = new FastBufferWriter(MARK_PAYLOAD_WITH_PINGER_BYTES, Allocator.Temp);
             try
             {
-                writer.WriteValueSafe((int)target.Kind);
-                writer.WriteValueSafe(target.NetworkObjectId);
-                writer.WriteValueSafe(target.PlayerId);
-                writer.WriteValueSafe(target.Position.x);
-                writer.WriteValueSafe(target.Position.y);
-                writer.WriteValueSafe(target.Position.z);
-                writer.WriteValueSafe(pingTier);
+                writer.WriteBytesSafe(MarkSendBuffer, length);
                 if (clientId.HasValue)
                 {
                     NetworkManager.Singleton.CustomMessagingManager.SendNamedMessage(
@@ -1666,31 +2136,42 @@ namespace Y4NGZUpgrades.Patches
 
         private static void OnReceiveMark(ulong senderClientId, FastBufferReader reader)
         {
-            if (NetworkManager.Singleton != null && senderClientId == NetworkManager.Singleton.LocalClientId)
+            NetworkManager network = NetworkManager.Singleton;
+            if (network != null && senderClientId == network.LocalClientId)
                 return;
 
             try
             {
-                int kindValue;
-                ulong netId;
-                int playerId;
-                float x, y, z;
-                int pingTier;
-                reader.ReadValueSafe(out kindValue);
-                reader.ReadValueSafe(out netId);
-                reader.ReadValueSafe(out playerId);
-                reader.ReadValueSafe(out x);
-                reader.ReadValueSafe(out y);
-                reader.ReadValueSafe(out z);
-                reader.ReadValueSafe(out pingTier);
+                // #806: the seven fields, then the host-written pinger slot; under 32 bytes is dropped.
+                byte[] buffer = MarkReceiveBuffer;
+                int length = Math.Min(reader.Length - reader.Position, buffer.Length);
+                if (length < MARK_PAYLOAD_BYTES)
+                    return;
+                reader.ReadBytesSafe(ref buffer, length);
+                if (!TryReadMarkPayload(buffer, length, out MarkPayload payload))
+                    return;
 
-                PingTarget target = ResolveNetworkTarget((MarkKind)kindValue, netId, playerId, new Vector3(x, y, z));
-                ApplyMark(target, pingTier, fromNetwork: true);
-                if (NetworkManager.Singleton != null
-                    && NetworkManager.Singleton.IsServer
-                    && senderClientId != NetworkManager.Singleton.LocalClientId)
+                bool isServer = network != null && network.IsServer;
+                PlayerControllerB sender = FindPlayerByClientId(senderClientId);
+                int senderSlot = sender != null ? (int)sender.playerClientId : -1;
+                PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+                int pingerSlot = ResolvePingerSlot(
+                    isServer,
+                    senderSlot,
+                    payload.HasPinger,
+                    payload.PingerSlot,
+                    players != null ? players.Length : 0,
+                    IsRealPlayerSlot);
+
+                PingTarget target = ResolveNetworkTarget(
+                    (MarkKind)payload.Kind,
+                    payload.NetworkObjectId,
+                    payload.PlayerId,
+                    new Vector3(payload.X, payload.Y, payload.Z));
+                ApplyMark(target, payload.Tier, fromNetwork: true, showScanNode: true, pinger: ResolvePlayerById(pingerSlot));
+                if (isServer && senderClientId != network.LocalClientId)
                 {
-                    RelayMark(senderClientId, target, pingTier);
+                    RelayMark(senderClientId, target, payload.Tier, senderSlot);
                 }
             }
             catch (Exception ex)
@@ -1773,7 +2254,7 @@ namespace Y4NGZUpgrades.Patches
                 if (enemy == null || enemy.isEnemyDead)
                     continue;
 
-                ConsiderClosest(enemy.gameObject, ResolveEnemyCenter(enemy), position, ref best, ref bestSqr);
+                ConsiderClosest(enemy.gameObject, RenderableTargetGeometry.ResolveEnemyCenter(enemy), position, ref best, ref bestSqr);
             }
         }
 
@@ -1786,8 +2267,8 @@ namespace Y4NGZUpgrades.Patches
                 if (component == null)
                     continue;
 
-                GameObject root = ResolveRenderableRoot(component.gameObject, component.gameObject);
-                ConsiderClosest(root, ResolveRendererCenter(root, component.transform.position), position, ref best, ref bestSqr);
+                GameObject root = RenderableTargetGeometry.ResolveRenderableRoot(component.gameObject, component.gameObject);
+                ConsiderClosest(root, RenderableTargetGeometry.ResolveRendererCenter(root, component.transform.position), position, ref best, ref bestSqr);
             }
         }
 
@@ -1841,20 +2322,6 @@ namespace Y4NGZUpgrades.Patches
             if (network == null || !network.IsServer)
                 return;
 
-            if (InspireUsedThisRoundByClient.Contains(requesterClientId))
-            {
-                SendReviveResult(requesterClientId, InspireResult.AlreadyUsed);
-                return;
-            }
-
-            // F-FOREMAN-A-2: the 75s cooldown was purely client-side, so a modified client could
-            // re-roll the 50% every frame until it succeeded. The server owns the retry stamp now.
-            if (InspireRetryAtByClient.TryGetValue(requesterClientId, out float retryAt) && Time.time < retryAt)
-            {
-                SendReviveResult(requesterClientId, InspireResult.OnCooldown);
-                return;
-            }
-
             PlayerControllerB requester = FindPlayerByClientId(requesterClientId);
             if (requester == null || requester.isPlayerDead || !requester.isPlayerControlled)
             {
@@ -1870,6 +2337,15 @@ namespace Y4NGZUpgrades.Patches
                 Plugin.Log?.LogWarning(
                     $"ForemanPingPatch: revive request from client {requesterClientId} without the Inspire upgrade; ignoring.");
                 SendReviveResult(requesterClientId, InspireResult.InvalidTarget);
+                return;
+            }
+
+            // F-FOREMAN-A-2: the cooldown used to be purely client-side, so a modified client could
+            // re-roll the 50% every frame until it succeeded. #701: the host charges it on every
+            // attempt by a valid owner, before any target, range, gib or roll decision.
+            if (!InspireAttemptRules.TryStartHostAttempt(requesterClientId, Time.time))
+            {
+                SendReviveResult(requesterClientId, InspireResult.OnCooldown);
                 return;
             }
 
@@ -1891,6 +2367,14 @@ namespace Y4NGZUpgrades.Patches
                 return;
             }
 
+            // A body a player or an enemy holds is refused before the roll: the revive would leave
+            // the holder an empty body item. The attempt has already paid its cooldown above.
+            if (IsRefusedAsHeld(body))
+            {
+                SendReviveResult(requesterClientId, InspireResult.InvalidTarget);
+                return;
+            }
+
             Vector3 bodyPosition = ResolveBodyCenter(body);
             if (Vector3.Distance(requester.transform.position, bodyPosition) > InspireUpgrade.REVIVE_RANGE)
             {
@@ -1898,20 +2382,30 @@ namespace Y4NGZUpgrades.Patches
                 return;
             }
 
-            // F-FOREMAN-A-2: the roll is what the 75s cooldown is FOR - a failure must cost the
-            // attempt. The once-per-round use is still only consumed on success.
-            if (UnityEngine.Random.value > InspireUpgrade.REVIVE_CHANCE)
+            // #701: a body BloodFX gibbed is refused before the roll; without BloodFX the roll
+            // alone decides. Either way the attempt has already paid its cooldown above.
+            InspireResult result = InspireAttemptRules.ResolveAttempt(playerId, InspireBodyGibbed, InspireRoll);
+            if (result == InspireResult.Success)
             {
-                InspireRetryAtByClient[requesterClientId] = Time.time + InspireUpgrade.COOLDOWN_SECONDS;
-                SendReviveResult(requesterClientId, InspireResult.NoResponse);
-                return;
+                // The host finds the floor under the body once; every machine stands the player at
+                // rest height on it.
+                bool floorFound = Physics.Raycast(
+                    bodyPosition + Vector3.up * REVIVE_FLOOR_PROBE_LIFT,
+                    Vector3.down,
+                    out RaycastHit floorHit,
+                    REVIVE_FLOOR_PROBE_LENGTH,
+                    LevelGeometryAndRailingMask(),
+                    QueryTriggerInteraction.Ignore);
+                float standHeight = InspireReviveRules.StandHeight(
+                    floorFound, floorHit.point.y + InspireReviveRules.STAND_FLOOR_CLEARANCE, bodyPosition.y);
+                // Read before the revive cuts the item loose from the corpse.
+                RagdollGrabbableObject bodyItem = BodyItemOf(body, out bool bodyHeld);
+                RevivePlayerLocal(playerId, bodyPosition, standHeight);
+                BroadcastRevive(playerId, bodyPosition, standHeight);
+                RemoveBodyItemAfterRevive(bodyItem, bodyHeld);
             }
 
-            InspireRetryAtByClient[requesterClientId] = Time.time + InspireUpgrade.COOLDOWN_SECONDS;
-            InspireUsedThisRoundByClient.Add(requesterClientId);
-            RevivePlayerLocal(playerId, bodyPosition);
-            BroadcastRevive(playerId, bodyPosition);
-            SendReviveResult(requesterClientId, InspireResult.Success);
+            SendReviveResult(requesterClientId, result);
         }
 
         private static PlayerControllerB FindPlayerByClientId(ulong clientId)
@@ -1977,49 +2471,103 @@ namespace Y4NGZUpgrades.Patches
 
         private static void ShowReviveResult(InspireResult result)
         {
+            // #701: the client paid its cooldown when it sent the attempt; this only reports.
+            // Success shows nothing: the revive itself is the feedback.
             switch (result)
             {
-                case InspireResult.Success:
-                    _nextInspireTime = Time.time + InspireUpgrade.COOLDOWN_SECONDS;
-                    break;
                 case InspireResult.NoResponse:
-                    // F-FOREMAN-A-2: a failed roll is exactly what the 75s cooldown exists for.
-                    // Without this the 50% chance was meaningless - the player just pressed again
-                    // on the next frame until it landed. The once-per-round use stays unconsumed.
-                    _nextInspireTime = Time.time + InspireUpgrade.COOLDOWN_SECONDS;
                     HUDManager.Instance?.DisplayTip("INSPIRE", "No response...", isWarning: true);
                     break;
                 case InspireResult.OnCooldown:
-                    // The server refused on its own retry stamp; mirror it locally so the client
-                    // stops asking (this is the path a desynced or modified client lands on).
-                    _nextInspireTime = Time.time + InspireUpgrade.COOLDOWN_SECONDS;
                     HUDManager.Instance?.DisplayTip("INSPIRE", "Still recovering.", isWarning: true);
                     break;
-                case InspireResult.AlreadyUsed:
-                    HUDManager.Instance?.DisplayTip("INSPIRE", "Already used this round.", isWarning: true);
+                case InspireResult.BodyTooDamaged:
+                    HUDManager.Instance?.DisplayTip("INSPIRE", "Body too damaged.", isWarning: true);
                     break;
                 case InspireResult.OutOfRange:
                     HUDManager.Instance?.DisplayTip("INSPIRE", "Move closer to the body.", isWarning: true);
                     break;
                 case InspireResult.InvalidTarget:
-                    HUDManager.Instance?.DisplayTip("INSPIRE", "Target is no longer available.", isWarning: true);
+                    // The host answers a held body the same way; this machine's copy of the body the
+                    // request named tells the carried case apart.
+                    HUDManager.Instance?.DisplayTip(
+                        "INSPIRE",
+                        IsRefusedAsHeld(_inspireRequestBody) ? "Body is being carried." : "Target is no longer available.",
+                        isWarning: true);
                     break;
             }
         }
 
-        private static void BroadcastRevive(int playerId, Vector3 revivePosition)
+        /// <summary>
+        /// #701: Inspire's attempt cooldown and the host's revive decision. Free of Unity, BepInEx
+        /// and Harmony (callers pass the clock, the gib check and the roll) so a harness can drive
+        /// it by reflection on the built DLL. Every attempt pays the cooldown, success or not, on
+        /// both sides: the client stamps before it sends the request, the host stamps before it
+        /// looks at the target. The host's stamp is the one that counts.
+        /// </summary>
+        internal static class InspireAttemptRules
+        {
+            // The host refuses only when a request lands this far inside the requester's window,
+            // so a client retry sent the moment its own window ends is not eaten by latency jitter.
+            internal const float HostCooldownGraceSeconds = 0.25f;
+
+            // The local player's next allowed attempt, on the local clock.
+            internal static float ClientReadyAt;
+
+            // Host only: each requester's next allowed attempt on the host clock, keyed by the
+            // connection's actualClientId.
+            internal static readonly Dictionary<ulong, float> HostReadyAtByClient = new Dictionary<ulong, float>();
+
+            internal static bool TryStartClientAttempt(float now)
+            {
+                if (now < ClientReadyAt)
+                    return false;
+
+                ClientReadyAt = now + InspireUpgrade.COOLDOWN_SECONDS;
+                return true;
+            }
+
+            internal static bool TryStartHostAttempt(ulong requesterClientId, float now)
+            {
+                if (HostReadyAtByClient.TryGetValue(requesterClientId, out float readyAt)
+                    && now < readyAt - HostCooldownGraceSeconds)
+                {
+                    return false;
+                }
+
+                HostReadyAtByClient[requesterClientId] = now + InspireUpgrade.COOLDOWN_SECONDS;
+                return true;
+            }
+
+            /// <summary>A gibbed body is refused without rolling; otherwise a roll above
+            /// <see cref="InspireUpgrade.REVIVE_CHANCE"/> gets no response.</summary>
+            internal static InspireResult ResolveAttempt(int targetSlot, Func<int, bool> isBodyGibbed, Func<float> roll)
+            {
+                if (isBodyGibbed != null && isBodyGibbed(targetSlot))
+                    return InspireResult.BodyTooDamaged;
+
+                return roll() > InspireUpgrade.REVIVE_CHANCE ? InspireResult.NoResponse : InspireResult.Success;
+            }
+
+            internal static void ResetClient() => ClientReadyAt = 0f;
+
+            internal static void ResetHost() => HostReadyAtByClient.Clear();
+        }
+
+        private static void BroadcastRevive(int playerId, Vector3 bodyCentre, float standHeight)
         {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || !network.IsServer || network.CustomMessagingManager == null)
                 return;
 
-            FastBufferWriter writer = new FastBufferWriter(sizeof(int) + sizeof(float) * 3, Allocator.Temp);
+            FastBufferWriter writer = new FastBufferWriter(sizeof(int) + sizeof(float) * 3 + InspireReviveRules.STAND_HEIGHT_BYTES, Allocator.Temp);
             try
             {
                 writer.WriteValueSafe(playerId);
-                writer.WriteValueSafe(revivePosition.x);
-                writer.WriteValueSafe(revivePosition.y);
-                writer.WriteValueSafe(revivePosition.z);
+                writer.WriteValueSafe(bodyCentre.x);
+                writer.WriteValueSafe(bodyCentre.y);
+                writer.WriteValueSafe(bodyCentre.z);
+                writer.WriteValueSafe(standHeight);
                 network.CustomMessagingManager.SendNamedMessageToAll(
                     MSG_REVIVE_SYNC,
                     writer,
@@ -2045,7 +2593,11 @@ namespace Y4NGZUpgrades.Patches
                 reader.ReadValueSafe(out x);
                 reader.ReadValueSafe(out y);
                 reader.ReadValueSafe(out z);
-                RevivePlayerLocal(playerId, new Vector3(x, y, z));
+                bool hasStandHeight = InspireReviveRules.HasStandHeight(reader.Length - reader.Position);
+                float standHeight = 0f;
+                if (hasStandHeight)
+                    reader.ReadValueSafe(out standHeight);
+                RevivePlayerLocal(playerId, new Vector3(x, y, z), InspireReviveRules.StandHeight(hasStandHeight, standHeight, y));
             }
             catch (Exception ex)
             {

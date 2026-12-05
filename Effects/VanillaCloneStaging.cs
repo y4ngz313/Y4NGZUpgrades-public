@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
 
@@ -13,6 +14,8 @@ namespace Y4NGZUpgrades.Effects
     internal static class VanillaCloneStaging
     {
         private static Transform _nursery;
+        private static readonly List<NetworkBehaviour> BehaviourBuffer = new List<NetworkBehaviour>();
+        private static readonly List<NetworkObject> NetworkObjectBuffer = new List<NetworkObject>();
 
         internal static GameObject CloneInactive(GameObject template, Transform parent, string name)
         {
@@ -46,25 +49,39 @@ namespace Y4NGZUpgrades.Effects
         }
 
         /// <summary>
-        /// Vanilla VFX subtrees are authored as plain particles, lights and audio, but a future patch
-        /// or another mod's replacement prefab could park a NetworkBehaviour under one. Removing them
-        /// while the clone is still inactive keeps the spawn warnings out of the log.
+        /// Removes every NetworkBehaviour, then every NetworkObject, under <paramref name="root"/>
+        /// (inactive ones too) and returns how many it removed. Vanilla VFX subtrees are authored as
+        /// plain particles, lights and audio, but a future patch or another mod's replacement prefab
+        /// could park a NetworkBehaviour under one; stripping a clone while it is still inactive keeps
+        /// the spawn warnings out of the log. The native fists strip their first-person model, a copy
+        /// of the game's arms, right after the library builds it under the player's camera, since
+        /// Netcode's join sync throws on an unspawned NetworkObject under a spawned root.
+        /// DestroyImmediate takes the components out before Netcode's next update, and the behaviours
+        /// go first so none outlives the object it belongs to.
         /// </summary>
-        private static void StripNetworking(GameObject clone)
+        internal static int StripNetworking(GameObject root)
         {
-            NetworkBehaviour[] behaviours = clone.GetComponentsInChildren<NetworkBehaviour>(true);
-            for (int i = 0; i < behaviours.Length; i++)
+            int removed = 0;
+            root.GetComponentsInChildren(true, BehaviourBuffer);
+            for (int i = 0; i < BehaviourBuffer.Count; i++)
             {
-                if (behaviours[i] != null)
-                    UnityEngine.Object.DestroyImmediate(behaviours[i]);
+                if (BehaviourBuffer[i] == null)
+                    continue;
+                UnityEngine.Object.DestroyImmediate(BehaviourBuffer[i]);
+                removed++;
             }
+            BehaviourBuffer.Clear();
 
-            NetworkObject[] netObjects = clone.GetComponentsInChildren<NetworkObject>(true);
-            for (int i = 0; i < netObjects.Length; i++)
+            root.GetComponentsInChildren(true, NetworkObjectBuffer);
+            for (int i = 0; i < NetworkObjectBuffer.Count; i++)
             {
-                if (netObjects[i] != null)
-                    UnityEngine.Object.DestroyImmediate(netObjects[i]);
+                if (NetworkObjectBuffer[i] == null)
+                    continue;
+                UnityEngine.Object.DestroyImmediate(NetworkObjectBuffer[i]);
+                removed++;
             }
+            NetworkObjectBuffer.Clear();
+            return removed;
         }
 
         private static Transform EnsureNursery()

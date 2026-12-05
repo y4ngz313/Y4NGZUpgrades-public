@@ -8,34 +8,20 @@ namespace Y4NGZUpgrades.Effects
     internal static class EnemyStatusEffects
     {
         private const string MSG_BURN_START = "Y4NGZ_Status_BurnStart";
+        private const float DefaultDuration = 3f;
+        private const int DefaultDamagePerTick = 1;
+        private const float DefaultTickInterval = 1f;
 
-        private static bool _handlersRegistered;
+        // #608: the burn panic extension's wire bytes. One send or one receive at a time on the
+        // main thread, so one buffer each suffices and nothing allocates per message.
+        private static readonly byte[] ExtensionWriteBuffer = new byte[BurnPanicExtension.V1Size];
+        private static readonly byte[] ExtensionReadBuffer = new byte[BurnPanicExtension.V1Size];
 
-        internal static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            if (_handlersRegistered) return;
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null) return;
-
-            try
-            {
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(
-                    MSG_BURN_START, OnReceiveBurnStart);
-                _handlersRegistered = true;
-                LogBurnDebug("Registered burn sync network handler.");
-            }
-            catch (System.Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[EnemyStatusEffects] RegisterNamedMessageHandler failed: {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// Netcode nulls the CustomMessagingManager on shutdown and builds a fresh one for the next
-        /// host/join, so the latch has to drop between lobbies or burn sync never re-registers.
-        /// </summary>
-        internal static void ResetNetworkHandlers()
-        {
-            _handlersRegistered = false;
+            network.CustomMessagingManager.RegisterNamedMessageHandler(
+                MSG_BURN_START, OnReceiveBurnStart);
+            LogBurnDebug("Registered burn sync network handler.");
         }
 
         internal static void ApplyBurning(
@@ -45,18 +31,17 @@ namespace Y4NGZUpgrades.Effects
             int damagePerTick = -1,
             float tickInterval = -1f)
         {
-            if (Plugin.BurningStatusEnabled?.Value == false) return;
             if (enemy == null || enemy.isEnemyDead) return;
 
             float resolvedDuration = duration > 0f
                 ? duration
-                : Mathf.Max(0.1f, (Plugin.BurningDuration?.Value ?? 3f));
+                : DefaultDuration;
             int resolvedDamage = damagePerTick >= 0
                 ? damagePerTick
-                : Mathf.Max(0, (Plugin.BurningDamagePerTick?.Value ?? 1));
+                : DefaultDamagePerTick;
             float resolvedTickInterval = tickInterval > 0f
                 ? tickInterval
-                : Mathf.Max(0.1f, (Plugin.BurningTickInterval?.Value ?? 1f));
+                : DefaultTickInterval;
             int sourcePlayerId = sourcePlayer != null ? (int)sourcePlayer.playerClientId : -1;
 
             LogBurnDebug(
@@ -64,7 +49,33 @@ namespace Y4NGZUpgrades.Effects
                 $"duration={resolvedDuration:0.00} damagePerTick={resolvedDamage} tickInterval={resolvedTickInterval:0.00}.");
 
             StartBurnLocal(enemy, sourcePlayerId, resolvedDuration, resolvedDamage, resolvedTickInterval);
-            BroadcastBurnStart(enemy.NetworkObjectId, sourcePlayerId, resolvedDuration, resolvedDamage, resolvedTickInterval);
+
+            // #608: only the server decides a burn panic; a client's own burn waits for the host's
+            // answer. The host applies its decision here rather than through a loopback message.
+            NetworkManager network = NetworkManager.Singleton;
+            bool isServer = network != null && network.IsServer;
+            BurnPanicExtension panic = default;
+            if (isServer)
+            {
+                panic = BurnReaction.HostOnBurn(enemy, sourcePlayer, resolvedDuration);
+                BurnReaction.ApplyLocal(enemy, in panic);
+            }
+
+            BroadcastBurnStart(
+                enemy.NetworkObjectId, sourcePlayerId, resolvedDuration, resolvedDamage, resolvedTickInterval, in panic);
+        }
+
+        /// <summary>
+        /// #701: a burn refresh never lowers a burn. The damage values are resolved (a -1 request has
+        /// already become <see cref="DefaultDamagePerTick"/>). True when the incoming damage per tick
+        /// is lower than the current one: the burn keeps its damage and its source. Otherwise the
+        /// burn takes the incoming damage and source. So a 0-per-tick flame (the drone burst, Better
+        /// Armory's cosmetic burn) on a 1-per-tick burn leaves it ticking at 1 for the original
+        /// player. Unity-free, so console checks call this same decision.
+        /// </summary>
+        internal static bool ShouldKeepCurrentBurn(int currentDamagePerTick, int newDamagePerTick)
+        {
+            return newDamagePerTick < currentDamagePerTick;
         }
 
         private static void StartBurnLocal(
@@ -123,17 +134,28 @@ namespace Y4NGZUpgrades.Effects
         }
 
         /// <summary>
+        /// #608: the host's panic decision, appended after the legacy fields. Old clients read the
+        /// legacy fields and Netcode drops the unread tail.
+        /// </summary>
+        private static void WriteBurnPanic(FastBufferWriter writer, in BurnPanicExtension panic)
+        {
+            panic.WriteTo(ExtensionWriteBuffer, 0);
+            writer.WriteBytesSafe(ExtensionWriteBuffer, BurnPanicExtension.V1Size);
+        }
+
+        /// <summary>
         /// Netcode has no client-to-all primitive - SendNamedMessageToAll reads ConnectedClientsIds,
         /// whose getter throws off-host. This runs from an EnemyAI.HitEnemyOnLocalClient postfix, so
         /// an escaping exception would break the patch chain. The host broadcasts; a client sends to
-        /// the host, which relays.
+        /// the host, which relays. Only the host's message carries the panic extension.
         /// </summary>
         private static void BroadcastBurnStart(
             ulong enemyNetworkObjectId,
             int sourcePlayerId,
             float duration,
             int damagePerTick,
-            float tickInterval)
+            float tickInterval,
+            in BurnPanicExtension panic)
         {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || !network.IsListening) return;
@@ -144,14 +166,21 @@ namespace Y4NGZUpgrades.Effects
                 $"BroadcastBurnStart enemyNetId={enemyNetworkObjectId} sourcePlayerId={sourcePlayerId} " +
                 $"duration={duration:0.00} damagePerTick={damagePerTick} tickInterval={tickInterval:0.00}.");
 
-            FastBufferWriter writer = new FastBufferWriter(BURN_PAYLOAD_BYTES, Allocator.Temp);
+            bool isServer = network.IsServer;
+            FastBufferWriter writer = new FastBufferWriter(
+                isServer ? BURN_PAYLOAD_BYTES + BurnPanicExtension.V1Size : BURN_PAYLOAD_BYTES, Allocator.Temp);
             try
             {
                 WriteBurnStart(writer, enemyNetworkObjectId, sourcePlayerId, duration, damagePerTick, tickInterval);
-                if (network.IsServer)
+                if (isServer)
+                {
+                    WriteBurnPanic(writer, in panic);
                     messaging.SendNamedMessageToAll(MSG_BURN_START, writer);
+                }
                 else
+                {
                     messaging.SendNamedMessage(MSG_BURN_START, NetworkManager.ServerClientId, writer);
+                }
             }
             catch (System.Exception ex)
             {
@@ -163,14 +192,21 @@ namespace Y4NGZUpgrades.Effects
             }
         }
 
-        /// <summary>Host-only re-broadcast of a client's burn to every other client.</summary>
+        /// <summary>
+        /// Host-only re-broadcast of a client's burn, never to the host itself. The sender already
+        /// burned locally and is skipped, unless the host's answer names a panic (#608): a client
+        /// burning an enemy it owns must learn the panic to drive it. The repeated burn refresh is
+        /// idempotent.
+        /// </summary>
         private static void RelayBurnStart(
-            ulong excludeClientId,
+            ulong senderClientId,
+            bool includeSender,
             ulong enemyNetworkObjectId,
             int sourcePlayerId,
             float duration,
             int damagePerTick,
-            float tickInterval)
+            float tickInterval,
+            in BurnPanicExtension panic)
         {
             NetworkManager network = NetworkManager.Singleton;
             CustomMessagingManager messaging = network?.CustomMessagingManager;
@@ -178,13 +214,15 @@ namespace Y4NGZUpgrades.Effects
 
             foreach (ulong clientId in network.ConnectedClientsIds)
             {
-                if (clientId == excludeClientId || clientId == network.LocalClientId)
+                if (clientId == network.LocalClientId || (clientId == senderClientId && !includeSender))
                     continue;
 
-                FastBufferWriter writer = new FastBufferWriter(BURN_PAYLOAD_BYTES, Allocator.Temp);
+                FastBufferWriter writer = new FastBufferWriter(
+                    BURN_PAYLOAD_BYTES + BurnPanicExtension.V1Size, Allocator.Temp);
                 try
                 {
                     WriteBurnStart(writer, enemyNetworkObjectId, sourcePlayerId, duration, damagePerTick, tickInterval);
+                    WriteBurnPanic(writer, in panic);
                     messaging.SendNamedMessage(MSG_BURN_START, clientId, writer);
                 }
                 catch (System.Exception ex)
@@ -234,7 +272,11 @@ namespace Y4NGZUpgrades.Effects
                     $"duration={duration:0.00} damagePerTick={damagePerTick} tickInterval={tickInterval:0.00}.");
 
                 NetworkManager network = NetworkManager.Singleton;
-                if (network != null && network.IsServer && senderClientId != network.LocalClientId)
+                bool isServer = network != null && network.IsServer;
+                EnemyAI enemy;
+                BurnPanicExtension panic = default;
+                bool hasPanic = false;
+                if (isServer && senderClientId != network.LocalClientId)
                 {
                     // The source player id in the payload is attacker-controlled and is used for
                     // damage attribution, so the host overwrites it with the player behind the
@@ -244,12 +286,35 @@ namespace Y4NGZUpgrades.Effects
                         return;
 
                     sourcePlayerId = (int)sender.playerClientId;
+                    // #608: the host decides the burn panic before relaying, so every relayed copy
+                    // carries the decision.
+                    enemy = ResolveEnemy(enemyNetworkObjectId);
+                    if (enemy != null)
+                    {
+                        panic = BurnReaction.HostOnBurn(enemy, sender, duration);
+                        hasPanic = true;
+                    }
+
                     RelayBurnStart(
-                        senderClientId, enemyNetworkObjectId, sourcePlayerId, duration, damagePerTick, tickInterval);
+                        senderClientId, panic.PanicId != 0u, enemyNetworkObjectId, sourcePlayerId, duration,
+                        damagePerTick, tickInterval, in panic);
+                }
+                else
+                {
+                    enemy = ResolveEnemy(enemyNetworkObjectId);
+                    // #608: only a client reads the host's panic decision; a host loopback, if
+                    // Netcode delivers one, never decides or applies one. An old host sends none.
+                    if (!isServer && reader.Length - reader.Position >= BurnPanicExtension.V1Size)
+                    {
+                        byte[] block = ExtensionReadBuffer;
+                        reader.ReadBytesSafe(ref block, BurnPanicExtension.V1Size);
+                        hasPanic = BurnPanicExtension.TryRead(block, 0, BurnPanicExtension.V1Size, out panic);
+                    }
                 }
 
-                EnemyAI enemy = ResolveEnemy(enemyNetworkObjectId);
                 StartBurnLocal(enemy, sourcePlayerId, duration, damagePerTick, tickInterval);
+                if (hasPanic && enemy != null)
+                    BurnReaction.ApplyLocal(enemy, in panic);
             }
             catch (System.Exception ex)
             {

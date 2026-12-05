@@ -6,21 +6,6 @@ using UnityEngine;
 
 namespace Y4NGZUpgrades.Upgrades
 {
-    public enum Y4NGZUpgradePurchaseResult
-    {
-        Success,
-        UnknownUpgrade,
-        Maxed,
-        GateLocked,
-        PrerequisiteLocked,
-        NotEnoughCurrency,
-        /// <summary>No save key resolves yet, so the purchase could not be persisted. #213.</summary>
-        SaveUnavailable,
-        /// <summary>The live price no longer matches the price the caller quoted. #213.</summary>
-        PriceChanged,
-        ProviderUnavailable
-    }
-
     public static class Y4NGZUpgradeManager
     {
         private sealed class ProgressionWallet : IUpgradeWallet
@@ -47,8 +32,8 @@ namespace Y4NGZUpgrades.Upgrades
             new Dictionary<string, Y4NGZUpgradeDefinition>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, Y4NGZUpgradeNode> Nodes =
             new Dictionary<string, Y4NGZUpgradeNode>(StringComparer.OrdinalIgnoreCase);
-        private static readonly Dictionary<Y4NGZSkillTreeClass, Y4NGZSkillTreeDefinition> SkillTrees =
-            new Dictionary<Y4NGZSkillTreeClass, Y4NGZSkillTreeDefinition>();
+        private static readonly Dictionary<UpgradeTree, Y4NGZSkillTreeDefinition> SkillTrees =
+            new Dictionary<UpgradeTree, Y4NGZSkillTreeDefinition>();
         private static readonly Dictionary<string, Y4NGZSkillTreeNodeDefinition> SkillTreeNodes =
             new Dictionary<string, Y4NGZSkillTreeNodeDefinition>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, Y4NGZUpgradeMigrationRule> MigrationRules =
@@ -61,6 +46,12 @@ namespace Y4NGZUpgrades.Upgrades
             new Dictionary<string, string>(StringComparer.Ordinal);
         private static readonly Dictionary<string, string> ResolvedIdCache =
             new Dictionary<string, string>(StringComparer.Ordinal);
+        // Cached once so the per-frame lookups and lock checks never allocate a delegate.
+        private static readonly Func<string, int> LevelOf = GetLevel;
+        private static readonly Func<string, bool> IsStableId = IsCatalogStableId;
+        private static readonly Func<string, string> MigrationTargetOf = normalized =>
+            MigrationRules.TryGetValue(normalized, out Y4NGZUpgradeMigrationRule rule) ? rule.TargetId : null;
+        // Sprinter is removed; the merge stays so legacy ranks reach its refund.
         private static readonly string[] PhysicalConditioningMergeIds =
         {
             "physical_conditioning",
@@ -95,45 +86,24 @@ namespace Y4NGZUpgrades.Upgrades
             "bait_bomb",
             "bait_beacon",
             "flare_burst",
-            "rally_call"
+            "rally_call",
+            // Cut because Late Game Upgrades sells the same effects, plus Veteran. Every
+            // owned rank is refunded by RemovedRankRefunds; the ids are save keys, never reused.
+            "back_muscles",
+            "protein_powder",
+            "thick_skin",
+            "physical_conditioning",
+            "surefooted",
+            "better_scanner",
+            "quick_hands",
+            "quota_guard"
         };
 
-        // Sub-tiers that shipped and were later removed. NormalizeStateLevels already drops a
-        // saved level to the definition's MaxTier on its own, so all that is owed is the tokens,
+        // saveKey -> grant id -> removed-rank refunds owed but not yet paid. NormalizeStateLevels
+        // drops removed rows and clamps cut ranks on its own, so all that is owed is the tokens,
         // paid once per save through the ProgressionManager ledger.
-        private sealed class RemovedTierRefund
-        {
-            internal RemovedTierRefund(string displayName, string upgradeId, int removedTier, int tokens, string grantId)
-            {
-                DisplayName = displayName;
-                UpgradeId = upgradeId;
-                RemovedTier = removedTier;
-                Tokens = tokens;
-                GrantId = grantId;
-            }
-
-            internal string DisplayName { get; }
-            internal string UpgradeId { get; }
-            internal int RemovedTier { get; }
-            internal int Tokens { get; }
-            internal string GrantId { get; }
-        }
-
-        private static readonly RemovedTierRefund[] RemovedTierRefunds =
-        {
-            // Veteran shipped a third tier that QuotaGuardUpgrade never read. F-INFRA-11: the 14
-            // here was the pre-#217 authored price, but #217 replaced authored prices with the
-            // tier-derived rule (tierPrices[i] = tier + 1 + i), so on this tree-tier-4 row the
-            // 2 -> 3 step actually cost 4 + 2 = 6 tokens. Refund what was charged.
-            new RemovedTierRefund("Veteran", "quota_guard", 3, 6, "quota_guard_tier3_refund"),
-            // Pumping Iron dropped to two sub-tiers in #364. Under the tier-derived rule its
-            // 2 -> 3 step cost tree tier 2 + 2 = 4 tokens.
-            new RemovedTierRefund("Pumping Iron", "protein_powder", 3, 4, "protein_powder_tier3_refund")
-        };
-
-        // saveKey -> indices into RemovedTierRefunds that are owed but not yet paid.
-        private static readonly Dictionary<string, HashSet<int>> PendingRemovedTierRefunds =
-            new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, Dictionary<string, RemovedRankRefunds.Grant>> PendingRemovedRankRefunds =
+            new Dictionary<string, Dictionary<string, RemovedRankRefunds.Grant>>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly string SaveDir =
             Path.Combine(Application.persistentDataPath, "Y4NGZUpgrades");
@@ -141,7 +111,7 @@ namespace Y4NGZUpgrades.Upgrades
             Path.Combine(SaveDir, "upgrade_levels.txt");
 
         // Owns the per-save levels and which save is live. While no save key resolves the store has
-        // no current state at all, so a level can never be written somewhere unpersistable. #213.
+        // no current state at all, so a level can never be written somewhere unpersistable.
         private static readonly UpgradeSaveStateStore Store =
             new UpgradeSaveStateStore(SaveKey.TryGetCurrent);
 
@@ -153,7 +123,7 @@ namespace Y4NGZUpgrades.Upgrades
         /// <summary>
         /// Republishes the upgrade set after something other than a purchase changed which rows
         /// exist - a second catalog pass, for instance, when an optional provider turned out not to
-        /// support a row after all (#435). Levels are untouched; this only tells every consumer to
+        /// support a row after all. Levels are untouched; this only tells every consumer to
         /// re-read them.
         /// </summary>
         internal static void RaiseUpgradesChanged()
@@ -166,7 +136,7 @@ namespace Y4NGZUpgrades.Upgrades
         private static NativeUpgradePolicy _policy = NativeUpgradePolicy.AllFull;
 
         /// <summary>
-        /// The one resolved snapshot of which native families sell what (#435). Published by
+        /// The one resolved snapshot of which native families sell what. Published by
         /// <see cref="Y4NGZUpgradeCatalog.RegisterDefaults"/> before any row is registered, so the
         /// catalog, the effects, the prices and the menu can never disagree about the active mode.
         /// </summary>
@@ -188,26 +158,28 @@ namespace Y4NGZUpgrades.Upgrades
         internal static void Load()
         {
             Store.Clear();
-            PendingRemovedTierRefunds.Clear();
+            PendingRemovedRankRefunds.Clear();
 
             bool loaded = true;
             try
             {
                 if (File.Exists(SavePath))
                 {
-                    foreach (string line in File.ReadAllLines(SavePath))
+                    foreach (KeyValuePair<string, UpgradeSaveState> entry in UpgradeSaveState.DecodeFile(
+                                 SavePath,
+                                 File.ReadAllLines(SavePath),
+                                 LguUpgradeBridge.IsBridgedUpgrade,
+                                 message => Plugin.Log?.LogError(message)))
                     {
-                        if (!UpgradeSaveState.TryDecode(
-                                line,
-                                LguUpgradeBridge.IsBridgedUpgrade,
-                                out string saveKey,
-                                out UpgradeSaveState state))
-                        {
-                            continue;
-                        }
+                        string saveKey = entry.Key;
+                        UpgradeSaveState state = entry.Value;
 
-                        // Recorded before NormalizeStateLevels silently clamps the removed tiers.
-                        RecordRemovedTierRefunds(saveKey, state);
+                        // Field Mechanic's retired unique rank becomes its full rank first,
+                        // so a carried-over rank 3 is refunded below like a bought one.
+                        RemovedRankRefunds.CarryOverFieldMechanicUniqueRank(state.Levels, state.UniqueLevels);
+
+                        // Recorded before NormalizeStateLevels drops the removed rows and ranks.
+                        RecordRemovedRankRefunds(saveKey, state);
 
                         Store.SetState(saveKey, state);
                     }
@@ -221,13 +193,13 @@ namespace Y4NGZUpgrades.Upgrades
 
             // ProgressionManager.Load() runs first (Plugin.cs), so every save's token ledger is
             // already in memory and the refund can be paid for all affected saves at once.
-            FlushPendingRemovedTierRefunds();
+            FlushPendingRemovedRankRefunds();
 
-            // #493: Late Game Upgrades installed but not integrated sells the imported rows for
+            // Late Game Upgrades installed but not integrated sells the imported rows for
             // credits this session. Every save's one-time import is re-armed and written now, so
             // the next integrated load merges what was bought (the larger of the token rank and
             // LGU's) instead of driving it away. Token levels are untouched. After the refund
-            // flush, because the write normalizes away removed-tier evidence; a file that did not
+            // flush, because the write normalizes away removed-rank evidence; a file that did not
             // load completely is never rewritten from here.
             if (loaded && !Plugin.LguIntegrationActive
                 && OptionalPluginCapabilities.IsLoaded(OptionalPluginCapabilities.LateGameUpgradesGuid))
@@ -252,62 +224,60 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// Notes every removed sub-tier this save had already bought. Must be called before
-        /// NormalizeStateLevels, which clamps the level and erases the evidence.
+        /// Notes every removed rank this save had already bought. Must be called before
+        /// NormalizeStateLevels, which drops removed rows, clamps cut ranks and drops unique records
+        /// of deleted families, erasing the evidence. The legacy merges run on a copy, so the
+        /// planner sees the same full ranks normalization will, without touching the stored state.
         /// </summary>
-        private static void RecordRemovedTierRefunds(string saveKey, UpgradeSaveState state)
+        private static void RecordRemovedRankRefunds(string saveKey, UpgradeSaveState state)
         {
             if (string.IsNullOrWhiteSpace(saveKey) || state == null)
                 return;
 
-            for (int i = 0; i < RemovedTierRefunds.Length; i++)
-            {
-                RemovedTierRefund refund = RemovedTierRefunds[i];
-                if (!state.Levels.TryGetValue(refund.UpgradeId, out int level)
-                    || level < refund.RemovedTier)
-                {
-                    continue;
-                }
+            var merged = new UpgradeSaveState();
+            foreach (KeyValuePair<string, int> pair in state.Levels)
+                merged.Levels[pair.Key] = pair.Value;
+            ApplyLegacyLevelMerges(merged);
 
-                if (!PendingRemovedTierRefunds.TryGetValue(saveKey, out HashSet<int> pending))
-                {
-                    pending = new HashSet<int>();
-                    PendingRemovedTierRefunds[saveKey] = pending;
-                }
-
-                pending.Add(i);
-            }
-        }
-
-        private static void FlushPendingRemovedTierRefunds(string onlySaveKey = null)
-        {
-            if (PendingRemovedTierRefunds.Count == 0)
+            IReadOnlyList<RemovedRankRefunds.Grant> grants =
+                RemovedRankRefunds.Plan(merged.Levels, state.UniqueLevels);
+            if (grants.Count == 0)
                 return;
 
-            foreach (string saveKey in PendingRemovedTierRefunds.Keys.ToArray())
+            if (!PendingRemovedRankRefunds.TryGetValue(saveKey, out Dictionary<string, RemovedRankRefunds.Grant> pending))
+            {
+                pending = new Dictionary<string, RemovedRankRefunds.Grant>(StringComparer.OrdinalIgnoreCase);
+                PendingRemovedRankRefunds[saveKey] = pending;
+            }
+
+            for (int i = 0; i < grants.Count; i++)
+                pending[grants[i].GrantId] = grants[i];
+        }
+
+        private static void FlushPendingRemovedRankRefunds(string onlySaveKey = null)
+        {
+            if (PendingRemovedRankRefunds.Count == 0)
+                return;
+
+            foreach (string saveKey in PendingRemovedRankRefunds.Keys.ToArray())
             {
                 if (onlySaveKey != null && !string.Equals(saveKey, onlySaveKey, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                HashSet<int> pending = PendingRemovedTierRefunds[saveKey];
-                foreach (int index in pending.ToArray())
+                Dictionary<string, RemovedRankRefunds.Grant> pending = PendingRemovedRankRefunds[saveKey];
+                foreach (RemovedRankRefunds.Grant grant in pending.Values.ToArray())
                 {
-                    RemovedTierRefund refund = RemovedTierRefunds[index];
-                    if (!ProgressionManager.TryApplyLedgeredTokenGrant(
-                            saveKey,
-                            refund.GrantId,
-                            refund.Tokens))
-                    {
+                    // False while this save's token ledger is not loaded; the grant stays pending.
+                    if (!ProgressionManager.TryApplyLedgeredTokenGrant(saveKey, grant.GrantId, grant.Tokens))
                         continue;
-                    }
 
-                    pending.Remove(index);
+                    pending.Remove(grant.GrantId);
                     Plugin.Log?.LogInfo(
-                        $"[Y4NGZUpgrades] {refund.DisplayName} tier {refund.RemovedTier} was removed; save '{saveKey}' drops to level {refund.RemovedTier - 1} and is refunded {refund.Tokens} token(s).");
+                        $"[Y4NGZUpgrades] {grant.DisplayName} {grant.Detail} was removed; save '{saveKey}' is refunded {grant.Tokens} token(s).");
                 }
 
                 if (pending.Count == 0)
-                    PendingRemovedTierRefunds.Remove(saveKey);
+                    PendingRemovedRankRefunds.Remove(saveKey);
             }
         }
 
@@ -331,6 +301,9 @@ namespace Y4NGZUpgrades.Upgrades
         /// <summary>True once a save key resolves and the live state is addressable.</summary>
         internal static bool HasCurrentSave => Store.Current != null;
         internal static string CurrentSaveKey => Store.CurrentKey;
+
+        /// <summary>The manager-owned save state; null until a save identity resolves.</summary>
+        internal static UpgradeSaveState CurrentSaveState => Store.Current;
 
         internal static bool ImportLguLevel(string id, int level)
         {
@@ -359,18 +332,18 @@ namespace Y4NGZUpgrades.Upgrades
             UpgradeSaveState state = Store.Current;
 
             // Both of these are ledgered per save in ProgressionManager, so re-running them on
-            // every save switch is a no-op after the first application.
-            RecordRemovedTierRefunds(Store.CurrentKey, state);
-            FlushPendingRemovedTierRefunds(Store.CurrentKey);
+            // every save switch is a no-op after the first application. The refund is recorded
+            // before NormalizeStateLevels below drops the removed ranks.
+            RecordRemovedRankRefunds(Store.CurrentKey, state);
+            FlushPendingRemovedRankRefunds(Store.CurrentKey);
 
             NormalizeStateLevels(state);
-            TryImportLegacyLevels();
             ProgressionManager.ApplyOverachieverRankBonusBackfill();
 
-            // F-INFRA-3: a save-scope change is an upgrade change for everyone downstream. Without
-            // this a joining client's real tiers never reached the host (it had cached the all-zero
-            // set published while the store was unpointed) and Chameleon, Scavenger, Veteran, Field
-            // Mechanic and Field Operations silently did nothing for every non-host player.
+            // A save-scope change is an upgrade change for everyone downstream. Without this a
+            // joining client's real tiers never reach the host (it keeps the all-zero set published
+            // while the store was unpointed) and Chameleon, Scavenger, Veteran, Field Mechanic and
+            // Field Operations do nothing for every non-host player.
             if (!string.Equals(previousKey, Store.CurrentKey, StringComparison.OrdinalIgnoreCase))
             {
                 LogResolvedSaveScope(Store.CurrentKey);
@@ -381,7 +354,7 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// F-INFRA-7. Joining a friend's lobby moves every store onto the HOST's save, which is by
+        /// Joining a friend's lobby moves every store onto the HOST's save, which is by
         /// design but reads as lost progress. Say which profile is live, once per scope.
         /// </summary>
         private static void LogResolvedSaveScope(string key)
@@ -393,7 +366,7 @@ namespace Y4NGZUpgrades.Upgrades
             }
 
             _loggedSaveScopeKey = key;
-            if (key.StartsWith(HostSaveIdentity.HostKeyPrefix, StringComparison.OrdinalIgnoreCase))
+            if (key.StartsWith(SaveIdentityNames.HostKeyPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 Plugin.Log?.LogInfo(
                     "[Y4NGZUpgrades] Upgrade profile: " + DescribeSaveScope(key)
@@ -405,7 +378,7 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// F-INFRA-7: the resolved profile as one line, for the purchase-menu header. The log
+        /// The resolved profile as one line, for the purchase-menu header. The log
         /// above and the menu must never disagree, so both derive it from the live store key.
         /// </summary>
         internal static string DescribeResolvedSaveScope() => DescribeSaveScope(Store.CurrentKey);
@@ -415,23 +388,11 @@ namespace Y4NGZUpgrades.Upgrades
             if (string.IsNullOrWhiteSpace(key))
                 return "no active save";
 
-            if (key.StartsWith(HostSaveIdentity.HostKeyPrefix, StringComparison.OrdinalIgnoreCase))
-                return "crew save of host " + key.Substring(HostSaveIdentity.HostKeyPrefix.Length);
+            if (key.StartsWith(SaveIdentityNames.HostKeyPrefix, StringComparison.OrdinalIgnoreCase))
+                return "crew save of host " + key.Substring(SaveIdentityNames.HostKeyPrefix.Length);
 
             int separator = key.IndexOf('#');
             return "solo save " + (separator > 0 ? key.Substring(0, separator) : key);
-        }
-
-        internal static void ResetCurrentSave()
-        {
-            if (!SaveKey.TryGetCurrentExistingOrSlot(out string key))
-            {
-                Plugin.Log?.LogInfo("[Y4NGZUpgrades] Upgrade reset skipped; no active save file.");
-                return;
-            }
-
-            DeleteForKeys(new[] { key });
-            Plugin.Log?.LogInfo($"[Y4NGZUpgrades] Reset upgrade levels for save '{key}'.");
         }
 
         internal static IReadOnlyCollection<string> GetKnownSaveKeys()
@@ -442,7 +403,7 @@ namespace Y4NGZUpgrades.Upgrades
         /// <summary>
         /// Clears whole saves. Both ownership records live on the same state object, so a reset
         /// takes the unique-only ranks with the full-native ones and nothing can be re-granted
-        /// from metadata left behind (#435).
+        /// from metadata left behind.
         /// </summary>
         internal static int DeleteForKeys(IEnumerable<string> keys)
         {
@@ -481,7 +442,7 @@ namespace Y4NGZUpgrades.Upgrades
             if (definition == null)
                 return;
 
-            SkillTrees[definition.TreeClass] = definition;
+            SkillTrees[definition.Tree] = definition;
         }
 
         internal static void RegisterSkillTreeNode(Y4NGZSkillTreeNodeDefinition definition)
@@ -505,7 +466,7 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// F-FOREMAN-A-7. Misses are memoized too, so anything that can change a resolution -
+        /// Misses are memoized too, so anything that can change a resolution -
         /// registering a definition or a migration rule - has to drop both caches, otherwise a
         /// late-registered row stays invisible for the rest of the session.
         /// </summary>
@@ -528,44 +489,48 @@ namespace Y4NGZUpgrades.Upgrades
         public static IReadOnlyList<Y4NGZSkillTreeNodeDefinition> GetSkillTreeNodes()
         {
             return SkillTreeNodes.Values
-                .OrderBy(x => SkillTrees.TryGetValue(x.TreeClass, out Y4NGZSkillTreeDefinition tree) ? tree.Order : int.MaxValue)
+                .OrderBy(TreeOrderOf)
                 .ThenBy(x => x.Tier)
-                .ThenBy(x => x.Row)
-                .ThenBy(x => x.Column)
-                .ThenBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.CatalogOrder)
                 .ToList();
         }
 
         /// <summary>
-        /// The class tree's own nodes. Rows the player moved into the flat Augments catalog
-        /// (#435) are not part of any tree: no branch lines, no gates, no investment.
+        /// The tree's own nodes, by tier then catalog order. Rows on the flat UPGRADES page
+        /// are not part of any tree: no branch lines, no gates, no investment.
         /// </summary>
-        public static IReadOnlyList<Y4NGZSkillTreeNodeDefinition> GetSkillTreeNodes(Y4NGZSkillTreeClass treeClass)
+        public static IReadOnlyList<Y4NGZSkillTreeNodeDefinition> GetSkillTreeNodes(UpgradeTree tree)
         {
             return SkillTreeNodes.Values
-                .Where(x => x.TreeClass == treeClass && !x.FlatCatalog)
+                .Where(x => x.Tree == tree && !x.FlatCatalog)
                 .OrderBy(x => x.Tier)
-                .ThenBy(x => x.Row)
-                .ThenBy(x => x.Column)
-                .ThenBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.CatalogOrder)
                 .ToList();
         }
 
         /// <summary>
-        /// The flat Augments catalog, in the same order the trees would have listed these rows.
+        /// The flat UPGRADES page, ordered by each row's Tree setting, tier and catalog order.
         /// Empty unless the catalog registered imported rows flat: the separate-catalog layout,
-        /// or LGU-only mode with Late Game Upgrades installed (#435).
+        /// or LGU-only mode with Late Game Upgrades installed.
         /// </summary>
         public static IReadOnlyList<Y4NGZSkillTreeNodeDefinition> GetFlatCatalogNodes()
         {
             return SkillTreeNodes.Values
                 .Where(x => x.FlatCatalog)
-                .OrderBy(x => SkillTrees.TryGetValue(x.TreeClass, out Y4NGZSkillTreeDefinition tree) ? tree.Order : int.MaxValue)
+                .OrderBy(TreeOrderOf)
                 .ThenBy(x => x.Tier)
-                .ThenBy(x => x.Row)
-                .ThenBy(x => x.Column)
-                .ThenBy(x => x.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.CatalogOrder)
                 .ToList();
+        }
+
+        private static int TreeOrderOf(Y4NGZSkillTreeNodeDefinition node)
+        {
+            if (SkillTrees.TryGetValue(node.Tree, out Y4NGZSkillTreeDefinition tree))
+                return tree.Order;
+
+            // A flat row whose Tree is General sorts after the class trees even when no General
+            // tree is registered.
+            return node.Tree == UpgradeTree.General ? int.MaxValue - 1 : int.MaxValue;
         }
 
         public static Y4NGZSkillTreeNodeDefinition GetSkillTreeNode(string idOrName)
@@ -589,12 +554,13 @@ namespace Y4NGZUpgrades.Upgrades
             return null;
         }
 
-        public static int GetTreeInvestment(Y4NGZSkillTreeClass treeClass)
+        /// <summary>Live levels of the registered tree nodes (not UPGRADES-page rows) in that tree.</summary>
+        public static int GetTreeInvestment(UpgradeTree tree)
         {
             int total = 0;
             foreach (Y4NGZSkillTreeNodeDefinition node in SkillTreeNodes.Values)
             {
-                if (node == null || node.TreeClass != treeClass || node.FlatCatalog)
+                if (node == null || node.Tree != tree || node.FlatCatalog)
                     continue;
 
                 total += Mathf.Max(0, GetLevel(node.UpgradeId));
@@ -603,48 +569,32 @@ namespace Y4NGZUpgrades.Upgrades
             return total;
         }
 
-        public static bool IsGateLocked(Y4NGZSkillTreeNodeDefinition node, int currentLevel)
+        /// <summary>
+        /// The one lock rule: <see cref="UpgradeTreeRules.Evaluate"/> over the node's gate,
+        /// its tree's live investment and its effective requirements. An owned node is never locked.
+        /// </summary>
+        internal static UpgradeLock GetUpgradeLock(Y4NGZSkillTreeNodeDefinition node, int currentLevel)
         {
-            if (node == null || currentLevel > 0 || node.GateRequirement <= 0)
-                return false;
+            if (node == null || currentLevel > 0)
+                return UpgradeLock.None;
 
-            return GetTreeInvestment(node.TreeClass) < node.GateRequirement;
+            // The investment walk only matters when there is a gate to compare it with.
+            int treeRanks = node.GateRequirement > 0 ? GetTreeInvestment(node.Tree) : 0;
+            return UpgradeTreeRules.Evaluate(
+                currentLevel, node.GateRequirement, treeRanks, node.PrerequisiteUpgradeIds, LevelOf);
         }
 
-        public static bool IsPrerequisiteLocked(Y4NGZSkillTreeNodeDefinition node, int currentLevel)
+        /// <summary>
+        /// The name a requirement is listed under: the registered definition's, else its tree node's,
+        /// else the id itself.
+        /// </summary>
+        public static string GetUpgradeDisplayName(string upgradeId)
         {
-            if (node == null || currentLevel > 0 || node.PrerequisiteUpgradeIds == null || node.PrerequisiteUpgradeIds.Count == 0)
-                return false;
+            if (Definitions.TryGetValue(upgradeId, out Y4NGZUpgradeDefinition definition))
+                return definition.Name;
 
-            for (int i = 0; i < node.PrerequisiteUpgradeIds.Count; i++)
-            {
-                if (GetLevel(node.PrerequisiteUpgradeIds[i]) <= 0)
-                    return true;
-            }
-
-            return false;
-        }
-
-        public static string GetPrerequisiteDisplayName(Y4NGZSkillTreeNodeDefinition node)
-        {
-            if (node == null || node.PrerequisiteUpgradeIds == null || node.PrerequisiteUpgradeIds.Count == 0)
-                return string.Empty;
-
-            var names = new List<string>();
-            for (int i = 0; i < node.PrerequisiteUpgradeIds.Count; i++)
-            {
-                string prerequisiteId = node.PrerequisiteUpgradeIds[i];
-                if (Definitions.TryGetValue(prerequisiteId, out Y4NGZUpgradeDefinition definition))
-                {
-                    names.Add(definition.Name);
-                    continue;
-                }
-
-                Y4NGZSkillTreeNodeDefinition skillNode = GetSkillTreeNode(prerequisiteId);
-                names.Add(skillNode != null ? skillNode.DisplayName : prerequisiteId);
-            }
-
-            return string.Join(" + ", names);
+            Y4NGZSkillTreeNodeDefinition skillNode = GetSkillTreeNode(upgradeId);
+            return skillNode != null ? skillNode.DisplayName : upgradeId;
         }
 
         public static Y4NGZUpgradeNode GetUpgradeNode(string idOrName)
@@ -665,7 +615,7 @@ namespace Y4NGZUpgrades.Upgrades
 
         /// <summary>
         /// The live level: what the menu, purchases, gates, prerequisites and tree investment
-        /// read. A row that sells fewer levels than it stores (#441) shows how many of its live
+        /// read. A row that sells fewer levels than it stores shows how many of its live
         /// ranks the stored rank has reached.
         /// </summary>
         public static int GetLevel(string idOrName)
@@ -681,9 +631,9 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// The stored rank effects read. For a row with a live ladder (#441) this is the record's
-        /// own rank clamped to its authored cap, never the live level count, so a stored rank 3
-        /// still hacks turrets while only two levels are sold.
+        /// The stored rank effects read. For a row with a live ladder this is the record's
+        /// own rank clamped to its authored cap, never the live level count, so a stored rank 2
+        /// keeps its battery capability while only one level is sold.
         /// </summary>
         public static int GetExactLevel(string idOrName)
         {
@@ -694,8 +644,8 @@ namespace Y4NGZUpgrades.Upgrades
             {
                 id = ResolveExactId(idOrName);
 
-                // F-FOREMAN-A-7: misses are memoized too (as null). A miss used to re-run NormalizeId
-                // plus a full linear scan on every frame for every dead accessor. The caches are
+                // Misses are memoized too (as null), so a dead accessor never re-runs NormalizeId
+                // plus a full linear scan on every frame. The caches are
                 // dropped by RegisterDefinition/RegisterMigrationRule, which keeps late registration
                 // discoverable without paying for it per call.
                 ExactIdCache[idOrName] = id;
@@ -713,7 +663,7 @@ namespace Y4NGZUpgrades.Upgrades
         /// <summary>
         /// The full-native ranks this save owns, whatever the live policy sells. Always clamped
         /// to the authored catalog row, never to a smaller live variant: a reduced MaxTier is not
-        /// a save migration, and dormant full ranks must come back intact (#435).
+        /// a save migration, and dormant full ranks must come back intact.
         /// </summary>
         internal static int GetFullNativeLevel(string upgradeId)
         {
@@ -747,9 +697,9 @@ namespace Y4NGZUpgrades.Upgrades
         /// <summary>
         /// Exact (non-migrating) id/display-name resolution, or null.
         ///
-        /// F-INFRA-12: an exact display-name match wins over a normalized-id match unless the caller
+        /// An exact display-name match wins over a normalized-id match unless the caller
         /// passed a registered id verbatim. `NormalizeId("Veteran")` is `"veteran"`, which is the
-        /// Overachiever row's stable id, so the id-first order silently returned Overachiever's
+        /// Overachiever row's stable id, so an id-first order would return Overachiever's
         /// level for a lookup by the Veteran row's display name. Ids are lower_snake_case, so an
         /// ordinal comparison against the stored id is what separates "an id" from "a display name".
         /// </summary>
@@ -761,10 +711,11 @@ namespace Y4NGZUpgrades.Upgrades
                 return byId.Id;
             }
 
-            // A catalog stable id passed verbatim resolves only to itself. An unregistered family
-            // id such as "back_muscles" must not fall through to the display-name scan, where it
-            // would match the imported "Back Muscles" row and hand a hidden native effect the LGU
-            // rank (#435). Ordinal: "Veteran" is a display name, "veteran" is an id.
+            // A catalog stable id passed verbatim resolves only to itself, and a removed id to
+            // nothing. "back_muscles" (a removed id) or a hidden family id must not fall through to
+            // the display-name scan, where it would match the imported "Back Muscles" row and hand
+            // the LGU rank to a caller asking for the native perk. Ordinal: "Veteran" is a
+            // display name, "veteran" is an id.
             if (IsCatalogStableId(idOrName))
                 return null;
 
@@ -792,33 +743,60 @@ namespace Y4NGZUpgrades.Upgrades
             return null;
         }
 
-        /// <summary>A catalog stable id passed verbatim (ordinal), as opposed to a display name.</summary>
+        /// <summary>
+        /// A catalog stable id or a removed id passed verbatim (ordinal), as opposed to a display
+        /// name. Removed ids count because several share a normalized name with an imported row
+        /// (back_muscles, protein_powder, better_scanner, quick_hands).
+        /// </summary>
         private static bool IsCatalogStableId(string value)
         {
             return value != null
-                && UpgradeCatalogTable.TryGet(value, out UpgradeCatalogTable.Entry entry)
-                && string.Equals(entry.Id, value, StringComparison.Ordinal);
+                && ((UpgradeCatalogTable.TryGet(value, out UpgradeCatalogTable.Entry entry)
+                     && string.Equals(entry.Id, value, StringComparison.Ordinal))
+                    || Array.IndexOf(RemovedUpgradeIds, value) >= 0);
         }
 
         public static void SetLevel(string idOrName, int level)
         {
+            SetLevelCore(idOrName, level, null, null);
+        }
+
+        /// <summary>
+        /// An auto-grant may only mutate the same save whose LGU ranks earned it. The save switch
+        /// must occur before checking identity because a pending host/save scope can resolve here.
+        /// </summary>
+        internal static bool TrySetLevelForSave(
+            string idOrName, int level, string expectedKey, UpgradeSaveState expectedState)
+        {
+            return expectedState != null && !string.IsNullOrWhiteSpace(expectedKey)
+                && SetLevelCore(idOrName, level, expectedKey, expectedState);
+        }
+
+        private static bool SetLevelCore(
+            string idOrName, int level, string expectedKey, UpgradeSaveState expectedState)
+        {
             string id = ResolveId(idOrName);
             if (id == null || !Definitions.TryGetValue(id, out Y4NGZUpgradeDefinition definition))
-                return;
+                return false;
 
-            // Without a resolvable save key the write would land on state nothing persists. #213.
+            // Without a resolvable save key the write would land on state nothing persists.
             if (!SwitchToCurrentSave())
             {
                 Plugin.Log?.LogWarning(
                     $"[Y4NGZUpgrades] Ignored level change for '{id}': no save is active yet.");
-                return;
+                return false;
             }
+
+            if (expectedState != null
+                && (!ReferenceEquals(Store.Current, expectedState)
+                    || !string.Equals(Store.CurrentKey, expectedKey, StringComparison.OrdinalIgnoreCase)))
+                return false;
 
             UpgradeSaveState state = Store.Current;
             // Reset and debug writes address the record the row actually sells, so clearing a
             // unique-only rank cannot be undone by stale full-native metadata and vice versa.
             Dictionary<string, int> ranks = state.RanksFor(CurrentPolicy.RecordOf(id));
-            // The argument is a live level; a live ladder stores it as that level's own rank (#441).
+            // The argument is a live level; a live ladder stores it as that level's own rank.
             int clamped = Mathf.Clamp(level, 0, definition.MaxTier);
             if (definition.LiveLadder != null)
                 clamped = definition.LiveLadder.StoredRankFor(clamped);
@@ -830,6 +808,7 @@ namespace Y4NGZUpgrades.Upgrades
             Save();
             ApplyOverachieverBackfillFor(id);
             UpgradesChanged?.Invoke();
+            return true;
         }
 
         /// <summary>
@@ -851,25 +830,23 @@ namespace Y4NGZUpgrades.Upgrades
         /// <param name="quotedPrice">
         /// Price the caller displayed to the player. The purchase is refused outright when the live
         /// price no longer agrees, so a menu label and the charge can never diverge. Pass
-        /// <see cref="UpgradePurchaseFlow.NoQuotedPrice"/> for non-interactive callers. #213.
+        /// <see cref="UpgradePurchaseFlow.NoQuotedPrice"/> for non-interactive callers.
         /// </param>
         public static Y4NGZUpgradePurchaseResult Purchase(
             string idOrName,
             int quotedPrice = UpgradePurchaseFlow.NoQuotedPrice)
         {
             Y4NGZUpgradeNode node = GetUpgradeNode(idOrName);
-            if (node == null)
-                return Y4NGZUpgradePurchaseResult.UnknownUpgrade;
-
-            // A family whose identity is still resolving must not sell anything: the rank bought
-            // now would change meaning the moment Late Game Upgrades finishes loading (#435).
-            if (IsFamilyPending(node.Id))
-                return Y4NGZUpgradePurchaseResult.ProviderUnavailable;
-
-            // The save key has to resolve before any token moves; otherwise the tokens are spent
-            // for real while the level lands on state that is never written to disk. #213.
-            if (!SwitchToCurrentSave())
-                return Y4NGZUpgradePurchaseResult.SaveUnavailable;
+            // Unknown upgrade, family still resolving, host settings not here yet,
+            // save key not resolved: UpgradePurchaseGuard keeps that order.
+            Y4NGZUpgradePurchaseResult? refusal = UpgradePurchaseGuard.Refusal(
+                node != null,
+                node?.Id,
+                IsFamilyPending,
+                () => UpgradeTreeSettingsSource.PurchasesWaitingForHost,
+                SwitchToCurrentSave);
+            if (refusal.HasValue)
+                return refusal.Value;
             if (!LguUpgradeBridge.TryCreatePurchase(node.Id, out IUpgradePurchaseEffect effect))
                 return Y4NGZUpgradePurchaseResult.ProviderUnavailable;
 
@@ -877,11 +854,11 @@ namespace Y4NGZUpgrades.Upgrades
             if (level >= node.Definition.MaxTier)
                 return Y4NGZUpgradePurchaseResult.Maxed;
 
-            Y4NGZSkillTreeNodeDefinition skillNode = GetSkillTreeNode(node.Id);
-            if (IsGateLocked(skillNode, level))
+            UpgradeLock locks = GetUpgradeLock(GetSkillTreeNode(node.Id), level);
+            if ((locks & UpgradeLock.Gate) != 0)
                 return Y4NGZUpgradePurchaseResult.GateLocked;
 
-            if (IsPrerequisiteLocked(skillNode, level))
+            if ((locks & UpgradeLock.Requires) != 0)
                 return Y4NGZUpgradePurchaseResult.PrerequisiteLocked;
 
             // The quote belongs to one resolved catalog. If a family changes mode before the
@@ -902,7 +879,14 @@ namespace Y4NGZUpgrades.Upgrades
                 effect,
                 record,
                 () => CurrentPolicy.Generation == generation,
-                node.Definition.LiveLadder);
+                node.Definition.LiveLadder,
+                error =>
+                {
+                    if (LogGate.Once("Y4NGZUpgrades.Purchase.apply:" + node.Id))
+                        Plugin.Log?.LogWarning(
+                            $"[Y4NGZUpgrades.Purchase] Applying '{node.Id}' threw {error.GetType().Name}: {error.Message}; the purchase was refused without charge; check the provider mod that supplies this upgrade.");
+                    Plugin.Log?.LogDebug(error.ToString());
+                });
 
             switch (outcome)
             {
@@ -942,38 +926,13 @@ namespace Y4NGZUpgrades.Upgrades
             if (ResolvedIdCache.TryGetValue(idOrName, out string cached))
                 return cached;
 
-            string normalized = Y4NGZUpgradeDefinition.NormalizeId(idOrName);
-            if (Definitions.ContainsKey(normalized))
-            {
-                ResolvedIdCache[idOrName] = normalized;
-                return normalized;
-            }
-
-            if (MigrationRules.TryGetValue(normalized, out Y4NGZUpgradeMigrationRule rule))
-            {
-                ResolvedIdCache[idOrName] = rule.TargetId;
-                return rule.TargetId;
-            }
-
-            // Same rule as ResolveExactId: a stable id passed verbatim never binds another row
-            // through its display name, registered or not (#435).
-            if (!IsCatalogStableId(idOrName))
-            {
-                foreach (Y4NGZUpgradeDefinition definition in Definitions.Values)
-                {
-                    if (string.Equals(definition.Name, idOrName, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(Y4NGZUpgradeDefinition.NormalizeId(definition.Name), normalized, StringComparison.OrdinalIgnoreCase))
-                    {
-                        ResolvedIdCache[idOrName] = definition.Id;
-                        return definition.Id;
-                    }
-                }
-            }
-
-            // F-FOREMAN-A-7: the fallback is cached too. RegisterDefinition/RegisterMigrationRule
-            // drop the cache, so a late-registered definition is still discoverable.
-            ResolvedIdCache[idOrName] = normalized;
-            return normalized;
+            // The decision order lives in UpgradeIdLookup so the deterministic checks run it.
+            // Every answer is cached, the fallback too. RegisterDefinition and
+            // RegisterMigrationRule drop the cache, so a late-registered definition is still
+            // discoverable.
+            string id = UpgradeIdLookup.Resolve(idOrName, Definitions, MigrationTargetOf, IsStableId);
+            ResolvedIdCache[idOrName] = id;
+            return id;
         }
 
         private static void NormalizeStateLevels(UpgradeSaveState state)
@@ -981,9 +940,7 @@ namespace Y4NGZUpgrades.Upgrades
             if (state == null)
                 return;
 
-            ApplyMigrationRules(state);
-            MergeLevels(state, "physical_conditioning", PhysicalConditioningMergeIds);
-            MergeLevels(state, "light_feet", LightFeetMergeIds);
+            ApplyLegacyLevelMerges(state);
 
             for (int i = 0; i < RemovedUpgradeIds.Length; i++)
             {
@@ -1006,7 +963,7 @@ namespace Y4NGZUpgrades.Upgrades
                 if (!Definitions.TryGetValue(id, out Y4NGZUpgradeDefinition definition))
                 {
                     // A catalog row can be unregistered on purpose: its optional provider is
-                    // absent, or the player switched it off in config (#417). Keep those
+                    // absent, or the player switched it off in config. Keep those
                     // purchased levels dormant in the save so neither uninstalling an
                     // integration nor flipping a switch destroys progress. GetLevel still
                     // returns zero without a live definition, so the hidden upgrade cannot apply.
@@ -1027,7 +984,7 @@ namespace Y4NGZUpgrades.Upgrades
 
                 // Always the authored catalog cap, never the live definition's: a unique-only
                 // variant sells fewer ranks than the row was authored with, and clamping the full
-                // record to it would read a reduced MaxTier as a save migration (#435).
+                // record to it would read a reduced MaxTier as a save migration.
                 int clamped = Mathf.Clamp(state.Levels[id], 0, CatalogCapFor(id, definition));
                 if (clamped <= 0)
                     state.Levels.Remove(id);
@@ -1036,6 +993,17 @@ namespace Y4NGZUpgrades.Upgrades
             }
 
             NormalizeUniqueLevels(state);
+        }
+
+        /// <summary>
+        /// Folds legacy ids into the rows that replaced them. RecordRemovedRankRefunds runs these
+        /// same steps on a copy first, so the refund reads the full ranks normalization sees.
+        /// </summary>
+        private static void ApplyLegacyLevelMerges(UpgradeSaveState state)
+        {
+            ApplyMigrationRules(state);
+            MergeLevels(state, "physical_conditioning", PhysicalConditioningMergeIds);
+            MergeLevels(state, "light_feet", LightFeetMergeIds);
         }
 
         /// <summary>
@@ -1055,7 +1023,9 @@ namespace Y4NGZUpgrades.Upgrades
         /// save's full-native ranks have already earned straight through. Writing it through is
         /// what makes the credit idempotent and independent of any one-time marker: a full rank
         /// bought later still grants its milestone, and a unique rank bought on its own is never
-        /// promoted back into a full-native rank.
+        /// promoted back into a full-native rank. A record whose family no longer exists (Stagger,
+        /// Firm Footing, Field Lighting) is dropped: RemovedRankRefunds already recorded its
+        /// refund from the raw save before normalization.
         /// </summary>
         private static void NormalizeUniqueLevels(UpgradeSaveState state)
         {
@@ -1092,21 +1062,22 @@ namespace Y4NGZUpgrades.Upgrades
             if (state == null || sourceIds == null)
                 return;
 
-            // F-INFRA-5: a row hidden by #417's Enabled switch (or by a missing optional provider)
-            // is never registered, so keying the merge on Definitions alone skipped it entirely -
-            // and the sweep in NormalizeStateLevels then deleted every legacy sub-id, because they
-            // are neither catalog rows nor tree nodes. The catalog table always has the target row.
-            // #417 promises the levels stay in the save and come back when the row is switched on
-            // again. The cap comes from the table first because this is a legacy full-record
-            // repair, measured in authored ranks even when the live definition is a smaller
-            // unique-only variant (#435).
+            // A row hidden by its Enabled switch (or by a missing optional provider) is never
+            // registered, so a merge keyed on Definitions alone would skip it, and the sweep in
+            // NormalizeStateLevels would then delete every legacy sub-id, because they are neither
+            // catalog rows nor tree nodes. The catalog table has every live target row, so the levels
+            // stay in the save and come back when the row is switched on again. The cap comes from
+            // the table first because this is a legacy full-record repair, measured in authored ranks
+            // even when the live definition is a smaller unique-only variant. A removed target
+            // (Sprinter) merges uncapped: its rank only feeds the refund planner, which pays at most
+            // the ranks the row sold, and the removed-id sweep in NormalizeStateLevels then drops it.
             int maxTier;
             if (UpgradeCatalogTable.TryGet(targetId, out UpgradeCatalogTable.Entry catalogEntry))
                 maxTier = catalogEntry.MaxTier;
             else if (Definitions.TryGetValue(targetId, out Y4NGZUpgradeDefinition target))
                 maxTier = target.MaxTier;
             else
-                return;
+                maxTier = int.MaxValue;
 
             int mergedLevel = state.Levels.TryGetValue(targetId, out int existing) ? existing : 0;
             for (int i = 0; i < sourceIds.Length; i++)
@@ -1152,19 +1123,6 @@ namespace Y4NGZUpgrades.Upgrades
                 if (mergedLevel > 0)
                     state.Levels[rule.TargetId] = mergedLevel;
             }
-        }
-
-        private static void TryImportLegacyLevels()
-        {
-            UpgradeSaveState state = Store.Current;
-            if (state == null || state.ImportedLegacyLevels)
-                return;
-
-            // The legacy import is intentionally conservative for now. Once every old
-            // upgrade has a confirmed native equivalent, this seam can read the old
-            // legacy upgrade save payload and map levels into this state.
-            state.ImportedLegacyLevels = true;
-            Save();
         }
 
         private static void WriteStatesToDisk()

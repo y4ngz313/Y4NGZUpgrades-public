@@ -11,8 +11,6 @@ namespace Y4NGZUpgrades
     /// </summary>
     public static class HeldItemStowApi
     {
-        public const int ProtocolVersion = 1;
-
         /// <summary>Stows whatever the player is holding. Returns false when nothing was stowed.</summary>
         public static bool BeginStow(PlayerControllerB player, string reason)
         {
@@ -38,6 +36,24 @@ namespace Y4NGZUpgrades
         /// <param name="safetyTimeoutSeconds">Backstop after which the janitor restores the item.</param>
         /// <param name="disableItemActions">Suppress item input for the local player.</param>
         /// <param name="force">Stow whatever is held instead of consulting the stow predicate.</param>
+        /// <param name="silent">Put the item away and back without its pocket/grab foley — the
+        /// grenade throw (#608). The call that opens the stow decides; a nested token inherits it.</param>
+        public static long BeginStowToken(
+            PlayerControllerB player,
+            string reason,
+            float safetyTimeoutSeconds,
+            bool disableItemActions,
+            bool force,
+            bool silent)
+        {
+            return HeldItemStowService
+                .Begin(player, reason, safetyTimeoutSeconds, disableItemActions, force, silent)
+                .Token;
+        }
+
+        // Kept: older Better Armory builds bind this overload by its exact five-argument signature (#608).
+        /// <summary>Audible
+        /// <see cref="BeginStowToken(PlayerControllerB, string, float, bool, bool, bool)"/>.</summary>
         public static long BeginStowToken(
             PlayerControllerB player,
             string reason,
@@ -45,12 +61,13 @@ namespace Y4NGZUpgrades
             bool disableItemActions,
             bool force)
         {
-            return HeldItemStowService
-                .Begin(player, reason, safetyTimeoutSeconds, disableItemActions, force)
-                .Token;
+            return BeginStowToken(
+                player, reason, safetyTimeoutSeconds, disableItemActions, force, silent: false);
         }
 
-        /// <summary>Whether a token from <see cref="BeginStowToken"/> still holds the stow open.</summary>
+        /// <summary>Whether a token from
+        /// <see cref="BeginStowToken(PlayerControllerB, string, float, bool, bool, bool)"/> still
+        /// holds the stow open.</summary>
         public static bool IsStowTokenLive(PlayerControllerB player, long token)
         {
             return HeldItemStowService.IsTokenLive(player, token);

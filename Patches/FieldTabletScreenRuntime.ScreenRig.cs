@@ -8,15 +8,43 @@ using UnityEngine.InputSystem;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
 using Y4NGZUpgrades.Upgrades;
+using static Y4NGZUpgrades.Patches.TerminalUiKit;
 
 namespace Y4NGZUpgrades.Patches
 {
     internal static partial class FieldTabletScreenRuntime
     {
+        // #806: Interactions 1.0.6+ gives the local player a visual-only copy of the tablet prop on
+        // the body's hand.L. Per camera, it draws the copy instead of the first-person prop for cameras
+        // other than the local player's own gameplay camera that render the local body (for example the
+        // Courier Drone pilot camera, a separate camera). The gameplay camera never draws the copy, also
+        // under First-Person View or the debug third-person camera. Its screen needs its own quad pair;
+        // Interactions owns the visibility of every renderer under both props.
+        internal const string BodyPropInstanceName = "Y4NGZ_Y4NGZ_FPSTabletProp_BodyInstance";
+
+        private static GameObject _bodyScreenQuad;
+        private static GameObject _bodyScreenQuadBack;
+        // Instance id of the first-person prop the body copy was last looked up for (0 = none), so a
+        // missing copy costs one hierarchy walk per prop instance instead of one per frame.
+        private static int _bodyScreenLookupPropId;
+
         private static void EnsureScreenOverlay(PlayerControllerB player)
         {
+            // #806 (S6b): the screen is the bundle's prefab. Without the bundle (logged once by
+            // FieldTabletUiBundle, also when it lost the prefab after the screen was built) no screen
+            // exists and the tablet keeps only its sounds.
+            if (!Gui.FieldTabletUiBundle.TryEnsureLoaded(out _))
+            {
+                DropScreenWithoutBundle();
+                BindAudioOnly(player);
+                return;
+            }
+            if (ScreenInstanceLost())
+                DestroyScreenRig();
+
             if (_screenQuad != null && _screenCanvasRoot != null)
             {
+                EnsureBodyScreenQuads(player, _screenQuad.transform.parent);
                 ApplyScreenQuadRect();
                 SetActiveIfChanged(_calibrationRoot, Plugin.GetTabletScreenCalibration());
                 FieldTabletAudio.BindTo(_screenQuad.transform, player != null ? player.itemAudio : null);
@@ -51,6 +79,7 @@ namespace Y4NGZUpgrades.Patches
                 _screenQuadBack = CreateScreenQuad(prop, "Y4NGZ_FieldTablet_ScreenOverlayBack",
                     new Vector3(offset.x, offset.y, depth), Quaternion.Euler(0f, 180f, 0f));
                 _measuredScreenLocalDepth = depth;
+                EnsureBodyScreenQuads(player, prop);
                 _appliedScreenRect = InvalidScreenRect;
                 ApplyScreenQuadRect();
                 SetActiveIfChanged(_calibrationRoot, Plugin.GetTabletScreenCalibration());
@@ -90,9 +119,10 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// Pushes the configured aperture rect onto both screen quads. Runs every frame while the
-        /// tablet is deployed but only touches transforms when a value actually changed, so the
-        /// rect can be nudged live during calibration without a rebuild.
+        /// Pushes the configured aperture rect onto both screen quads of the first-person prop and,
+        /// when Interactions made one, of the body copy. Runs every frame while the tablet is deployed
+        /// but only touches transforms when a value actually changed, so the rect can be nudged live
+        /// during calibration without a rebuild.
         /// </summary>
         private static void ApplyScreenQuadRect()
         {
@@ -107,13 +137,8 @@ namespace Y4NGZUpgrades.Patches
 
             _appliedScreenRect = rect;
             Vector3 scale = new Vector3(size.x, size.y, 1f);
-            _screenQuad.transform.localPosition = new Vector3(offset.x, offset.y, -_measuredScreenLocalDepth);
-            _screenQuad.transform.localScale = scale;
-            if (_screenQuadBack != null)
-            {
-                _screenQuadBack.transform.localPosition = new Vector3(offset.x, offset.y, _measuredScreenLocalDepth);
-                _screenQuadBack.transform.localScale = scale;
-            }
+            PlaceScreenQuadPair(_screenQuad, _screenQuadBack, offset, scale);
+            PlaceScreenQuadPair(_bodyScreenQuad, _bodyScreenQuadBack, offset, scale);
 
             // The on-screen footprint just moved, so the render-texture bucket has to be re-measured.
             _screenRtMeasured = false;
@@ -121,6 +146,81 @@ namespace Y4NGZUpgrades.Patches
             _screenLayoutDirty = true;
             RefreshCalibrationReadout(offset, size);
             Plugin.Log?.LogInfo($"[Field Tablet] screen aperture rect offset=({offset.x:0.0000}, {offset.y:0.0000}) size=({size.x:0.0000} x {size.y:0.0000}) depth={_measuredScreenLocalDepth:0.0000}");
+        }
+
+        // Both pairs sit at the same prop-local pose: the body copy is the same prefab at the same
+        // local scale, so the first-person measured depth fits it too.
+        private static void PlaceScreenQuadPair(GameObject front, GameObject back, Vector2 offset, Vector3 scale)
+        {
+            if (front != null)
+            {
+                front.transform.localPosition = new Vector3(offset.x, offset.y, -_measuredScreenLocalDepth);
+                front.transform.localScale = scale;
+            }
+            if (back != null)
+            {
+                back.transform.localPosition = new Vector3(offset.x, offset.y, _measuredScreenLocalDepth);
+                back.transform.localScale = scale;
+            }
+        }
+
+        /// <summary>
+        /// Gives the body copy of the tablet prop the first-person prop's screen quad pair (same
+        /// local pose, same shared material). The copy is looked up once per first-person prop
+        /// instance, and once more when a pair made here died with its copy while that prop lives,
+        /// so a missing copy never costs a per-frame hierarchy walk. Audio binding and
+        /// render-texture sizing stay on the first-person quad.
+        /// </summary>
+        private static void EnsureBodyScreenQuads(PlayerControllerB player, Transform prop)
+        {
+            if (_bodyScreenQuad != null || prop == null)
+                return;
+
+            // A reference that is set but compares Unity-null is a pair destroyed with its copy.
+            bool bodyCopyLost = !ReferenceEquals(_bodyScreenQuad, null);
+            if (bodyCopyLost)
+            {
+                DestroyObject(_bodyScreenQuadBack);
+                _bodyScreenQuad = null;
+                _bodyScreenQuadBack = null;
+            }
+
+            int propId = prop.GetInstanceID();
+            if (propId == _bodyScreenLookupPropId && !bodyCopyLost)
+                return;
+            _bodyScreenLookupPropId = propId;
+
+            Transform bodyProp = FindBodyTabletProp(player);
+            // FindTabletProp's name fallback already put the first-person pair on the copy itself.
+            if (bodyProp == prop)
+                return;
+            if (bodyProp == null)
+            {
+                if (!bodyCopyLost)
+                    Plugin.Log?.LogInfo("[Field Tablet] body-side tablet prop not found (Y4NGZInteractions older than 1.0.6, or the copy was skipped: see its live_body.prop_body_copy log); only the first-person tablet has a screen.");
+                return;
+            }
+
+            // Same pose formula as the first-person pair; when the aperture rect changed since it
+            // was last applied, the ApplyScreenQuadRect call that follows moves both pairs.
+            Vector2 offset = ResolveScreenLocalOffset();
+            _bodyScreenQuad = CreateScreenQuad(bodyProp, "Y4NGZ_FieldTablet_BodyScreenOverlay",
+                new Vector3(offset.x, offset.y, -_measuredScreenLocalDepth), Quaternion.identity);
+            _bodyScreenQuadBack = CreateScreenQuad(bodyProp, "Y4NGZ_FieldTablet_BodyScreenOverlayBack",
+                new Vector3(offset.x, offset.y, _measuredScreenLocalDepth), Quaternion.Euler(0f, 180f, 0f));
+        }
+
+        /// <summary>
+        /// Destroys the body copy's screen quad pair with the screen session. It has usually died
+        /// already with its copy when the interaction stopped; DestroyObject skips Unity-null.
+        /// </summary>
+        private static void DestroyBodyScreenQuads()
+        {
+            DestroyObject(_bodyScreenQuad);
+            DestroyObject(_bodyScreenQuadBack);
+            _bodyScreenQuad = null;
+            _bodyScreenQuadBack = null;
+            _bodyScreenLookupPropId = 0;
         }
 
         /// <summary>
@@ -228,6 +328,16 @@ namespace Y4NGZUpgrades.Patches
             return FindChildByName(player.transform, "Y4NGZ_FPSTabletProp");
         }
 
+        // Interactions parents the copy under the body animator's attach bone, as for remote players.
+        private static Transform FindBodyTabletProp(PlayerControllerB player)
+        {
+            if (player == null)
+                return null;
+
+            Transform root = player.playerBodyAnimator != null ? player.playerBodyAnimator.transform : player.transform;
+            return FindChildByName(root, BodyPropInstanceName);
+        }
+
         private static Transform FindChildByName(Transform root, string namePart)
         {
             if (root == null || string.IsNullOrWhiteSpace(namePart))
@@ -303,25 +413,7 @@ namespace Y4NGZUpgrades.Patches
             RectTransform root = _screenCanvasRoot.GetComponent<RectTransform>();
             root.sizeDelta = new Vector2(FieldTabletLayout.ScreenWidth, FieldTabletLayout.ScreenHeight);
 
-            Image bg = CreateImage("ScreenBackground", root, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero, ScreenPanel);
-            bg.transform.SetAsFirstSibling();
-            _bootGroup = CreateGroup("Boot", root);
-            _scanGroup = CreateGroup("Scan", root);
-            _radarGroup = CreateGroup("Radar", root);
-            _droneGroup = CreateGroup("Drone", root);
-            _commandGroup = CreateGroup("Command", root);
-            _hackGroup = CreateGroup("Hack", root);
-            _mainframeGroup = CreateGroup("Mainframe", root);
-            _tabBarGroup = CreateGroup("TabBar", root);
-            BuildBootUi(_bootGroup.transform);
-            BuildScanUi(_scanGroup.transform);
-            BuildRadarUi(_radarGroup.transform);
-            BuildDroneUi(_droneGroup.transform);
-            BuildCommandUi(_commandGroup.transform);
-            BuildHackUi(_hackGroup.transform);
-            BuildMainframeUi(_mainframeGroup.transform);
-            BuildTabBar(_tabBarGroup.transform);
-            BuildCrtOverlay(root);
+            BuildScreenView(root);
             BuildCalibrationOverlay(root);
             SetLayerRecursive(_screenRigRoot, ScreenRenderLayer);
             _screenLayoutDirty = true;

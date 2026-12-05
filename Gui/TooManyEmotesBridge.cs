@@ -14,12 +14,11 @@ namespace Y4NGZUpgrades.Gui
         internal int rarity;
         internal string rarityName;
         internal Color rarityColor;
-        internal object icon;
     }
 
     /// <summary>
-    /// Reflected soft-dependency boundary shared by the purchase menu and
-    /// optional reward systems. TooManyEmotes remains entirely optional.
+    /// Reflected soft-dependency boundary used by the purchase menu.
+    /// TooManyEmotes remains entirely optional.
     /// </summary>
     internal static class TooManyEmotesBridge
     {
@@ -32,15 +31,9 @@ namespace Y4NGZUpgrades.Gui
         };
 
         private static readonly Dictionary<int, Color> TierColors = new Dictionary<int, Color>();
-        private static readonly string[] IconMemberNames =
-        {
-            "icon", "Icon", "iconSprite", "IconSprite", "emoteIcon", "EmoteIcon",
-            "iconTexture", "IconTexture",
-        };
 
         private static bool resolved;
         private static bool available;
-        private static bool unavailableWarningLogged;
         private static FieldInfo allUnlockableEmotes;
         private static FieldInfo emoteName;
         private static FieldInfo displayName;
@@ -58,7 +51,6 @@ namespace Y4NGZUpgrades.Gui
             get
             {
                 EnsureResolved();
-                if (!available) MarkUnavailable();
                 return available;
             }
         }
@@ -80,7 +72,7 @@ namespace Y4NGZUpgrades.Gui
                 }
                 if (assembly == null)
                 {
-                    MarkUnavailable();
+                    Plugin.CustomLogger?.LogInfo("[Y4NGZUpgrades.Emotes] TooManyEmotes is not loaded; emotes are disabled.");
                     return;
                 }
 
@@ -89,7 +81,8 @@ namespace Y4NGZUpgrades.Gui
                 Type unlockable = assembly.GetType("TooManyEmotes.UnlockableEmote");
                 if (emotesManager == null || sessionManager == null || unlockable == null)
                 {
-                    MarkUnavailable();
+                    LogUnavailable("TooManyEmotes has no type "
+                        + (emotesManager == null ? "EmotesManager" : sessionManager == null ? "SessionManager" : "UnlockableEmote"));
                     return;
                 }
 
@@ -127,11 +120,16 @@ namespace Y4NGZUpgrades.Gui
                     && isEmoteUnlocked != null
                     && unlockEmoteLocal != null;
                 if (!available)
-                    MarkUnavailable();
+                    LogUnavailable("TooManyEmotes has no "
+                        + (allUnlockableEmotes == null ? "EmotesManager.allUnlockableEmotes"
+                            : emoteName == null ? "UnlockableEmote.emoteName"
+                            : isEmoteUnlocked == null ? "SessionManager.IsEmoteUnlocked(UnlockableEmote, ...)"
+                            : "SessionManager.UnlockEmoteLocal(UnlockableEmote, ...)"));
             }
-            catch
+            catch (Exception ex)
             {
-                MarkUnavailable();
+                LogUnavailable("TooManyEmotes could not be inspected (" + Y4NGZUpgrades.UITheme.OptionalHudSurfaces.Describe(ex) + ")");
+                Plugin.CustomLogger?.LogDebug(ex.ToString());
             }
         }
 
@@ -170,30 +168,17 @@ namespace Y4NGZUpgrades.Gui
                             rarity = tier,
                             rarityName = tierName,
                             rarityColor = ResolveTierColor(emote, tier),
-                            icon = ReadOptionalIcon(emote),
                         });
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                MarkUnavailable();
+                available = false;
+                Failed("allUnlockableEmotes read", "emotes are disabled", ex);
                 return null;
             }
             return result;
-        }
-
-        internal static TooManyEmotesEntry FindPurchasableEmote(string stableId)
-        {
-            if (string.IsNullOrWhiteSpace(stableId)) return null;
-            List<TooManyEmotesEntry> emotes = GetAllPurchasableEmotes();
-            if (emotes == null) return null;
-            for (int i = 0; i < emotes.Count; i++)
-            {
-                if (string.Equals(emotes[i].emoteName, stableId, StringComparison.OrdinalIgnoreCase))
-                    return emotes[i];
-            }
-            return null;
         }
 
         internal static bool IsEmoteUnlocked(object emote)
@@ -204,16 +189,12 @@ namespace Y4NGZUpgrades.Gui
             {
                 return (bool)isEmoteUnlocked.Invoke(null, new[] { emote, "" });
             }
-            catch
+            catch (Exception ex)
             {
-                MarkUnavailable();
+                available = false;
+                Failed("SessionManager.IsEmoteUnlocked", "emotes are disabled", ex);
                 return false;
             }
-        }
-
-        internal static bool IsEmoteUnlocked(string stableId)
-        {
-            return IsEmoteUnlocked(FindPurchasableEmote(stableId)?.obj);
         }
 
         internal static string GetEmoteName(object emote)
@@ -221,7 +202,11 @@ namespace Y4NGZUpgrades.Gui
             EnsureResolved();
             if (!available || emote == null) return string.Empty;
             try { return emoteName.GetValue(emote) as string ?? string.Empty; }
-            catch { return string.Empty; }
+            catch (Exception ex)
+            {
+                Failed("UnlockableEmote.emoteName read", "that emote shows no name", ex);
+                return string.Empty;
+            }
         }
 
         internal static bool TryUnlockEmoteLocal(object emote)
@@ -233,16 +218,12 @@ namespace Y4NGZUpgrades.Gui
                 unlockEmoteLocal.Invoke(null, new[] { emote, (object)true, "" });
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
-                MarkUnavailable();
+                available = false;
+                Failed("SessionManager.UnlockEmoteLocal", "emotes are disabled", ex);
                 return false;
             }
-        }
-
-        internal static bool TryUnlockEmoteLocal(string stableId)
-        {
-            return TryUnlockEmoteLocal(FindPurchasableEmote(stableId)?.obj);
         }
 
         internal static Color GetTierColorForRarity(int tier)
@@ -277,9 +258,10 @@ namespace Y4NGZUpgrades.Gui
                     found = true;
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 found = false;
+                Failed("tier colour read", "emote tiers use the built-in colours", ex);
             }
             if (!found && tier >= 0 && tier < FallbackTierColors.Length)
                 resolvedColor = FallbackTierColors[tier];
@@ -287,33 +269,20 @@ namespace Y4NGZUpgrades.Gui
             return resolvedColor;
         }
 
-        private static object ReadOptionalIcon(object emote)
+        private static void LogUnavailable(string what)
         {
-            if (emote == null) return null;
-            const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-            Type type = emote.GetType();
-            for (int i = 0; i < IconMemberNames.Length; i++)
-            {
-                try
-                {
-                    object value = type.GetField(IconMemberNames[i], Flags)?.GetValue(emote)
-                        ?? type.GetProperty(IconMemberNames[i], Flags)?.GetValue(emote, null);
-                    if (value is Sprite || value is Texture)
-                        return value;
-                }
-                catch { }
-            }
-            return null;
+            Plugin.CustomLogger?.LogWarning("[Y4NGZUpgrades.Emotes] " + what + "; emotes are disabled; check the TooManyEmotes version.");
         }
 
-        private static void MarkUnavailable()
+        // One Warning per call per session; the exception text goes to a separate Debug line.
+        private static void Failed(string call, string effect, Exception ex)
         {
-            available = false;
-            if (unavailableWarningLogged) return;
-            if (Plugin.CustomLogger == null) return;
-            unavailableWarningLogged = true;
-            Plugin.CustomLogger?.LogWarning(
-                "[Y4NGZ] TooManyEmotes optional integration unavailable; emotes are disabled.");
+            if (!LogGate.Once("Y4NGZUpgrades.TooManyEmotes." + call, LogScope.Session))
+                return;
+
+            Plugin.CustomLogger?.LogWarning("[Y4NGZUpgrades.Emotes] TooManyEmotes " + call + " failed ("
+                + Y4NGZUpgrades.UITheme.OptionalHudSurfaces.Describe(ex) + "); " + effect + "; check the TooManyEmotes version.");
+            Plugin.CustomLogger?.LogDebug(ex.ToString());
         }
     }
 }

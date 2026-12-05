@@ -14,8 +14,9 @@ namespace Y4NGZUpgrades
     /// Keys mirror <c>Y4NGZCompany.Contracts._Shared.PerformanceReportXpAmounts.LineKeys</c>:
     /// a sub-objective line is <c>subobjective.</c> plus the lower-cased kind name, and the
     /// Payload pilot line has its own key. The two crew-wide outcomes reach no line - the
-    /// report's DIRECTIVE cell already states them - and neither does the unnamed bucket the
-    /// public <c>ProgressionApi.AwardContractXp</c> surface pays into.
+    /// report's DIRECTIVE cell already states them - and neither do Contracted's contract reward
+    /// XP nor the unnamed bucket the public <c>ProgressionApi.AwardContractXp</c> surface pays
+    /// into.
     /// </summary>
     public static class ProgressionReportLineKeys
     {
@@ -71,6 +72,7 @@ namespace Y4NGZUpgrades
             {
                 case "ContractCompleted":
                 case "ContractFailed":
+                case "ContractRewardXp":
                     return null;
                 case "PayloadPilotSeconds":
                     return PayloadPilotLineKey;
@@ -136,7 +138,9 @@ namespace Y4NGZUpgrades
 
         /// <summary>
         /// #456: the report's title bar already names the contract, so the outcome line states
-        /// only what it is. Anything that is not a crew-wide outcome is the unreported tail.
+        /// only what it is. Anything that is not a crew-wide outcome is the unclassified contract
+        /// work (#671: <c>Extra contract work</c>, since an <c>Other ...</c> label reads like the
+        /// banned remainder row).
         /// </summary>
         public static string OutcomeLabel(string kind)
         {
@@ -144,7 +148,7 @@ namespace Y4NGZUpgrades
                 kind = kind.Substring(CrewWidePrefix.Length);
             return kind == "ContractCompleted" || kind == "ContractFailed"
                 ? "Contract bonus"
-                : "Other contract work";
+                : "Extra contract work";
         }
 
         public static int Sum(IReadOnlyList<KeyValuePair<string, int>> lines)

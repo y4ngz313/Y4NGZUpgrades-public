@@ -14,9 +14,10 @@ namespace Y4NGZUpgrades
     /// <list type="bullet">
     /// <item><see cref="StoresRepointed"/> — the live save identity changed; re-read from the new
     /// key before anything else writes.</item>
-    /// <item><see cref="SaveKeyDeleted"/> — a managed save identity was removed; drop the matching
-    /// sidecar. Raised once per key AND once per bare slot name, matching what this plugin's own
-    /// sidecars do.</item>
+    /// <item><see cref="SaveKeyDeleted"/> — a managed save identity was removed, or a joined host's
+    /// crew was fired (raised with that host's <c>HOST#&lt;guid&gt;</c> key); drop the matching
+    /// sidecar. Raised once per key AND once per bare slot name of a managed save, matching what
+    /// this plugin's own sidecars do.</item>
     /// </list>
     ///
     /// Better Armory's ammo reserve is the first consumer; it kept the

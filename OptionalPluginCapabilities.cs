@@ -1,3 +1,5 @@
+using System;
+using BepInEx;
 using BepInEx.Bootstrap;
 
 namespace Y4NGZUpgrades
@@ -22,18 +24,21 @@ namespace Y4NGZUpgrades
         internal const string CoronerGuid = "com.elitemastereric.coroner";
         internal const string BetterExpGuid = "Swaggies.BetterEXP";
         internal const string LateGameUpgradesGuid = "com.malco.lethalcompany.moreshipupgrades";
+        internal const string EladsHudGuid = "me.eladnlg.customhud";
+        internal const string MonitorTakeoverGuid = "com.y4ngz.company.monitortakeover";
 
         internal static bool Contracted => IsLoaded(ContractedGuid);
         internal static bool Y4NGZUi => IsLoaded(Y4NGZUiGuid);
         internal static bool ShipSystems => IsLoaded(ShipSystemsGuid);
         internal static bool LethalCctv => IsLoaded(LethalCctvGuid);
+        internal static bool MonitorTakeover => IsLoaded(MonitorTakeoverGuid);
         internal static bool BetterArmory => IsLoaded(BetterArmoryGuid);
         internal static bool HotbarPlus => IsLoaded(HotbarPlusGuid);
 
         /// <summary>
         /// Set once when the native inventory turned out to be unusable for a reason plugin presence
         /// cannot see - the v81 slot-switch IL contract failing during patching (F-ENF-1). Plugin
-        /// presence alone said the provider was available, so Deeper Pockets stayed purchasable
+        /// presence alone said the provider was available, so Tool Belt stayed purchasable
         /// while it could never grant a slot.
         /// </summary>
         private static bool _nativeInventorySuppressed;
@@ -47,7 +52,7 @@ namespace Y4NGZUpgrades
 
             _nativeInventorySuppressed = true;
             Plugin.Log?.LogWarning(
-                "[Y4NGZUpgrades] Deeper Pockets is being removed from the catalog: "
+                "[Y4NGZUpgrades] Tool Belt is being removed from the catalog: "
                 + (string.IsNullOrWhiteSpace(reason) ? "native inventory expansion is unavailable" : reason)
                 + ". Levels already bought stay dormant in the save and return when the contract "
                 + "validates again.");
@@ -108,10 +113,31 @@ namespace Y4NGZUpgrades
                 return Chainloader.PluginInfos != null
                        && Chainloader.PluginInfos.ContainsKey(pluginGuid);
             }
-            catch
+            catch (Exception ex)
             {
+                if (LogGate.Once("Y4NGZUpgrades.Capabilities.pluginTable", LogScope.Session))
+                {
+                    Plugin.Log?.LogError(
+                        $"[Y4NGZUpgrades.Capabilities] Reading BepInEx's plugin table failed while checking '{pluginGuid}': "
+                        + $"{ex.GetType().Name}: {ex.Message}; every optional mod reads as not installed; check the BepInEx log for a loader error.");
+                    Plugin.Log?.LogDebug("[Y4NGZUpgrades.Capabilities] Plugin table read exception: " + ex);
+                }
+
                 return false;
             }
+        }
+
+        /// <summary>
+        /// "Name Version" of a loaded plugin, from BepInEx's plugin table, for a log line that names
+        /// it; <paramref name="fallbackName"/> when the table has no entry for <paramref name="pluginGuid"/>.
+        /// </summary>
+        internal static string PluginLabel(string pluginGuid, string fallbackName)
+        {
+            return Chainloader.PluginInfos != null
+                   && Chainloader.PluginInfos.TryGetValue(pluginGuid, out PluginInfo info)
+                   && info?.Metadata != null
+                ? info.Metadata.Name + " " + info.Metadata.Version
+                : fallbackName;
         }
     }
 }

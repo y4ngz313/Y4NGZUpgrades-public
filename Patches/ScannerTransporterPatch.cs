@@ -9,9 +9,6 @@ namespace Y4NGZUpgrades.Patches
     [HarmonyPatch]
     internal static class ScannerTransporterPatch
     {
-        private const float MinCarryWeight = 1f;
-        private const float MaxCarryWeight = 10f;
-
         internal sealed class SlotSwitchScope : IDisposable
         {
             private PlayerControllerB _player;
@@ -31,59 +28,6 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        [HarmonyPatch(typeof(HUDManager), "MeetsScanNodeRequirements")]
-        [HarmonyPrefix]
-        private static void BetterScannerRangePrefix(ScanNodeProperties node, out int __state)
-        {
-            __state = 0;
-            if (node == null) return;
-
-            if (node.maxRange <= 0) return;
-
-            // #435: gate on the multiplier, never on the rank. In LGU-preferred mode Field Optics
-            // keeps only the lamp and this multiplier is neutral, so the patch must not touch
-            // maxRange at all - the Mathf.Max floor below would otherwise still move a node whose
-            // maxRange sits at or below minRange.
-            float multiplier = FieldOpticsUpgrade.GetRangeMultiplier();
-            if (multiplier <= 1f) return;
-
-            __state = node.maxRange;
-            node.maxRange = Mathf.Max(node.minRange + 1,
-                Mathf.CeilToInt(node.maxRange * multiplier));
-        }
-
-        [HarmonyPatch(typeof(HUDManager), "MeetsScanNodeRequirements")]
-        [HarmonyPostfix]
-        private static void BetterScannerRangePostfix(ScanNodeProperties node, int __state)
-        {
-            if (node == null || __state <= 0) return;
-            node.maxRange = __state;
-        }
-
-        [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
-        [HarmonyPostfix]
-        private static void ApplyTransporterCarryWeight(PlayerControllerB __instance)
-        {
-            if (!IsLocalPlayer(__instance)) return;
-
-            // F-ENF-8: at tier 0 the multiplier is 1.0, so this postfix used to own carryWeight for
-            // every player whether or not they bought Transporter - recomputing and reassigning it
-            // every frame, which silently stomps any other weight-affecting mod's modifier for no
-            // gain of our own. Own the field only while we are actually changing it.
-            int tier = TransporterUpgrade.GetTier();
-            if (tier <= 0) return;
-
-            float penalty = GetCarriedItemWeightPenalty(__instance);
-            float multiplier = TransporterUpgrade.GetCarryWeightMultiplier();
-            float targetCarryWeight = Mathf.Clamp(MinCarryWeight + penalty * multiplier, MinCarryWeight, MaxCarryWeight);
-
-            if (Mathf.Abs(__instance.carryWeight - targetCarryWeight) <= 0.005f)
-                return;
-
-            __instance.carryWeight = targetCarryWeight;
-            StartOfRound.Instance?.SendChangedWeightEvent();
-        }
-
         [HarmonyPatch(typeof(PlayerControllerB), "FirstEmptyItemSlot")]
         [HarmonyPostfix]
         private static void LimitTwoHandedInventory(
@@ -96,7 +40,7 @@ namespace Y4NGZUpgrades.Patches
             // scroll-RPC IL contract validated, which is what NativeSlotsEnabled reports.
             if (!ExtraSlotManager.NativeSlotsEnabled) return;
             if (__result == -1) return;
-            if (!IsLocalPlayer(__instance)) return;
+            if (!LocalPlayerCheck.IsLocal(__instance)) return;
             if (attemptingGrab == null || attemptingGrab.itemProperties == null) return;
             if (!attemptingGrab.itemProperties.twoHanded) return;
 
@@ -114,22 +58,55 @@ namespace Y4NGZUpgrades.Patches
             out SlotSwitchScope __state)
         {
             __state = null;
-            if (!CanRelaxTwoHandedHandsFull(__instance)) return;
-            if (CountTwoHandedItems(__instance) >= 2) return;
-            // F-ENF-10: only a second TWO-HANDED item earns the relaxation.
-            if (!GrabTargetIsTwoHanded(__instance)) return;
+            // F-ENF-10: only a second TWO-HANDED item earns the Tool Belt relaxation.
+            // #701: Pallbearer (holding a body) instead relaxes for a ONE-handed item; the
+            // LimitTwoHandedInventory cap still prevents any third hand.
+            bool deeperPockets = CanRelaxTwoHandedHandsFull(__instance) && CountTwoHandedItems(__instance) < 2;
+            bool pallbearer = PallbearerPatch.CanCarryBodyOneHanded(__instance);
+            if (!deeperPockets && !pallbearer) return;
+
+            GrabbableObject target = GetGrabTarget(__instance);
+            if (target == null || target.itemProperties == null) return;
+
+            bool targetTwoHanded = target.itemProperties.twoHanded;
+            if (!((deeperPockets && targetTwoHanded)
+                || PallbearerPatch.AllowsGrabWhileCarryingBody(pallbearer, targetTwoHanded)))
+                return;
 
             __state = new SlotSwitchScope(__instance);
         }
+
+        // #701 / PlayerControllerB.cs:2438: the GrabObject coroutine runs `twoHanded = false` when the
+        // server rejects the grab, after the finalizer below already restored the flags. The player
+        // is remembered here and re-synced once the grab animation ends (also closes the same
+        // latent gap on the Tool Belt L3 path).
+        private static PlayerControllerB _pendingRelaxedGrab;
 
         [HarmonyPatch(typeof(PlayerControllerB), "BeginGrabObject")]
         [HarmonyFinalizer]
         private static Exception AllowSecondTwoHandedGrabFinalizer(
             Exception __exception,
+            PlayerControllerB __instance,
             SlotSwitchScope __state)
         {
             __state?.Dispose();
+            // Vanilla sets isGrabbingObjectAnimation only when the grab actually starts.
+            if (__state != null && __instance != null && __instance.isGrabbingObjectAnimation)
+                _pendingRelaxedGrab = __instance;
             return __exception;
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
+        [HarmonyPostfix]
+        private static void ResyncTwoHandedAfterRelaxedGrab(PlayerControllerB __instance)
+        {
+            if (ReferenceEquals(_pendingRelaxedGrab, null)
+                || !ReferenceEquals(__instance, _pendingRelaxedGrab)
+                || __instance.isGrabbingObjectAnimation)
+                return;
+
+            _pendingRelaxedGrab = null;
+            SyncTwoHandedFlagsToHeldItem(__instance);
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "ScrollMouse_performed")]
@@ -172,12 +149,18 @@ namespace Y4NGZUpgrades.Patches
 
         internal static SlotSwitchScope BeginSlotSwitchScope(PlayerControllerB player)
         {
-            return CanRelaxTwoHandedHandsFull(player) ? new SlotSwitchScope(player) : null;
+            return CanRelaxTwoHandedHandsFull(player) || PallbearerPatch.CanCarryBodyOneHanded(player)
+                ? new SlotSwitchScope(player)
+                : null;
         }
+
+        /// <summary>Slot switching stays allowed while two-handed: Tool Belt L3, or #701 Pallbearer holding a body.</summary>
+        internal static bool CanSwitchWhileTwoHanded(PlayerControllerB player)
+            => ExtraSlotUpgrade.CanCarryTwoTwoHandedItems() || PallbearerPatch.CanCarryBodyOneHanded(player);
 
         private static bool CanRelaxTwoHandedHandsFull(PlayerControllerB player)
         {
-            return IsLocalPlayer(player)
+            return LocalPlayerCheck.IsLocal(player)
                 // F-ENF-10: same gate correction as LimitTwoHandedInventory. Under the failed-IL
                 // path the inventory stays at four slots, so the relaxation must stay off too.
                 && ExtraSlotManager.NativeSlotsEnabled
@@ -186,32 +169,32 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// F-ENF-10: Deeper Pockets L3 promises "you can carry two two-handed items at once", not
+        /// F-ENF-10: Tool Belt L3 promises "you can carry two two-handed items at once", not
         /// "you can grab anything while your hands are full". Vanilla's BeginGrabObject bails on
         /// `twoHanded` before it ever resolves the grabbed object, so clearing the flag in the
         /// prefix also let a shotgun-carrying player scoop up one-handed scrap. The raycast below
         /// mirrors vanilla's own so the relaxation only opens for a genuinely two-handed target;
-        /// it runs once per interact press, not per frame.
+        /// it runs once per interact press, not per frame. #701 Pallbearer is the opposite case:
+        /// while carrying a body it relaxes only for a ONE-handed target.
         /// </summary>
-        private static bool GrabTargetIsTwoHanded(PlayerControllerB player)
+        private static GrabbableObject GetGrabTarget(PlayerControllerB player)
         {
-            if (player == null || player.gameplayCamera == null) return false;
+            if (player == null || player.gameplayCamera == null) return null;
 
             Transform camera = player.gameplayCamera.transform;
             RaycastHit hit;
             if (!Physics.Raycast(new Ray(camera.position, camera.forward), out hit, player.grabDistance, GetInteractableObjectsMask()))
-                return false;
+                return null;
 
             Collider collider = hit.collider;
             if (collider == null || collider.gameObject.layer == 8 || !collider.CompareTag("PhysicsProp"))
-                return false;
+                return null;
 
-            GrabbableObject target = collider.transform.gameObject.GetComponent<GrabbableObject>();
-            return target != null && target.itemProperties != null && target.itemProperties.twoHanded;
+            return collider.transform.gameObject.GetComponent<GrabbableObject>();
         }
 
-        // PlayerControllerB.interactableObjectsMask is private; read it once by reflection and fall
-        // back to the v81 literal so a field rename degrades to vanilla's mask rather than throwing.
+        // Read once, on first use, from the local player; if there is none yet or it reads 0, the
+        // v81 literal is cached instead.
         private const int VanillaInteractableObjectsMask = 1073742656;
         private static int _interactableObjectsMask;
 
@@ -220,63 +203,11 @@ namespace Y4NGZUpgrades.Patches
             if (_interactableObjectsMask != 0) return _interactableObjectsMask;
 
             _interactableObjectsMask = VanillaInteractableObjectsMask;
-            try
-            {
-                System.Reflection.FieldInfo field =
-                    AccessTools.Field(typeof(PlayerControllerB), "interactableObjectsMask");
-                PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-                if (field != null && field.FieldType == typeof(int) && local != null)
-                {
-                    int value = (int)field.GetValue(local);
-                    if (value != 0)
-                        _interactableObjectsMask = value;
-                }
-            }
-            catch (Exception error)
-            {
-                Plugin.Log?.LogWarning($"ScannerTransporterPatch: interactableObjectsMask probe failed ({error.Message}); using the v81 literal.");
-            }
+            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
+            if (local != null && local.interactableObjectsMask != 0)
+                _interactableObjectsMask = local.interactableObjectsMask;
 
             return _interactableObjectsMask;
-        }
-
-        private static bool IsLocalPlayer(PlayerControllerB player)
-        {
-            if (player == null) return false;
-
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
-        }
-
-        private static float GetCarriedItemWeightPenalty(PlayerControllerB player)
-        {
-            float penalty = 0f;
-            if (player == null) return penalty;
-
-            if (player.ItemSlots != null)
-            {
-                for (int i = 0; i < player.ItemSlots.Length; i++)
-                    penalty += GetItemWeightPenalty(player.ItemSlots[i]);
-            }
-
-            penalty += GetItemWeightPenalty(player.ItemOnlySlot);
-            return penalty;
-        }
-
-        private static float GetItemWeightPenalty(GrabbableObject item)
-        {
-            if (item == null || item.itemProperties == null) return 0f;
-            // F-ENF-8: vanilla accumulates the SIGNED (weight - 1f) - BeginGrabObject does
-            // `carryWeight = Clamp(carryWeight + (weight - 1f), 1f, 10f)` - so a sub-1.0-weight item
-            // subtracts. Clamping at zero made those items merely free instead of beneficial; the
-            // caller still applies vanilla's [1, 10] clamp to the total.
-            //
-            // Transporter recomputes the whole figure from scratch every frame, which makes it the
-            // last writer of carryWeight. LGU's Back Muscles reduce-weight mode rewrites the same
-            // vanilla arithmetic and writes the field absolutely on purchase, so the recomputation
-            // has to apply its per-item reduction too or it silently deletes that upgrade. In Back
-            // Muscles' other two modes - and with LGU absent - this is the unchanged value.
-            return LguEffectCompatibility.ComposeItemWeightPenalty(item.itemProperties.weight - 1f);
         }
 
         private static int CountTwoHandedItems(PlayerControllerB player)

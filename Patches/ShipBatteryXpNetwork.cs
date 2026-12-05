@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using GameNetcodeStuff;
-using HarmonyLib;
 using Unity.Collections;
 using Unity.Netcode;
 
@@ -24,56 +22,22 @@ namespace Y4NGZUpgrades.Patches
         private static ulong _receivedEpoch;
         private static ulong _receivedLevelToken;
         private static ulong _nextEventId;
-        private static NetworkManager _registeredNetworkManager;
 
-        internal static void EnsureRegistered()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
             if (!OptionalPluginCapabilities.ShipSystems)
                 return;
 
-            NetworkManager network = NetworkManager.Singleton;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (network == null || messaging == null || !network.IsListening)
-                return;
-            if (ReferenceEquals(_registeredNetworkManager, network))
-                return;
-
-            Unregister();
-            try
-            {
-                messaging.RegisterNamedMessageHandler(RestoreMessage, OnRestore);
-                _registeredNetworkManager = network;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning("[Progression] Ship battery XP handler registration failed: " + ex.Message);
-                Unregister();
-            }
+            network.CustomMessagingManager.RegisterNamedMessageHandler(RestoreMessage, OnRestore);
         }
 
-        // Nested so the outer class carries no [HarmonyPatch]: the message handler below is not
-        // a patch method and must not be analysed as one.
-        [HarmonyPatch]
-        internal static class SessionHooks
+        internal static void OnDisconnected()
         {
-            [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-            [HarmonyPostfix]
-            private static void PostConnectClientToPlayerObject()
-            {
-                EnsureRegistered();
-            }
-
-            [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-            [HarmonyPostfix]
-            private static void PostDisconnect()
-            {
-                ReceivedEventIds.Clear();
-                _receivedEpoch = 0;
-                _receivedLevelToken = 0;
-                _nextEventId = 0;
-                Unregister();
-                ShipBatteryXpPatch.ResetSession();
-            }
+            ReceivedEventIds.Clear();
+            _receivedEpoch = 0;
+            _receivedLevelToken = 0;
+            _nextEventId = 0;
+            ShipBatteryXpPatch.ResetSession();
         }
 
         /// <summary>Host only: pays <paramref name="actorClientId"/> for one credited restore.</summary>
@@ -90,7 +54,6 @@ namespace Y4NGZUpgrades.Patches
                 return;
             }
 
-            EnsureRegistered();
             CustomMessagingManager messaging = network.CustomMessagingManager;
             if (messaging == null || !network.ConnectedClients.ContainsKey(actorClientId))
                 return;
@@ -152,23 +115,6 @@ namespace Y4NGZUpgrades.Patches
             if (_nextEventId == 0)
                 _nextEventId = 1;
             return _nextEventId;
-        }
-
-        private static void Unregister()
-        {
-            CustomMessagingManager messaging = _registeredNetworkManager?.CustomMessagingManager;
-            if (messaging != null)
-            {
-                try
-                {
-                    messaging.UnregisterNamedMessageHandler(RestoreMessage);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogDebug("[Progression] Ship battery XP handler unregister failed: " + ex.Message);
-                }
-            }
-            _registeredNetworkManager = null;
         }
     }
 }

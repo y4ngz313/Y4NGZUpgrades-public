@@ -55,6 +55,7 @@ namespace Y4NGZUpgrades
 
         private readonly Dictionary<ulong, ulong> _lastHandlerByKey = new Dictionary<ulong, ulong>();
         private readonly HashSet<ulong> _preexistingInsideKeys = new HashSet<ulong>();
+        private readonly HashSet<ulong> _foundKeys = new HashSet<ulong>();
 
         /// <summary>Objects already banked in the ship when the round began.</summary>
         internal int PreexistingInsideCount => _preexistingInsideKeys.Count;
@@ -63,6 +64,17 @@ namespace Y4NGZUpgrades
         {
             _lastHandlerByKey.Clear();
             _preexistingInsideKeys.Clear();
+            _foundKeys.Clear();
+        }
+
+        /// <summary>
+        /// Whether this object's first lift of the round pays found XP. An object banked in the
+        /// ship when the round began never pays it, however often it is lifted or carried out and
+        /// back; any other object pays on its first lift only.
+        /// </summary>
+        internal bool TryClaimFoundXp(ulong key)
+        {
+            return !_preexistingInsideKeys.Contains(key) && _foundKeys.Add(key);
         }
 
         /// <summary>

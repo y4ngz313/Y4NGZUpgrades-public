@@ -14,26 +14,36 @@ namespace Y4NGZUpgrades.Effects
     {
         /// <summary>
         /// Returns the first loaded prefab carrying <typeparamref name="T"/> that <paramref name="usable"/>
-        /// accepts, or null. Callers throttle their own retries - nothing here is cached.
+        /// accepts, or null. <paramref name="source"/> names where it was found (null when nothing was),
+        /// so diagnostics can tell a moon list from the loaded-object sweep. Callers throttle their own
+        /// retries - nothing here is cached.
         /// </summary>
-        internal static T Find<T>(Func<T, bool> usable) where T : Component
+        internal static T Find<T>(Func<T, bool> usable, out string source) where T : Component
         {
+            source = null;
             if (usable == null)
                 return null;
 
             QuickMenuManager menu = UnityEngine.Object.FindObjectOfType<QuickMenuManager>();
-            T fromTestLevel = FindInLevel(menu != null ? menu.testAllEnemiesLevel : null, usable);
+            T fromTestLevel = FindInLevel(menu != null ? menu.testAllEnemiesLevel : null, usable, out string testList);
             if (fromTestLevel != null)
+            {
+                source = "QuickMenuManager.testAllEnemiesLevel." + testList;
                 return fromTestLevel;
+            }
 
             StartOfRound round = StartOfRound.Instance;
             if (round != null && round.levels != null)
             {
                 for (int i = 0; i < round.levels.Length; i++)
                 {
-                    T fromLevel = FindInLevel(round.levels[i], usable);
+                    SelectableLevel level = round.levels[i];
+                    T fromLevel = FindInLevel(level, usable, out string levelList);
                     if (fromLevel != null)
+                    {
+                        source = "StartOfRound.levels[" + i + "] " + level.PlanetName + "." + levelList;
                         return fromLevel;
+                    }
                 }
             }
 
@@ -48,26 +58,42 @@ namespace Y4NGZUpgrades.Effects
                 // A prefab asset lives outside any scene. Prefer it: a live creature standing on the
                 // moon may already have toggled the very thing we want to copy.
                 if (!candidate.gameObject.scene.IsValid())
+                {
+                    source = "Resources.FindObjectsOfTypeAll (prefab asset)";
                     return candidate;
+                }
                 if (sceneFallback == null)
                     sceneFallback = candidate;
             }
 
+            if (sceneFallback != null)
+                source = "Resources.FindObjectsOfTypeAll (scene object)";
             return sceneFallback;
         }
 
-        private static T FindInLevel<T>(SelectableLevel level, Func<T, bool> usable) where T : Component
+        private static T FindInLevel<T>(SelectableLevel level, Func<T, bool> usable, out string listName)
+            where T : Component
         {
+            listName = null;
             if (level == null)
                 return null;
 
             T found = FindInSpawnList(level.Enemies, usable);
             if (found != null)
+            {
+                listName = "Enemies";
                 return found;
+            }
             found = FindInSpawnList(level.OutsideEnemies, usable);
             if (found != null)
+            {
+                listName = "OutsideEnemies";
                 return found;
-            return FindInSpawnList(level.DaytimeEnemies, usable);
+            }
+            found = FindInSpawnList(level.DaytimeEnemies, usable);
+            if (found != null)
+                listName = "DaytimeEnemies";
+            return found;
         }
 
         private static T FindInSpawnList<T>(List<SpawnableEnemyWithRarity> spawns, Func<T, bool> usable)

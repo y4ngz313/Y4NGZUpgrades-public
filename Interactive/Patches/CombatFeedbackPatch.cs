@@ -18,10 +18,10 @@ namespace Y4NGZUpgrades.Interactive.Patches
         private static float _lastPotentialDamageSourceTime = -999f;
         private static float _nextFeedbackSampleTime;
 
-        // The hit-marker pulse on EnemyAI.HitEnemyOnLocalClient moved to
-        // BetterArmory.ArmoryCombatReticlePatch with the reticle it draws into (#266). This class
-        // keeps the danger-feedback half: enemy hit flash, directional damage and the low-health
-        // vignette. Both sides postfix the same vanilla methods, so they compose.
+        // Danger feedback: the enemy hit impact click, directional damage and the low-health
+        // vignette. The hit-marker pulse on EnemyAI.HitEnemyOnLocalClient lives in
+        // BetterArmory.ArmoryCombatReticlePatch with the reticle it draws into; both sides hook
+        // LateUpdate, the round end and the two enemy-hit entry points, so they compose.
 
         [HarmonyPatch(typeof(EnemyAI), "HitEnemy")]
         [HarmonyPostfix]
@@ -81,9 +81,7 @@ namespace Y4NGZUpgrades.Interactive.Patches
             OptionalDangerHudBridge.DestroyInstances();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             _lastPotentialDamageSource = null;
             _lastPotentialDamageSourceTime = -999f;

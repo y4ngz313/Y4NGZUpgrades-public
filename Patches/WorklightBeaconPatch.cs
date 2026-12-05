@@ -22,11 +22,16 @@ namespace Y4NGZUpgrades.Patches
         private const string MSG_PICKUP_SYNC = "WorklightBeacon_Pickup";
         private const string MSG_STICK_SYNC = "WorklightBeacon_Stick";
         private const string PROMPT_KEY = "worklight_beacon";
-        // Baked 30 FPS throw: right-hand camera-depth maximum is frame 8.
-        private const float THROW_RELEASE_DELAY = 8f / 30f;
         private const string PackId = "y4ngz.upgrades.worklight_beacon";
         private const string InteractionId = "y4ngz.worklight_beacon.throw";
-        private const string ManifestFileName = "y4ngz-interactions-worklightbeacon-livebody.manifest.json";
+        private const string LocalBundleFileName = "y4ngz-interactions-worklightbeacon-playeranimations.animationbundle";
+        private const string ThirdPersonBundleFileName = "y4ngz-interactions-worklightbeacon-thirdperson.animationbundle";
+        private const string FirstPersonClipName = "WorklightBeacon_FirstPersonArms_Throw";
+        private const string ThirdPersonClipName = "Y4NGZ_WorklightThrow_TP";
+        private const string PropPrefabName = "Y4NGZ_WorklightBeacon_Prop";
+        private const float LocalOverlayDurationSeconds = 1.0f;
+        private const float LocalOverlayFadeInSeconds = 0.08f;
+        private const float LocalOverlayFadeOutSeconds = 0.15f;
 
         private const string THROW_ANIMATION = "PullGrenadePin";
         private const string THROW_ANIMATION_FULL_PATH = "UpperBodyEmotes.PullGrenadePin";
@@ -41,15 +46,28 @@ namespace Y4NGZUpgrades.Patches
 
         private static int _chargesRemaining;
         private static float _cooldownTimer;
-        private static bool _handlersRegistered;
+        // The local first-person throw's session (Empty after a vanilla fallback). TryThrow waits for
+        // it to end, so a throw never starts while the previous one still holds the body and arms.
+        private static InteractionAnimationHandle _throwHandle = InteractionAnimationHandle.Empty;
         private static bool _roundChargeGranted;
         private static int _grantedMaxCharges;
-        private static bool _packRegistered;
-        private static bool _missingManifestLogged;
-        private static float _nextRegistrationAttemptAt;
+        private static bool _localOverlayRegistered;
+        private static bool _localOverlayWarned;
+        private static AssetBundle _localThrowBundle;
+        private static AssetBundle _localThirdPersonBundle;
         private static uint _nextBeaconId = 1u;
-        // F-FOREMAN-B-20: host-side throw gate, keyed by the connection the message arrived on.
-        private static readonly Dictionary<ulong, float> HostLastThrowAt = new Dictionary<ulong, float>();
+        // F-FOREMAN-B-20: host-side throw gate: when each sender's next throw is due, keyed by the
+        // connection the message arrived on.
+        private static readonly Dictionary<ulong, float> HostThrowDueAtByClient = new Dictionary<ulong, float>();
+
+        private static void StopAndClearThrowHandle(InteractionAnimationStopReason reason)
+        {
+            if (_throwHandle.IsValid)
+            {
+                LCInteractionAnimationAPI.TryStopInteraction(_throwHandle, reason);
+                _throwHandle = InteractionAnimationHandle.Empty;
+            }
+        }
 
         // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
         // StartOfRound.StartGame, which never runs on a client (#214).
@@ -60,72 +78,69 @@ namespace Y4NGZUpgrades.Patches
             _roundChargeGranted = maxCharges > 0;
             _grantedMaxCharges = maxCharges;
             _cooldownTimer = 0f;
+            StopAndClearThrowHandle(InteractionAnimationStopReason.RoundUnloaded);
             _nextBeaconId = 1u;
-            HostLastThrowAt.Clear();
-            EnsurePackRegistered();
+            HostThrowDueAtByClient.Clear();
+            EnsureLocalOverlayRegistered();
+            WorklightObserverThrow.EnsurePackRegistered();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             WorklightBeaconProjectile.DestroyAllActive();
+            WorklightObserverThrow.OnEndOfGame();
             Y4ngzPromptOverlay.ClearPostPlayerMenuPrompt(PROMPT_KEY);
             _chargesRemaining = 0;
             _roundChargeGranted = false;
             _grantedMaxCharges = 0;
             _cooldownTimer = 0f;
-            HostLastThrowAt.Clear();
+            StopAndClearThrowHandle(InteractionAnimationStopReason.RoundUnloaded);
+            HostThrowDueAtByClient.Clear();
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
-            // Netcode nulls the CustomMessagingManager on shutdown and builds a fresh one for the
-            // next host/join; without dropping this latch the second lobby never receives beacons.
-            _handlersRegistered = false;
-            _packRegistered = false;
-            _missingManifestLogged = false;
-            _nextRegistrationAttemptAt = 0f;
-            HostLastThrowAt.Clear();
+            _localOverlayRegistered = false;
+            _localOverlayWarned = false;
+            WorklightObserverThrow.OnDisconnected();
+            HostThrowDueAtByClient.Clear();
+            _cooldownTimer = 0f;
+            StopAndClearThrowHandle(InteractionAnimationStopReason.PlayerInvalidated);
             Y4ngzPromptOverlay.ClearPostPlayerMenuPrompt(PROMPT_KEY);
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            RegisterNetworkHandlers();
-        }
-
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
-        {
-            if (__instance == null) return;
-            if (!__instance.IsOwner || !__instance.isPlayerControlled) return;
-            if (__instance != GameNetworkManager.Instance?.localPlayerController) return;
+            if (player == null) return;
+            if (!player.IsOwner || !player.isPlayerControlled) return;
+            if (player != GameNetworkManager.Instance?.localPlayerController) return;
 
             if (_cooldownTimer > 0f)
                 _cooldownTimer = Mathf.Max(0f, _cooldownTimer - Time.deltaTime);
 
-            UpdatePrompt(__instance);
+            UpdatePrompt(player);
 
-            if (__instance.isPlayerDead) return;
-            if (__instance.quickMenuManager != null && __instance.quickMenuManager.isMenuOpen) return;
-            if (__instance.isTypingChat) return;
-            if (__instance.inTerminalMenu) return;
-            if (__instance.inSpecialInteractAnimation) return;
+            if (player.isPlayerDead) return;
+            if (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen) return;
+            if (player.isTypingChat) return;
+            if (player.inTerminalMenu) return;
+            if (player.inSpecialInteractAnimation) return;
+            if (CourierDronePatch.IsLocalInputCaptured) return;
+            if (LCInteractionAnimationAPI.IsPlayerBodyClaimed(player, out _)) return;
 
             if (Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.WorklightBeacon))
-                TryThrow(__instance);
+                TryThrow(player);
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "Interact_performed")]
         [HarmonyPrefix]
         private static bool PreInteractPerformed(PlayerControllerB __instance)
         {
+            // The drone pilot owns this press (Lift). The capture prefix already refused vanilla's
+            // interact, but HarmonyX still runs this one: no beacon pickup.
+            if (CourierDronePatch.IsLocalInputCapturedFor(__instance))
+                return false;
+
             if (__instance == null
                 || __instance != GameNetworkManager.Instance?.localPlayerController
                 || !WorklightBeaconProjectile.TryGetAimedBeacon(__instance, out WorklightBeaconProjectile beacon))
@@ -144,13 +159,17 @@ namespace Y4NGZUpgrades.Patches
             if (player.isInHangarShipRoom) return;
             if (StartOfRound.Instance.inShipPhase) return;
             if (_cooldownTimer > 0f) return;
+            if (WorklightBeaconThrowRules.ThrowWaitsForPreviousThrow(
+                    _throwHandle.IsValid,
+                    _throwHandle.IsValid && LCInteractionAnimationAPI.IsInteractionActive(_throwHandle)))
+                return;
 
             int max = WorklightBeaconUpgrade.GetMaxCharges();
             EnsureRoundChargeAvailable(max);
             if (_chargesRemaining <= 0) return;
 
             _chargesRemaining--;
-            _cooldownTimer = WorklightBeaconUpgrade.COOLDOWN_SECONDS;
+            _cooldownTimer = WorklightBeaconThrowRules.ThrowCooldownSeconds;
 
             PlayThrowAnimation(player);
 
@@ -247,20 +266,21 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// F-FOREMAN-B-20: an unmodded or modified client could previously spawn unlimited lights
-        /// on every machine in the lobby. The host drops relays that come faster than the throw
-        /// cooldown, or that would push the sender past the level-3 charge count of live beacons.
-        /// This cannot check upgrade ownership: worklight_beacon is not one of
-        /// UpgradeTierSync.SyncedUpgradeIds, so the host has no authoritative tier for a client.
+        /// F-FOREMAN-B-20: the host drops a relay that comes ahead of the sender's throw schedule
+        /// (<see cref="WorklightBeaconThrowRules.HostAcceptsThrow"/>: one throw per cooldown, up to
+        /// <see cref="WorklightBeaconThrowRules.HostThrowToleranceSeconds"/> early for network jitter)
+        /// or that would push the sender past the level-3 charge count of live beacons, and commits the
+        /// sender's next due time only when both pass. This cannot check upgrade ownership:
+        /// worklight_beacon is not one of UpgradeTierSync.SyncedUpgradeIds, so the host has no
+        /// authoritative tier for a client.
         /// </summary>
         private static bool HostAllowsThrow(ulong senderClientId, ulong throwerNetObjId)
         {
-            float now = Time.realtimeSinceStartup;
-            if (HostLastThrowAt.TryGetValue(senderClientId, out float lastThrowAt)
-                && now - lastThrowAt < WorklightBeaconUpgrade.COOLDOWN_SECONDS)
-            {
+            float dueAt = HostThrowDueAtByClient.TryGetValue(senderClientId, out float scheduled)
+                ? scheduled
+                : float.NegativeInfinity;
+            if (!WorklightBeaconThrowRules.HostAcceptsThrow(Time.realtimeSinceStartup, dueAt, out float nextDueAt))
                 return false;
-            }
 
             if (WorklightBeaconProjectile.CountActiveFor(throwerNetObjId)
                 >= WorklightBeaconUpgrade.MAX_LIVE_BEACONS_PER_THROWER)
@@ -268,7 +288,7 @@ namespace Y4NGZUpgrades.Patches
                 return false;
             }
 
-            HostLastThrowAt[senderClientId] = now;
+            HostThrowDueAtByClient[senderClientId] = nextDueAt;
             return true;
         }
 
@@ -338,10 +358,10 @@ namespace Y4NGZUpgrades.Patches
 
                 MonoBehaviour host = HUDManager.Instance != null
                     ? HUDManager.Instance
-                    : UnityEngine.Object.FindObjectOfType<StartOfRound>();
+                    : StartOfRound.Instance;
                 if (host == null)
                 {
-                    SpawnRemoteAnimationAndBeacon(playerNetObjId, beaconId, tier, new Vector3(px, py, pz), new Vector3(dx, dy, dz));
+                    WorklightBeaconProjectile.Spawn(new Vector3(px, py, pz), new Vector3(dx, dy, dz), WorklightBeaconUpgrade.THROW_FORCE, playerNetObjId, beaconId, tier);
                     return;
                 }
 
@@ -362,11 +382,42 @@ namespace Y4NGZUpgrades.Patches
 
         private static IEnumerator DelayedSpawn(ulong playerNetObjId, uint beaconId, int tier, Vector3 position, Vector3 direction, bool isLocalThrower)
         {
-            if (!isLocalThrower)
-                TriggerRemoteThrowAnimation(playerNetObjId);
-            yield return new WaitForSeconds(THROW_RELEASE_DELAY);
+            GameObject handLamp = isLocalThrower
+                ? MountLocalBodyHandLamp(playerNetObjId)
+                : PlayObserverThrow(playerNetObjId);
+            yield return new WaitForSeconds(WorklightBeaconThrowRules.ReleaseDelaySeconds);
             ResolveReleasePose(playerNetObjId, ref position, ref direction);
+            // The hand lamp, when there is one, leaves the hand in the step that spawns the projectile, so no frame shows both.
+            WorklightObserverThrow.ReleaseLamp(handLamp);
             WorklightBeaconProjectile.Spawn(position, direction, WorklightBeaconUpgrade.THROW_FORCE, playerNetObjId, beaconId, tier);
+        }
+
+        private static GameObject MountLocalBodyHandLamp(ulong playerNetObjId)
+        {
+            if (!_throwHandle.IsValid)
+                return null;
+
+            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
+            if (local == null || local.NetworkObjectId != playerNetObjId)
+                return null;
+
+            return WorklightObserverThrow.MountBodyHandLamp(local, _throwHandle);
+        }
+
+        private static GameObject PlayObserverThrow(ulong playerNetObjId)
+        {
+            PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+            if (players == null)
+                return null;
+
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerControllerB player = players[i];
+                if (player != null && player.NetworkObjectId == playerNetObjId)
+                    return WorklightObserverThrow.Play(player);
+            }
+
+            return null;
         }
 
         private static void ResolveReleasePose(ulong playerNetObjId, ref Vector3 position, ref Vector3 direction)
@@ -382,10 +433,18 @@ namespace Y4NGZUpgrades.Patches
                     continue;
 
                 bool isLocal = player == GameNetworkManager.Instance?.localPlayerController;
-                Transform searchRoot = isLocal && player.playerModelArmsMetarig != null
-                    ? player.playerModelArmsMetarig
-                    : player.playerBodyAnimator?.transform;
-                Transform hand = FindChildRecursive(searchRoot, "hand.R");
+                Transform hand;
+                if (isLocal)
+                {
+                    Transform searchRoot = player.playerModelArmsMetarig != null
+                        ? player.playerModelArmsMetarig
+                        : player.playerBodyAnimator?.transform;
+                    hand = FindChildRecursive(searchRoot, "hand.R");
+                }
+                else
+                {
+                    hand = WorklightObserverThrow.FindBodyRightHand(player);
+                }
 
                 // F-FOREMAN-B-2: only the thrower may re-derive the aim. Observers used to fall
                 // back to player.transform.forward - body yaw with the pitch discarded - so a
@@ -425,28 +484,12 @@ namespace Y4NGZUpgrades.Patches
             return null;
         }
 
-        private static void SpawnRemoteAnimationAndBeacon(ulong playerNetObjId, uint beaconId, int tier, Vector3 position, Vector3 direction)
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            TriggerRemoteThrowAnimation(playerNetObjId);
-            WorklightBeaconProjectile.Spawn(position, direction, WorklightBeaconUpgrade.THROW_FORCE, playerNetObjId, beaconId, tier);
-        }
-
-        private static void RegisterNetworkHandlers()
-        {
-            if (_handlersRegistered) return;
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null) return;
-
-            try
-            {
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_THROW_SYNC, OnReceiveThrowEvent);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_PICKUP_SYNC, OnReceivePickupEvent);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_STICK_SYNC, OnReceiveStickEvent);
-                _handlersRegistered = true;
-            }
-            catch (System.Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[WorklightBeacon] RegisterNamedMessageHandler failed: {ex.Message}");
-            }
+            CustomMessagingManager messages = network.CustomMessagingManager;
+            messages.RegisterNamedMessageHandler(MSG_THROW_SYNC, OnReceiveThrowEvent);
+            messages.RegisterNamedMessageHandler(MSG_PICKUP_SYNC, OnReceivePickupEvent);
+            messages.RegisterNamedMessageHandler(MSG_STICK_SYNC, OnReceiveStickEvent);
         }
 
         private static void UpdatePrompt(PlayerControllerB player)
@@ -456,7 +499,10 @@ namespace Y4NGZUpgrades.Patches
                 || player.isPlayerDead
                 || player.isTypingChat
                 || player.inTerminalMenu
+                || player.inSpecialInteractAnimation
                 || player.isInHangarShipRoom
+                || CourierDronePatch.IsLocalInputCaptured
+                || LCInteractionAnimationAPI.IsPlayerBodyClaimed(player, out _)
                 || (StartOfRound.Instance != null && StartOfRound.Instance.inShipPhase)
                 || (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen))
             {
@@ -498,6 +544,10 @@ namespace Y4NGZUpgrades.Patches
                 return;
             if (!WorklightBeaconUpgrade.IsUnlocked())
                 return;
+            // A second interact before the end of the frame, through this or the InteractTrigger,
+            // finds the beacon already taken.
+            if (!WorklightBeaconProjectile.IsLive(beacon))
+                return;
 
             ulong throwerNetObjId = beacon.ThrowerNetObjId;
             uint pickedBeaconId = beacon.BeaconId;
@@ -506,30 +556,28 @@ namespace Y4NGZUpgrades.Patches
             // thrower's client increments; a teammate reclaiming someone else's beacon just
             // clears it from the world, and the thrower gets the charge back when the pickup
             // notice reaches them. Without this, two owners could farm each other's beacons.
-            if (local != null && local.NetworkObjectId == throwerNetObjId)
+            bool localIsThrower = local != null && local.NetworkObjectId == throwerNetObjId;
+            int max = 0;
+            if (localIsThrower)
             {
-                int max = WorklightBeaconUpgrade.GetMaxCharges();
+                max = WorklightBeaconUpgrade.GetMaxCharges();
                 EnsureRoundChargeAvailable(max);
-                if (!RefundChargeFromPickup(max))
+                if (WorklightBeaconThrowRules.HarnessFull(_chargesRemaining, max))
                 {
-                    HUDManager.Instance?.DisplayTip("WORKLIGHT BEACON", "Beacon harness is full.", isWarning: true);
+                    HUDManager.Instance?.DisplayTip("WORKLIGHTS", "Worklight harness is full.", isWarning: true);
                     return;
                 }
             }
 
-            // Destroy locally first: the charge has already been refunded, so a failure inside the
-            // send path must not leave the beacon standing on the picker's own machine.
-            WorklightBeaconProjectile.DestroySynced(throwerNetObjId, pickedBeaconId);
+            // The removal decides the refund and comes first: on a host the pickup broadcast runs the
+            // host's own pickup handler inside the send, and that second removal finds nothing. Both
+            // happen before the send, so a failure there cannot leave the beacon standing here.
+            bool removed = WorklightBeaconProjectile.DestroySynced(throwerNetObjId, pickedBeaconId);
+            if (!removed)
+                return;
+            if (WorklightBeaconThrowRules.RefundsCharge(removed, localIsThrower, _chargesRemaining, max))
+                _chargesRemaining++;
             BroadcastPickup(throwerNetObjId, pickedBeaconId);
-        }
-
-        private static bool RefundChargeFromPickup(int maxCharges)
-        {
-            if (maxCharges <= 0 || _chargesRemaining >= maxCharges)
-                return false;
-
-            _chargesRemaining = Mathf.Min(maxCharges, _chargesRemaining + 1);
-            return true;
         }
 
         private static void BroadcastPickup(ulong playerNetObjId, uint beaconId)
@@ -610,12 +658,13 @@ namespace Y4NGZUpgrades.Patches
                 // redundant relay (or the thrower's own loopback) from refunding twice.
                 bool removed = WorklightBeaconProjectile.DestroySynced(playerNetObjId, beaconId);
                 PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-                if (removed && local != null && local.NetworkObjectId == playerNetObjId)
-                {
-                    int max = WorklightBeaconUpgrade.GetMaxCharges();
-                    EnsureRoundChargeAvailable(max);
-                    RefundChargeFromPickup(max);
-                }
+                if (local == null || local.NetworkObjectId != playerNetObjId)
+                    return;
+
+                int max = WorklightBeaconUpgrade.GetMaxCharges();
+                EnsureRoundChargeAvailable(max);
+                if (WorklightBeaconThrowRules.RefundsCharge(removed, localIsThrower: true, _chargesRemaining, max))
+                    _chargesRemaining++;
             }
             catch (System.Exception ex)
             {
@@ -780,21 +829,6 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static void TriggerRemoteThrowAnimation(ulong playerNetObjId)
-        {
-            if (StartOfRound.Instance == null) return;
-            PlayerControllerB[] players = StartOfRound.Instance.allPlayerScripts;
-            for (int i = 0; i < players.Length; i++)
-            {
-                PlayerControllerB player = players[i];
-                if (player == null || player.NetworkObjectId != playerNetObjId)
-                    continue;
-
-                PlayThrowAnimation(player);
-                return;
-            }
-        }
-
         private static void PlayThrowAnimation(PlayerControllerB player)
         {
             // Stow first: nulling currentlyHeldObjectServer is what releases a weapon's
@@ -817,6 +851,12 @@ namespace Y4NGZUpgrades.Patches
 
             // Keep the existing readable world-body animation as a fallback until the
             // independently packaged retargeted interaction is present and valid.
+            PlayVanillaThrow(player);
+        }
+
+        // The vanilla world-body throw: the local thrower's fallback and the observers' fallback.
+        internal static void PlayVanillaThrow(PlayerControllerB player)
+        {
             if (player == null || player.playerBodyAnimator == null)
                 return;
 
@@ -834,7 +874,7 @@ namespace Y4NGZUpgrades.Patches
 
         // Shared by the local throw and the remote presentation, so observers see the same
         // put-away/re-equip the thrower does.
-        private static void StowHeldItemForThrow(PlayerControllerB player)
+        internal static void StowHeldItemForThrow(PlayerControllerB player)
         {
             if (player == null)
                 return;
@@ -868,6 +908,151 @@ namespace Y4NGZUpgrades.Patches
         }
 #pragma warning restore Harmony003
 
+        // Local thrower only: observers go through WorklightObserverThrow.
+        // Uses PlayableOverlay (non-swapping PlayableGraph layered over the live vanilla Animator)
+        // with both the third-person upper-body throw clip and the first-person arms throw clip,
+        // eliminating controller swaps, RigBuilder rebuilds, camera stabilization conflicts with
+        // DebugThirdPerson, and 1-frame start/end flicker while moving.
+        private static bool EnsureLocalOverlayRegistered()
+        {
+            if (_localOverlayRegistered)
+                return true;
+
+            try
+            {
+                string pluginDirectory = Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty;
+                if (_localThrowBundle == null)
+                {
+                    string fpPath = Path.Combine(pluginDirectory, LocalBundleFileName);
+                    if (File.Exists(fpPath))
+                        _localThrowBundle = AssetBundle.LoadFromFile(fpPath);
+                }
+
+                if (_localThirdPersonBundle == null)
+                {
+                    _localThirdPersonBundle = LoadSharedThirdPersonBundle();
+                }
+
+                AnimationClip fpClip = ResolveBundleClip(_localThrowBundle, FirstPersonClipName);
+                AnimationClip tpClip = ResolveBundleClip(_localThirdPersonBundle, ThirdPersonClipName)
+                    ?? ResolveBundleClip(_localThrowBundle, "ThrowOneHandedItem");
+                GameObject propPrefab = _localThrowBundle != null
+                    ? _localThrowBundle.LoadAsset<GameObject>(PropPrefabName)
+                    : null;
+
+                if (fpClip == null && tpClip == null)
+                {
+                    if (!_localOverlayWarned)
+                    {
+                        _localOverlayWarned = true;
+                        Plugin.Log?.LogWarning("[WorklightBeacon] overlay throw clips not found in bundles; using vanilla throw fallback.");
+                    }
+                    return false;
+                }
+
+                AnimationClip primaryClip = tpClip != null ? tpClip : fpClip;
+                AnimationClip armsClip = tpClip != null ? fpClip : null;
+                InteractionBodyMask mask = tpClip != null && fpClip != null
+                    ? InteractionBodyMask.UpperBodyAndFirstPersonArms
+                    : (tpClip != null ? InteractionBodyMask.UpperBody : InteractionBodyMask.FirstPersonArms);
+
+                RuntimeInteractionPackDefinition pack = new RuntimeInteractionPackBuilder(PackId, Plugin.Version)
+                    .AddOverlayClip(InteractionId, primaryClip, o =>
+                    {
+                        o.FirstPersonArmsClip = armsClip;
+                        o.Mask = mask;
+                        o.Loop = false;
+                        o.DurationSeconds = LocalOverlayDurationSeconds;
+                        o.FadeInSeconds = LocalOverlayFadeInSeconds;
+                        o.FadeOutSeconds = LocalOverlayFadeOutSeconds;
+                        o.StopOnVanillaSpecialAnimation = true;
+                        o.Priority = InteractionAnimationPriority.AbilityAction;
+                        o.ConflictPolicy = InteractionAnimationConflictPolicy.PreemptByPriority;
+                        if (propPrefab != null)
+                        {
+                            o.PropPrefab = propPrefab;
+                            o.PropAttachBonePath = "hand.R";
+                            o.PropLocalPosition = new Vector3(0.015f, 0.045f, 0.015f);
+                            o.PropLocalEuler = new Vector3(83.8561f, 94.8368f, 80.7272f);
+                            o.PropLocalScale = new Vector3(0.881038f, 0.881038f, 0.881038f);
+                            o.PropLocalBodyCopy = false;
+                            o.PropReleaseSeconds = WorklightBeaconThrowRules.ReleaseDelaySeconds;
+                        }
+                    })
+                    .Build();
+
+                if (!LCInteractionAnimationAPI.TryRegisterRuntimePack(pack, out string regReason)
+                    && !string.Equals(regReason, "pack_already_registered", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!_localOverlayWarned)
+                    {
+                        _localOverlayWarned = true;
+                        Plugin.Log?.LogWarning("[WorklightBeacon] overlay throw pack registration failed: " + regReason);
+                    }
+                    return false;
+                }
+
+                _localOverlayRegistered = true;
+                _localOverlayWarned = false;
+                Plugin.Log?.LogInfo("[WorklightBeacon] registered PlayableOverlay throw pack (fp="
+                    + (fpClip != null) + ", tp=" + (tpClip != null) + ", prop=" + (propPrefab != null) + ").");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (!_localOverlayWarned)
+                {
+                    _localOverlayWarned = true;
+                    Plugin.Log?.LogWarning("[WorklightBeacon] overlay throw pack setup failed: " + ex.Message);
+                }
+                return false;
+            }
+        }
+
+        internal static AssetBundle LoadSharedThirdPersonBundle()
+        {
+            if (_localThirdPersonBundle != null)
+                return _localThirdPersonBundle;
+
+            string pluginDirectory = Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty;
+            string tpPath = Path.Combine(pluginDirectory, ThirdPersonBundleFileName);
+            if (File.Exists(tpPath))
+                _localThirdPersonBundle = AssetBundle.LoadFromFile(tpPath);
+            return _localThirdPersonBundle;
+        }
+
+        internal static AnimationClip ResolveBundleClip(AssetBundle bundle, string clipName)
+        {
+            if (bundle == null || string.IsNullOrEmpty(clipName))
+                return null;
+
+            AnimationClip direct = bundle.LoadAsset<AnimationClip>(clipName);
+            if (direct != null)
+                return direct;
+
+            AnimationClip[] allClips = bundle.LoadAllAssets<AnimationClip>();
+            for (int i = 0; i < allClips.Length; i++)
+            {
+                if (allClips[i] != null && string.Equals(allClips[i].name, clipName, StringComparison.OrdinalIgnoreCase))
+                    return allClips[i];
+            }
+
+            RuntimeAnimatorController[] controllers = bundle.LoadAllAssets<RuntimeAnimatorController>();
+            for (int c = 0; c < controllers.Length; c++)
+            {
+                AnimationClip[] clips = controllers[c]?.animationClips;
+                if (clips == null)
+                    continue;
+                for (int i = 0; i < clips.Length; i++)
+                {
+                    if (clips[i] != null && string.Equals(clips[i].name, clipName, StringComparison.OrdinalIgnoreCase))
+                        return clips[i];
+                }
+            }
+
+            return null;
+        }
+
         private static bool TryPlayInteractionThrow(PlayerControllerB player, out string reason)
         {
             reason = string.Empty;
@@ -877,36 +1062,7 @@ namespace Y4NGZUpgrades.Patches
                 return false;
             }
 
-            if (player != GameNetworkManager.Instance?.localPlayerController)
-            {
-                // The custom pack is first-person-arms only. Remote observers use the vanilla
-                // world-body throw, but first release any API controller through its owner.
-                if (LCInteractionAnimationAPI.TryGetActiveInteraction(
-                        player,
-                        InteractionAnimationPresentationKind.BodyWorld,
-                        out InteractionAnimationHandle activeBodyHandle))
-                {
-                    LCInteractionAnimationAPI.TryStopInteraction(
-                        activeBodyHandle,
-                        InteractionAnimationStopReason.Interrupted);
-                }
-                RuntimeAnimatorController expectedRemote = StartOfRound.Instance?.otherClientsAnimatorController;
-                if (LCInteractionAnimationAPI.TryGetActiveInteraction(
-                        player,
-                        InteractionAnimationPresentationKind.BodyWorld,
-                        out _) ||
-                    (expectedRemote != null &&
-                     player.playerBodyAnimator?.runtimeAnimatorController != expectedRemote))
-                {
-                    reason = "player_animator_owned_externally";
-                    return false;
-                }
-
-                reason = "remote_uses_vanilla_throw";
-                return false;
-            }
-
-            if (!EnsurePackRegistered())
+            if (!EnsureLocalOverlayRegistered())
             {
                 reason = "interaction_pack_unavailable";
                 return false;
@@ -917,78 +1073,15 @@ namespace Y4NGZUpgrades.Patches
                 Player = player,
                 PackId = PackId,
                 InteractionId = InteractionId,
+                Priority = InteractionAnimationPriority.AbilityAction,
+                ConflictPolicy = InteractionAnimationConflictPolicy.PreemptByPriority,
             };
 
-            if (LCInteractionAnimationAPI.TryStartInteraction(request, out InteractionAnimationHandle _, out reason))
+            if (LCInteractionAnimationAPI.TryStartInteraction(request, out _throwHandle, out reason))
                 return true;
 
-            Plugin.Log?.LogWarning("[WorklightBeacon] retargeted throw animation failed: " + reason);
+            Plugin.Log?.LogWarning("[WorklightBeacon] overlay throw animation failed: " + reason);
             return false;
-        }
-
-        private static bool EnsurePackRegistered()
-        {
-            if (_packRegistered)
-                return true;
-            if (Time.realtimeSinceStartup < _nextRegistrationAttemptAt)
-                return false;
-
-            _nextRegistrationAttemptAt = Time.realtimeSinceStartup + 2f;
-            string pluginDirectory = Path.GetDirectoryName(typeof(Plugin).Assembly.Location);
-            string manifestPath = Path.Combine(pluginDirectory ?? string.Empty, ManifestFileName);
-            if (!File.Exists(manifestPath))
-            {
-                if (!_missingManifestLogged)
-                {
-                    _missingManifestLogged = true;
-                    Plugin.Log?.LogWarning("[WorklightBeacon] retargeted throw manifest not found: " + manifestPath);
-                }
-                return false;
-            }
-
-            string manifestJson;
-            try
-            {
-                manifestJson = File.ReadAllText(manifestPath);
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning("[WorklightBeacon] retargeted throw manifest read failed: " + ex.Message);
-                return false;
-            }
-
-            var pack = new InteractionAnimationPackDefinition
-            {
-                PackId = PackId,
-                Version = Plugin.Version,
-                AssetRootPath = pluginDirectory ?? string.Empty,
-                Interactions = new[]
-                {
-                    new InteractionAnimationDefinition
-                    {
-                        InteractionId = InteractionId,
-                        PresentationKind = InteractionAnimationPresentationKind.BodyWorld,
-                        ManifestJson = manifestJson
-                    }
-                }
-            };
-
-            if (!LCInteractionAnimationAPI.TryRegisterInteractionPack(pack, out string reason))
-            {
-                if (string.Equals(reason, "pack_already_registered", StringComparison.OrdinalIgnoreCase))
-                {
-                    _packRegistered = true;
-                    return true;
-                }
-
-                Plugin.Log?.LogWarning("[WorklightBeacon] retargeted throw pack registration failed: " + reason);
-                return false;
-            }
-
-            _packRegistered = true;
-            _missingManifestLogged = false;
-            Plugin.Log?.LogInfo("[WorklightBeacon] registered retargeted throw animation pack.");
-            return true;
         }
 
         private static void TryPlayThrowState(Animator animator)

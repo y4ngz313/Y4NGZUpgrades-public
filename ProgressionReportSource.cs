@@ -32,8 +32,8 @@ namespace Y4NGZUpgrades
 
         /// <summary>
         /// Credits the category carried this round, for the sources whose sentence states a haul
-        /// rather than a count (#456: "Found $412 of scrap"). Zero where the sentence has no
-        /// currency to state.
+        /// rather than a count (#456: "Found 412 of scrap"; #671: a bare number, no dollar sign).
+        /// Zero where the sentence has no haul to state.
         /// </summary>
         public int Value { get; }
 

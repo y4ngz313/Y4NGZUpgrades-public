@@ -14,23 +14,25 @@ namespace Y4NGZUpgrades.Patches
     internal static partial class FieldTabletScreenRuntime
     {
         // Every discrete tablet command is an InputUtils action. Mouse-wheel scrolling remains an
-        // analog convenience, and input is read only while the tablet is deployed.
+        // analog convenience (it zooms the MAP tab and moves the DRONE selection), and input is
+        // read only while the tablet is deployed.
         private static void HandleTabletInputs(PlayerControllerB player, Action fireTabletActionGesture)
         {
-            // F-TABLET-7: UpgradeInput.WasPressed is a raw WasPressedThisFrame with no focus guard,
-            // and the tablet's bindings collide with chat and the ESC menu head-on (Enter, Backspace,
-            // the arrows, LMB, and a raw Mouse.current.scroll read). Without this, submitting a chat
-            // message on the MAINFRAME tab also fired the selected row - a lockdown, say. The stow
-            // toggle lives in FieldOperationsTabletPatch.PostPlayerUpdate and deliberately stays
+            // UpgradeInput.WasPressed is a raw WasPressedThisFrame with no focus guard, and the
+            // tablet's bindings collide with chat and the ESC menu head-on (Enter, Backspace, the
+            // arrows, LMB, and a raw Mouse.current.scroll read). Without this, submitting a chat
+            // message on the OPS tab also fired the selected row - a lockdown, say. The stow
+            // toggle lives in FieldOperationsTabletPatch.TickLocalPlayer and deliberately stays
             // live, so the tablet can always be put away.
             if (player != null
                 && (player.isTypingChat
                     || player.inTerminalMenu
                     || (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen)))
             {
-                // The channels still tick so an in-flight splice or uplink aborts on target loss
-                // or on leaving the facility while the menu is up; only the reads are suppressed.
-                UpdateSpliceChannel();
+                // The machine and the uplink still tick so a hold cancels, a splice keeps running
+                // or aborts on target loss, and the uplink drops on leaving the facility while the
+                // menu is up; only the reads are suppressed.
+                StepAim(player, readInputs: false, fireTabletActionGesture);
                 UpdateUplinkChannel(player);
                 return;
             }
@@ -38,29 +40,53 @@ namespace Y4NGZUpgrades.Patches
             Mouse mouse = Mouse.current;
             Gui.IngameKeybinds keybinds = Gui.Plugin.Keybinds;
 
+            // #782: while the tablet is out this is the only read of the pilot Exit (the drone's
+            // TickManualControl reads it only with the tablet stowed), so one press closes the
+            // link once, with the back sound and gesture. Tablet Back shares the Backspace default;
+            // this branch returns before the per-screen reads, so Back is not read in that frame.
             if (CourierDronePatch.IsLocalPilotModeActive)
             {
-                FieldOperationsTabletPatch.TrySetCommandScreenActionReadyHold(false);
+                // Piloting starts with no aim: the scanner is off and the machine resets.
+                if (AimMachine.ShowsTarget)
+                    ResetAim();
+                // The pilot view takes the hands; the first frame after piloting puts the hold back.
+                FieldOperationsTabletPatch.TrySetListActionReadyHold(false);
+                _pilotReleasedListHold = true;
+                if (_mode != TabletScreenMode.Drone)
+                    _nextDynamicTextRefreshAt = 0f;
                 _mode = TabletScreenMode.Drone;
-                _statusLine = "REMOTE LINK ACTIVE";
-                if (Gui.UpgradeInput.WasPressed(keybinds?.TabletBack))
+                _currentTab = FieldTabletTab.Drone;
+                if (Gui.UpgradeInput.WasPressed(keybinds?.DronePilotExit))
                 {
                     FieldTabletAudio.PlayBack();
                     fireTabletActionGesture?.Invoke();
                     CourierDronePatch.StopLocalPilotMode(notifyOwner: false);
-                    _statusLine = "REMOTE LINK CLOSED";
+                    _nextDynamicTextRefreshAt = 0f;
                 }
                 return;
+            }
+
+            if (_pilotReleasedListHold)
+            {
+                _pilotReleasedListHold = false;
+                FieldOperationsTabletPatch.TrySetListActionReadyHold(ActsOnRows(_mode));
             }
 
             if (_mode == TabletScreenMode.Boot)
                 return;
 
+            // Rule 8: while the target screen shows, only the primary action, Back (splice abort)
+            // and the stow key act; tab, list, zoom and Enter reads are ignored.
+            StepAim(player, readInputs: true, fireTabletActionGesture);
+            if (AimMachine.ShowsTarget)
+            {
+                UpdateUplinkChannel(player);
+                return;
+            }
+
             bool up = Gui.UpgradeInput.WasPressed(keybinds?.TabletUp);
             bool down = Gui.UpgradeInput.WasPressed(keybinds?.TabletDown);
-            bool primaryAction = Gui.UpgradeInput.WasPressed(keybinds?.TabletPrimaryAction);
-            bool activate = Gui.UpgradeInput.WasPressed(keybinds?.TabletActivate)
-                || (_mode == TabletScreenMode.Scan && primaryAction);
+            bool activate = Gui.UpgradeInput.WasPressed(keybinds?.TabletActivate);
             bool back = Gui.UpgradeInput.WasPressed(keybinds?.TabletBack);
             bool previousTab = Gui.UpgradeInput.WasPressed(keybinds?.TabletPreviousTab);
             bool nextTab = Gui.UpgradeInput.WasPressed(keybinds?.TabletNextTab);
@@ -75,168 +101,119 @@ namespace Y4NGZUpgrades.Patches
 
             switch (_mode)
             {
-                case TabletScreenMode.Scan:
-                    if (activate && _currentTarget.IsValid)
-                        BeginTargetSplice(fireTabletActionGesture);
-                    break;
-                case TabletScreenMode.Hack:
-                    if (back && _hackSolvedAt <= 0f)
-                    {
-                        StopHack("aborted");
-                        FieldTabletAudio.PlayBack();
-                        _statusLine = "SPLICE ABORTED";
-                    }
-                    break;
                 case TabletScreenMode.Radar:
-                    HandleMapInputs(mouse, up, down);
+                    HandleMapInputs(mouse);
                     break;
                 case TabletScreenMode.Drone:
-                    HandleMapZoomKeys(mouse);
-                    if (activate)
-                    {
-                        FieldTabletAudio.PlaySelect();
-                        if (CourierDroneUpgrade.IsUnlocked())
-                        {
-                            EnterCommandScreen();
-                            fireTabletActionGesture?.Invoke();
-                            _statusLine = "DRONE COMMAND";
-                        }
-                        else
-                        {
-                            _statusLine = "DRONE MODULE LOCKED";
-                        }
-                    }
+                    HandleDroneInputs(player, mouse, up, down, activate, fireTabletActionGesture);
                     break;
-                case TabletScreenMode.Command:
-                    HandleCommandScreenInputs(player, mouse, up, down, activate, back, fireTabletActionGesture);
-                    break;
-                case TabletScreenMode.Mainframe:
+                case TabletScreenMode.Ops:
+                case TabletScreenMode.Crew:
+                case TabletScreenMode.Facility:
                     HandleMainframeInputs(player, up, down, activate, back, fireTabletActionGesture);
                     break;
             }
 
-            UpdateSpliceChannel();
             UpdateUplinkChannel(player);
         }
 
         private static int TabIndexForMode(TabletScreenMode mode)
+            => FieldTabletLayout.TabIndexFor(ViewForMode(mode), Tabs);
+
+        private static FieldTabletView ViewForMode(TabletScreenMode mode)
         {
             switch (mode)
             {
-                case TabletScreenMode.Radar: return 1;
-                case TabletScreenMode.Drone:
-                case TabletScreenMode.Command: return 2;
-                case TabletScreenMode.Mainframe: return 3;
-                default: return 0;
+                case TabletScreenMode.Radar: return FieldTabletView.Map;
+                case TabletScreenMode.Drone: return FieldTabletView.Drone;
+                case TabletScreenMode.Ops: return FieldTabletView.Ops;
+                case TabletScreenMode.Crew: return FieldTabletView.Crew;
+                case TabletScreenMode.Facility:
+                    return _uplinkEstablished ? FieldTabletView.Facility
+                        : _uplinkChannelActive ? FieldTabletView.FacilityLinking : FieldTabletView.FacilityLink;
+                default: return FieldTabletView.Boot;
             }
+        }
+
+        private static TabletScreenMode ModeForTab(FieldTabletTab tab)
+        {
+            switch (tab)
+            {
+                case FieldTabletTab.Ops: return TabletScreenMode.Ops;
+                case FieldTabletTab.Facility: return TabletScreenMode.Facility;
+                case FieldTabletTab.Drone: return TabletScreenMode.Drone;
+                default: return LandingMode;
+            }
+        }
+
+        private static void RefreshAvailableTabs()
+        {
+            bool facility = IsCompanyPresent();
+            bool drone = CourierDroneUpgrade.IsUnlocked();
+            if (_tabs != null && facility == _facilityTabPresent && drone == _droneTabPresent)
+                return;
+            _facilityTabPresent = facility;
+            _droneTabPresent = drone;
+            _tabs = FieldTabletLayout.TabsFor(facility, drone);
+            FieldTabletTab resolved = FieldTabletLayout.ResolveTab(_currentTab, _tabs);
+            if (resolved != _currentTab)
+                EnterTab(resolved);
         }
 
         private static void SwitchTab(int delta)
         {
-            if (_mode == TabletScreenMode.Hack)
-                StopHack("tab-switch");
-            if (_mode == TabletScreenMode.Command)
-                FieldOperationsTabletPatch.TrySetCommandScreenActionReadyHold(false);
-            if (_uplinkChannelActive)
-            {
-                _uplinkChannelActive = false;
-                _uplinkProgress = 0f;
-                _mainframeStatus = "UPLINK ABORTED";
-            }
-
-            int tab = TabIndexForMode(_mode) + delta;
-            if (tab < 0)
-                tab += FieldTabletLayout.TabNames.Length;
-            tab %= FieldTabletLayout.TabNames.Length;
-
-            switch (tab)
-            {
-                case 0:
-                    _mode = TabletScreenMode.Scan;
-                    _statusLine = "SCAN READY";
-                    break;
-                case 1:
-                    _mode = TabletScreenMode.Radar;
-                    _statusLine = "INTERIOR MAP";
-                    break;
-                case 2:
-                    _mode = TabletScreenMode.Drone;
-                    _statusLine = "DRONE LINK";
-                    break;
-                default:
-                    _mode = TabletScreenMode.Mainframe;
-                    _mainframeView = MainframeView.Root;
-                    _mainframeSelection = 0;
-                    _mainframeWindowStart = 0;
-                    _nextMainframeRowsRefreshAt = 0f;
-                    _statusLine = "MAINFRAME";
-                    // Raise the tablet for the reading-heavy mainframe screen.
-                    FieldOperationsTabletPatch.TrySetCommandScreenActionReadyHold(true);
-                    break;
-            }
-
-            if (_mode != TabletScreenMode.Mainframe && _mode != TabletScreenMode.Command)
-                FieldOperationsTabletPatch.TrySetCommandScreenActionReadyHold(false);
+            int current = TabIndexForMode(_mode);
+            int tab = FieldTabletListWindow.Wrap(current < 0 ? 0 : current, delta, Tabs.Length);
+            EnterTab(Tabs[tab]);
         }
 
-        private static void HandleMapInputs(Mouse mouse, bool up, bool down)
+        private static void EnterTab(FieldTabletTab tab)
         {
-            // Zoom: up/down (nothing else is selectable on the MAP tab), +/- keys, or scroll.
-            if (up)
-            {
-                AdjustRadarZoom(0.12f);
-                FieldTabletAudio.PlayMovement();
-            }
-            if (down)
-            {
-                AdjustRadarZoom(-0.12f);
-                FieldTabletAudio.PlayMovement();
-            }
-            HandleMapZoomKeys(mouse);
+            tab = FieldTabletLayout.ResolveTab(tab, Tabs);
+            if (_mode != TabletScreenMode.Boot && tab == _currentTab)
+                return;
+            AbortUplink();
+            _currentTab = tab;
+            _mode = ModeForTab(tab);
+            _mainframeView = MainframeView.Root;
+            ResetListSelection();
+            _commandSelection = 0;
+            _commandWindowStart = 0;
+            if (tab == FieldTabletTab.Ops)
+                RefreshScrapCheck();
+            FieldOperationsTabletPatch.TrySetListActionReadyHold(ActsOnRows(_mode));
         }
 
-        private static void HandleMapZoomKeys(Mouse mouse)
-        {
-            if (Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.TabletZoomIn))
-            {
-                AdjustRadarZoom(0.12f);
-                FieldTabletAudio.PlayMovement();
-            }
-            if (Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.TabletZoomOut))
-            {
-                AdjustRadarZoom(-0.12f);
-                FieldTabletAudio.PlayMovement();
-            }
+        // The tabs whose rows the player selects and runs keep the tablet raised in the action-ready
+        // pose (CREW is reached from OPS).
+        private static bool ActsOnRows(TabletScreenMode mode)
+            => mode == TabletScreenMode.Ops || mode == TabletScreenMode.Crew
+                || mode == TabletScreenMode.Facility || mode == TabletScreenMode.Drone;
 
-            if (mouse != null)
-            {
-                float scroll = Mouse.current != null ? Mouse.current.scroll.ReadValue().y : 0f;
-                if (Mathf.Abs(scroll) > 0.01f)
-                {
-                    AdjustRadarZoom(Mathf.Sign(scroll) * 0.12f);
-                    FieldTabletAudio.PlayMovement();
-                }
-            }
+        // MAP: the zoom keys or the mouse wheel; the arrow keys select nothing and zoom nothing here.
+        private static void HandleMapInputs(Mouse mouse)
+        {
+            Gui.IngameKeybinds keybinds = Gui.Plugin.Keybinds;
+            float step = FieldTabletMapZoom.MapZoomStep(
+                Gui.UpgradeInput.WasPressed(keybinds?.TabletZoomIn),
+                Gui.UpgradeInput.WasPressed(keybinds?.TabletZoomOut),
+                mouse != null ? mouse.scroll.ReadValue().y : 0f);
+            if (step == 0f)
+                return;
+            AdjustRadarZoom(step);
+            FieldTabletAudio.PlayMovement();
         }
 
         private static void AdjustRadarZoom(float delta)
         {
             _radarZoom = Mathf.Clamp(_radarZoom + delta, 0.65f, 2.35f);
+            _nextDynamicTextRefreshAt = 0f;
             _nextRadarRenderAt = 0f;
         }
 
-        private static void HandleCommandScreenInputs(PlayerControllerB player, Mouse mouse, bool up, bool down, bool activate, bool back, Action fireTabletActionGesture)
+        // DRONE: the provider's command rows, selected and run on the tab itself.
+        private static void HandleDroneInputs(PlayerControllerB player, Mouse mouse, bool up, bool down, bool activate, Action fireTabletActionGesture)
         {
-            if (back)
-            {
-                FieldTabletAudio.PlayBack();
-                FieldOperationsTabletPatch.TrySetCommandScreenActionReadyHold(false);
-                _mode = TabletScreenMode.Drone;
-                _statusLine = "DRONE LINK";
-                fireTabletActionGesture?.Invoke();
-                return;
-            }
-
             if (up)
             {
                 MoveCommandSelection(-1);
@@ -264,60 +241,29 @@ namespace Y4NGZUpgrades.Patches
             ExecuteSelectedCommand(player, fireTabletActionGesture);
         }
 
-        private static void EnterCommandScreen()
-        {
-            if (_mode == TabletScreenMode.Command)
-                return;
-
-            if (_mode == TabletScreenMode.Hack)
-                StopHack("command-screen");
-
-            _modeBeforeCommand = _mode == TabletScreenMode.Boot || _mode == TabletScreenMode.Hack
-                ? TabletScreenMode.Scan
-                : _mode;
-            _commandSelection = 0;
-            _commandWindowStart = 0;
-            _nextCommandEntriesRefreshAt = 0f;
-            _mode = TabletScreenMode.Command;
-            FieldOperationsTabletPatch.TrySetCommandScreenActionReadyHold(true);
-        }
-
         private static void ExecuteSelectedCommand(PlayerControllerB player, Action fireTabletActionGesture)
         {
-            int count = CourierDronePatch.GetTabletCommandEntries(player, CommandEntries);
-            _commandEntryCount = count;
-            if (count <= 0)
+            if (RefreshCommandRows() <= 0)
             {
-                _statusLine = "NO COMMANDS";
                 FieldTabletAudio.PlaySelect();
                 return;
             }
 
-            _commandSelection = Mathf.Clamp(_commandSelection, 0, count - 1);
-            CourierDronePatch.TabletCommandEntry entry = CommandEntries[_commandSelection];
+            CourierDroneCommandRow entry = CommandEntries[_commandSelection];
             fireTabletActionGesture?.Invoke();
             if (!entry.Available)
             {
-                _statusLine = string.IsNullOrWhiteSpace(entry.Reason) ? "COMMAND LOCKED" : entry.Reason;
                 FieldTabletAudio.PlaySelect();
                 return;
             }
 
-            if (CourierDronePatch.TryExecuteTabletCommand(player, entry.Type))
+            if (CourierDroneApi.Execute(entry.Command))
             {
-                if (entry.Type == CourierDronePatch.CourierCommandType.Spawn)
+                if (entry.Command == CourierDroneCommand.Summon)
                     FieldTabletAudio.PlayDroneSummon();
                 else
                     FieldTabletAudio.PlayDroneCommand();
-                _statusLine = entry.Type == CourierDronePatch.CourierCommandType.Pilot
-                    ? "REMOTE LINK ACTIVE"
-                    : entry.Label + " SENT";
-                FieldOperationsTabletPatch.TrySetCommandScreenActionReadyHold(false);
-                _mode = entry.Type == CourierDronePatch.CourierCommandType.Pilot
-                    ? TabletScreenMode.Drone
-                    : _modeBeforeCommand == TabletScreenMode.Command || _modeBeforeCommand == TabletScreenMode.Hack || _modeBeforeCommand == TabletScreenMode.Boot
-                    ? TabletScreenMode.Drone
-                    : _modeBeforeCommand;
+                _nextDynamicTextRefreshAt = 0f;
             }
             else
             {
@@ -327,114 +273,51 @@ namespace Y4NGZUpgrades.Patches
 
         private static void MoveCommandSelection(int delta)
         {
-            int count = CourierDronePatch.GetTabletCommandEntries(GameNetworkManager.Instance?.localPlayerController, CommandEntries);
-            _commandEntryCount = count;
+            int count = RefreshCommandRows();
             if (count <= 0)
-            {
-                _commandSelection = 0;
                 return;
-            }
 
-            _commandSelection = (_commandSelection + delta) % count;
-            if (_commandSelection < 0)
-                _commandSelection += count;
+            _commandSelection = FieldTabletListWindow.Wrap(_commandSelection, delta, count);
+            _nextDynamicTextRefreshAt = 0f;
         }
 
-        private static void BeginTargetSplice(Action fireTabletActionGesture)
+        // The DRONE rows: the provider's commands mapped through FieldTabletDronePlan into the reused
+        // CommandRows, on the text tick and on every press. Returns the row count.
+        private static int RefreshCommandRows()
         {
-            if (_hackHoldActive || !_currentTarget.IsValid)
-                return;
-
-            _hackHoldActive = true;
-            _hackTarget = _currentTarget;
-            _hackProgress = 0f;
-            _hackSolvedAt = 0f;
-            _hackResult = string.Empty;
-            _hackResultFailed = false;
-            _hackStatusDetail = string.Empty;
-            _statusLine = "SPLICING";
-            _mode = TabletScreenMode.Hack;
-            FieldTabletAudio.PlayHack();
-            fireTabletActionGesture?.Invoke();
+            int count = CourierDroneApi.GetCommandRows(CommandEntries);
+            CommandRows.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                CourierDroneCommandRow entry = CommandEntries[i];
+                CommandRows.Add(FieldTabletDronePlan.Row(entry.Label, entry.Available, entry.Locked, entry.Reason));
+            }
+            _commandSelection = count > 0 ? Mathf.Clamp(_commandSelection, 0, count - 1) : 0;
+            _commandWindowStart = FieldTabletListWindow.Resolve(_commandWindowStart, _commandSelection, count, FieldTabletLayout.VisibleRows);
+            return count;
         }
 
-        // Enter-started channel: runs while the reticle stays on the same target;
-        // BACKSPACE or losing the target aborts.
-        private static void UpdateSpliceChannel()
-        {
-            if (!_hackHoldActive || _mode != TabletScreenMode.Hack)
-                return;
-            if (_hackSolvedAt > 0f)
-                return;
-
-            bool sameTarget = _currentTarget.IsValid
-                && _hackTarget.Root != null
-                && _currentTarget.Root == _hackTarget.Root;
-            if (!sameTarget)
-            {
-                StopHack("target-lost");
-                _statusLine = "LINK LOST";
-                return;
-            }
-
-            _hackTarget.Distance = _currentTarget.Distance;
-            _hackProgress += Time.deltaTime / TargetSpliceSeconds;
-            if (_hackProgress < 1f)
-                return;
-
-            _hackProgress = 1f;
-            _hackSolvedAt = Time.unscaledTime;
-            // A camera splice only sends a request; the host's answer replaces this readout from
-            // OnMainframeActionResult (possibly synchronously, on a host), so it is set first.
-            bool cameraSplice = _hackTarget.Kind == TabletHackTargetKind.CctvCamera;
-            // An earlier splice's refusal must not show on this one while it awaits the host.
-            if (cameraSplice)
-            {
-                _hackResult = "AWAITING HOST";
-                _hackResultFailed = false;
-                _hackStatusDetail = string.Empty;
-            }
-            bool applied = TryNotifyHackSuccess();
-            if (applied
-                && _hackTarget.Kind != TabletHackTargetKind.Mainframe
-                && _hackTarget.Kind != TabletHackTargetKind.CctvCamera)
-            {
-                UnityEngine.Object hackedTarget = _hackTarget.Root != null
-                    ? _hackTarget.Root
-                    : _hackTarget.Component;
-                EmployeeStatistics.RecordDeviceHacked(hackedTarget);
-            }
-            if (!cameraSplice || !applied)
-            {
-                _hackResult = applied ? "ACCESS GRANTED" : "ACCESS FAILED";
-                _hackResultFailed = !applied;
-            }
-            _statusLine = "SCAN READY";
-        }
-
-        // Enter-started 10 s uplink channel; aborts on BACKSPACE, tab switch,
+        // Enter-started uplink channel (FieldTabletFacilityPlan.UplinkSeconds); aborts on BACKSPACE, tab switch,
         // leaving the facility, or death.
         private static void UpdateUplinkChannel(PlayerControllerB player)
         {
             if (!_uplinkChannelActive)
                 return;
 
-            if (_mode != TabletScreenMode.Mainframe || player == null || player.isPlayerDead || !player.isInsideFactory)
+            if (_mode != TabletScreenMode.Facility || player == null || player.isPlayerDead || !player.isInsideFactory)
             {
-                _uplinkChannelActive = false;
-                _uplinkProgress = 0f;
-                _mainframeStatus = "UPLINK ABORTED";
+                AbortUplink();
                 return;
             }
 
-            _uplinkProgress += Time.deltaTime / UplinkSeconds;
+            _uplinkProgress += Time.deltaTime / FieldTabletFacilityPlan.UplinkSeconds;
             if (_uplinkProgress < 1f)
                 return;
 
             _uplinkChannelActive = false;
             _uplinkProgress = 0f;
             _uplinkEstablished = true;
-            _mainframeStatus = "UPLINK ESTABLISHED";
+            ResetListSelection();
         }
     }
 }

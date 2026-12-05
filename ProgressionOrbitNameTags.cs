@@ -38,16 +38,20 @@ namespace Y4NGZUpgrades
                 return;
             }
 
-            ProgressionRankSync.RegisterNetworkHandlers();
+            bool showTags = Plugin.ProgressionConfig?.ShowOrbitNameTags?.Value ?? true;
             if (Time.unscaledTime >= _nextRefreshTime)
             {
                 _nextRefreshTime = Time.unscaledTime + RefreshInterval;
                 ProgressionRankSync.PublishLocalRank();
                 ProgressionRankSync.RequestAllRanksFromServer();
-                RefreshTagSet(round, local);
+                if (showTags)
+                    RefreshTagSet(round, local);
             }
 
-            UpdateTagTransforms(local);
+            if (showTags)
+                UpdateTagTransforms(local);
+            else
+                ClearAll();
         }
 
         /// <summary>
@@ -66,24 +70,20 @@ namespace Y4NGZUpgrades
         internal static void OnRoundStarted()
         {
             ClearAll();
-            ProgressionRankSync.RegisterNetworkHandlers();
             ProgressionRankSync.PublishLocalRank();
             ProgressionRankSync.RequestAllRanksFromServer();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void OnEndOfGame()
+        internal static void OnEndOfGame()
         {
             ClearAll();
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void OnDisconnect()
+        internal static void OnDisconnected()
         {
             ClearAll();
             ProgressionRankSync.Clear();
+            UITheme.RoundEndRankBridge.Clear();
         }
 
         private static void RefreshTagSet(StartOfRound round, PlayerControllerB local)

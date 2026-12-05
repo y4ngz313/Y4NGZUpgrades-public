@@ -8,9 +8,9 @@ using BepInEx.Configuration;
 namespace Y4NGZUpgrades.Config
 {
     /// <summary>
-    /// Owns the single Gale-visible Y4NGZUpgrades.cfg file and losslessly imports all earlier
-    /// layouts: the fine-grained unified sections, the 31 focused split files, and the original
-    /// com.y4ngz.upgrades.cfg monolith. Sources are retired only after grouped values are saved.
+    /// Owns the single Gale-visible Y4NGZUpgrades.cfg file: binds every setting into its group,
+    /// carries a setting whose group moved or whose key prefix was renamed, runs the one-time
+    /// default migrations, and prunes every section that is not a live group.
     /// </summary>
     internal static class Y4NGZConfigFiles
     {
@@ -18,46 +18,64 @@ namespace Y4NGZUpgrades.Config
             new Dictionary<string, Y4NGZConfigScope>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<ConfigFile> Files = new List<ConfigFile>(1);
 
-        private static ConfigFile _legacyRoot;
         private static ConfigFile _unifiedRoot;
         private static LegacyConfigDocument _unifiedDocument;
         private static bool _initialized;
         private static bool _completed;
 
-        // #435 renamed-group and #442 moved-group migration. Old copies are retired in one batch
-        // behind one backup; the old-tier-default price rule runs until its one-time sidecar
-        // marker exists, and never applies to a renamed-group copy.
+        // Moved-group migration. Old copies are retired in one batch behind one backup.
         private static readonly List<ConfigEntryBase> PendingGroupRetirements = new List<ConfigEntryBase>();
         private static readonly HashSet<string> BackedUpBeforeRetiring =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private static bool _movedDefaultsMarked;
-        private static bool _movedPriceRowsBound;
-        private static int _renamedValues;
         private static int _movedValues;
-        private static int _movedDefaultsReplaced;
 
-        // #455 XP Sources default migration. The stamp is read once at startup; the pass runs
-        // while SaveOnConfigSet is off, so CompleteMigration's save persists it in one batch and
-        // stamps the profile afterwards.
+        private const string RetiredSlideRestoreSection = "Animation Restore";
+        private static readonly string[] RetiredSlideRestoreKeys =
+        {
+            "State Mode",
+            "Post-Restore Diagnostics",
+            "Camera Baseline",
+            "Restore Camera Rotation",
+            "Restore Visor Pose"
+        };
+
+        // XP Sources keys of the cut Defuse contract, as the group writes them.
+        private static readonly string[] RetiredDefuseKeys =
+        {
+            "Defuse Correct Wire - Enabled",
+            "Defuse Correct Wire - XP Per Wire",
+            "Defuse Correct Code - Enabled",
+            "Defuse Correct Code - XP",
+            "Contract Completion Multipliers - Defuse"
+        };
+
+        // XP Sources default migration. The stamp is read once at startup; the pass runs while
+        // SaveOnConfigSet is off, so CompleteMigration's save persists it in one batch and stamps
+        // the profile afterwards.
         private static int _xpSourceDefaultsStamp;
         private static bool _xpSourceDefaultsPassRan;
 
-        // #493 LGU Upgrade Layout default migration. Same shape: the marker is read once at
-        // startup, the bound value changes in memory, and CompleteMigration stamps after its save.
+        // LGU Upgrade Layout default migration. Same shape: the marker is read once at startup,
+        // the bound value changes in memory, and CompleteMigration stamps after its save.
         private static bool _lguLayoutDefaultStamped;
         private static bool _lguLayoutDefaultPassRan;
         private static bool _lguLayoutDefaultStampPending;
 
-        internal static LegacyConfigDocument Legacy { get; private set; }
+        // Re-tier price default migration. Same shape: the stamp is read once at startup, each
+        // re-tiered row's existing price keys are judged on the row's first resolution this boot,
+        // and CompleteMigration stamps after its save once every row has been judged.
+        private static int _upgradePriceDefaultsStamp;
+        private static readonly HashSet<string> UpgradePriceDefaultsJudged =
+            new HashSet<string>(StringComparer.Ordinal);
+
         internal static Y4NGZConfigScope PlayerMenu { get; private set; }
         internal static Y4NGZConfigScope Progression { get; private set; }
         internal static Y4NGZConfigScope XpSources { get; private set; }
-        internal static Y4NGZConfigScope Lucky8 { get; private set; }
+        internal static Y4NGZConfigScope Fire { get; private set; }
 
         /// <summary>
-        /// The Late Game Upgrades group. #442 shipped it as [General]; every LGU scope carries its
-        /// [General] copy over (<see cref="Y4NGZConfigScope.RenamedFromGroupName"/>). A switch that
-        /// lived elsewhere before binds through <see cref="Y4NGZConfigScope.MovedFrom"/>.
+        /// The Late Game Upgrades group. A switch that lived elsewhere before binds through
+        /// <see cref="Y4NGZConfigScope.MovedFrom"/>.
         /// </summary>
         internal static Y4NGZConfigScope Lgu { get; private set; }
 
@@ -68,51 +86,34 @@ namespace Y4NGZUpgrades.Config
 
         internal static IReadOnlyCollection<ConfigFile> All => Files;
 
-        internal static void Initialize(ConfigFile legacyRoot, BepInPlugin ownerMetadata)
+        internal static void Initialize(BepInPlugin ownerMetadata)
         {
             if (_initialized)
                 return;
 
             _initialized = true;
-            _legacyRoot = legacyRoot ?? throw new ArgumentNullException(nameof(legacyRoot));
-            Legacy = LegacyConfigDocument.Load(_legacyRoot.ConfigFilePath);
             Directory.CreateDirectory(ConfigDirectoryPath);
 
             _unifiedDocument = LegacyConfigDocument.Load(UnifiedConfigPath);
-            _movedDefaultsMarked = Y4NGZConfigMigration.HasMovedDefaultsMarker(ConfigDirectoryPath);
-            _xpSourceDefaultsStamp = Y4NGZConfigMigration.ReadXpSourceDefaultsStamp(ConfigDirectoryPath);
+            _xpSourceDefaultsStamp = Y4NGZConfigMigration.ReadXpSourceDefaultsStamp(
+                ConfigDirectoryPath,
+                exception => WarnStampUnreadable(
+                    XpSourceDefaultsMigration.MarkerFileName,
+                    "the XP source default pass (values equal to an old shipped default change)",
+                    exception));
             _lguLayoutDefaultStamped = Y4NGZConfigMigration.HasLguLayoutDefaultMarker(ConfigDirectoryPath);
+            _upgradePriceDefaultsStamp = ReadUpgradePriceDefaultsStamp(ConfigDirectoryPath);
             _unifiedRoot = new ConfigFile(UnifiedConfigPath, saveOnInit: false, ownerMetadata)
             {
                 SaveOnConfigSet = false
             };
             Files.Add(_unifiedRoot);
 
-            PlayerMenu = OpenScope(
-                Y4NGZConfigLayout.PlayerMenuScopeName,
-                string.Empty,
-                Y4NGZConfigLayout.PlayerMenuScopeName,
-                Y4NGZConfigLayout.LegacyPlayerMenuFileName);
-            Progression = OpenScope(
-                Y4NGZConfigLayout.ProgressionScopeName,
-                string.Empty,
-                Y4NGZConfigLayout.ProgressionScopeName,
-                Y4NGZConfigLayout.LegacyProgressionFileName);
-            XpSources = OpenScope(
-                Y4NGZConfigLayout.XpSourcesScopeName,
-                string.Empty,
-                Y4NGZConfigLayout.XpSourcesScopeName,
-                Y4NGZConfigLayout.LegacyXpSourcesFileName);
-            Lucky8 = OpenScope(
-                Y4NGZConfigLayout.Lucky8ScopeName,
-                string.Empty,
-                Y4NGZConfigLayout.Lucky8ScopeName,
-                Y4NGZConfigLayout.LegacyLucky8FileName);
-            Lgu = OpenScope(
-                Y4NGZConfigLayout.LguScopeName,
-                string.Empty,
-                Y4NGZConfigLayout.LguScopeName,
-                string.Empty);
+            PlayerMenu = OpenScope(Y4NGZConfigLayout.PlayerMenuScopeName, string.Empty);
+            Progression = OpenScope(Y4NGZConfigLayout.ProgressionScopeName, string.Empty);
+            XpSources = OpenScope(Y4NGZConfigLayout.XpSourcesScopeName, string.Empty);
+            Lgu = OpenScope(Y4NGZConfigLayout.LguScopeName, string.Empty);
+            Fire = OpenScope(Y4NGZConfigLayout.FireScopeName, string.Empty);
         }
 
         internal static Y4NGZConfigScope Upgrade(UpgradeCatalogTable.Entry entry)
@@ -120,44 +121,19 @@ namespace Y4NGZUpgrades.Config
             if (entry == null)
                 throw new ArgumentNullException(nameof(entry));
             EnsureInitialized();
-            // Rows that were renamed. The previous display name is what the earlier layouts used
-            // for the section, the split file name and the grouped key prefix, so without it the
-            // rename-migration branch in BindMigrated is never taken and the old customised values
-            // are orphaned. F-INFRA-12 adds "veteran": it shipped as "Veteran" before #364 renamed
-            // it to "Overachiever", and "Veteran" is now quota_guard's display name - so the old
-            // keys were left for quota_guard to adopt instead of migrating to their own row.
+            // Rows whose display name changed keep reading the keys a released file holds under
+            // the earlier name, which is their grouped key prefix; without it those customised
+            // values would be orphaned.
             //
-            // #435: the identity is the row's immutable ConfigName, never its visible title. The
-            // title is now conditional (a native family can sell a unique-only variant under a
-            // different name) and the imported rows dropped their "LGU " prefix, which would
+            // Otherwise the identity is the row's immutable ConfigName, never its visible title.
+            // The title is conditional (a native family can sell a unique-only variant under a
+            // different name) and the imported rows' titles have no "LGU " prefix, which would
             // otherwise collide native and imported Quick Hands and Deeper Pockets on one key.
             string previousName =
                 entry.Id == "adrenaline_rush" ? "Adrenaline Rush" :
                 entry.Id == "veteran" ? "Veteran" :
                 entry.ConfigName;
-            // #442: every imported row moved out of its class group; it now lives in LGU, which
-            // #442 shipped as General. Its previous group and the tier its old default prices came
-            // from are an explicit table, never its live class: Fedora Suit and Beekeeper also
-            // changed class in the same release.
-            string group = Y4NGZConfigLayout.UpgradeGroupName(entry);
-            string previousGroup = entry.TreeClass.ToString();
-            int previousTier = 0;
-            if (group != previousGroup
-                && Y4NGZConfigMigration.TryGetLguPreviousPlacement(entry.Id, out string placedGroup, out int placedTier))
-            {
-                previousGroup = placedGroup;
-                previousTier = placedTier;
-            }
-
-            string previousScope = Y4NGZConfigLayout.GroupedKey(previousGroup, previousName, string.Empty);
-            return OpenScope(
-                group,
-                entry.ConfigName,
-                previousScope,
-                previousScope + ".cfg",
-                previousName,
-                previousGroup,
-                previousTier);
+            return OpenScope(Y4NGZConfigLayout.UpgradeGroupName(entry), entry.ConfigName, previousName);
         }
 
         internal static Y4NGZConfigScope Upgrade(string stableId)
@@ -170,16 +146,14 @@ namespace Y4NGZUpgrades.Config
             string section,
             string key,
             T defaultValue,
-            string description,
-            params LegacyConfigKey[] legacyKeys)
+            string description)
         {
             return BindMigrated(
                 target,
                 section,
                 key,
                 defaultValue,
-                new ConfigDescription(description),
-                legacyKeys);
+                new ConfigDescription(description));
         }
 
         internal static ConfigEntry<T> BindMigrated<T>(
@@ -187,8 +161,7 @@ namespace Y4NGZUpgrades.Config
             string section,
             string key,
             T defaultValue,
-            ConfigDescription description,
-            params LegacyConfigKey[] legacyKeys)
+            ConfigDescription description)
         {
             EnsureInitialized();
             if (target == null)
@@ -198,7 +171,7 @@ namespace Y4NGZUpgrades.Config
             string targetKey = target.Key(section, key);
             // A later catalog pass re-binds every row. Hand back the live entry untouched: the
             // document is a boot-time snapshot, and re-running a migration from it would
-            // overwrite whatever the player has changed since (#442 idempotence).
+            // overwrite whatever the player has changed since.
             if (_unifiedRoot.ContainsKey(new ConfigDefinition(targetSection, targetKey)))
                 return _unifiedRoot.Bind(targetSection, targetKey, defaultValue, description);
 
@@ -208,11 +181,9 @@ namespace Y4NGZUpgrades.Config
                 targetKey,
                 defaultValue,
                 description);
-            if (target.HasRenamedGroup || target.HasPreviousGroup)
+            if (target.HasPreviousGroup)
             {
-                if (target.PreviousTier > 0)
-                    _movedPriceRowsBound = true;
-                bool moved = TryMoveGroupCopies(target, section, key, targetKey, defaultValue, description, entry);
+                bool moved = TryMoveGroupCopies(target, section, key, defaultValue, description, entry);
                 if (_completed)
                     FinishMovedGroupMigration();
                 if (moved)
@@ -226,78 +197,34 @@ namespace Y4NGZUpgrades.Config
                     _unifiedDocument, targetSection, targetKey, target.PreviousKey(section, key), out T renamed))
             {
                 entry.Value = renamed;
-                return entry;
             }
 
-            if (!Y4NGZConfigMigration.TryGetFallback(
-                    _unifiedDocument,
-                    target.PreviousSection(section),
-                    key,
-                    target.SplitDocument,
-                    section,
-                    key,
-                    Legacy,
-                    legacyKeys,
-                    out T migrated,
-                    out Y4NGZConfigMigrationSource source))
-            {
-                return entry;
-            }
-
-            entry.Value = migrated;
-            string sourceName = source == Y4NGZConfigMigrationSource.PreviousUnified
-                ? Y4NGZConfigLayout.UnifiedFileName
-                : source == Y4NGZConfigMigrationSource.SplitFile
-                    ? target.LegacySplitFileName
-                    : Path.GetFileName(_legacyRoot.ConfigFilePath);
-            string sourceSection = source == Y4NGZConfigMigrationSource.PreviousUnified
-                ? target.PreviousSection(section)
-                : section;
-            Plugin.Log?.LogInfo(
-                $"[Config] Migrated {sourceName} [{sourceSection}] {key} -> "
-                + $"{Y4NGZConfigLayout.UnifiedFileName} [{targetSection}] {targetKey}.");
             return entry;
         }
 
         /// <summary>
-        /// A key whose group was renamed (#435) or moved (#442) keeps its name. Each older copy
-        /// of this key is adopted and queued for retirement whether or not it supplies the value,
-        /// so no orphan outlives the move; nothing else in an older group is touched. The newest
-        /// copy wins: see <see cref="Y4NGZConfigScope.ResolveGroupMove{T}"/>.
+        /// A key whose group moved keeps its name. The older copy is adopted and queued for
+        /// retirement whether or not it supplies the value, so no orphan outlives the move; nothing
+        /// else in the older group is touched. The newest copy wins: see
+        /// <see cref="Y4NGZConfigScope.ResolveGroupMove{T}"/>.
         /// </summary>
         private static bool TryMoveGroupCopies<T>(
             Y4NGZConfigScope target,
             string section,
             string key,
-            string targetKey,
             T defaultValue,
             ConfigDescription description,
             ConfigEntry<T> entry)
         {
-            string previousKey = target.PreviousKey(section, key);
             Y4NGZGroupMove move = target.ResolveGroupMove(
-                _unifiedDocument, section, key, defaultValue, _movedDefaultsMarked, out T value);
-            if (move.RetiresRenamedCopy)
-                AdoptRetiringCopy(target.RenamedFromGroupName, targetKey, defaultValue, description);
+                _unifiedDocument, section, key, defaultValue, out T value);
             if (move.RetiresPreviousCopy)
-                AdoptRetiringCopy(target.PreviousGroupName, previousKey, defaultValue, description);
+                AdoptRetiringCopy(target.PreviousGroupName, target.PreviousKey(section, key), defaultValue, description);
             if (!move.Carries)
                 return false;
 
             entry.Value = value;
-            if (move.Source == Y4NGZGroupMoveSource.RenamedGroup)
-            {
-                _renamedValues++;
-                return true;
-            }
-
             _movedValues++;
-            if (_unifiedDocument.TryGet(target.PreviousGroupName, previousKey, out T stored)
-                && !EqualityComparer<T>.Default.Equals(stored, value))
-            {
-                _movedDefaultsReplaced++;
-            }
-
             return true;
         }
 
@@ -309,7 +236,7 @@ namespace Y4NGZUpgrades.Config
             PendingGroupRetirements.Add(_unifiedRoot.Bind(group, key, defaultValue, description));
         }
 
-        /// <summary>Retires the renamed and moved keys' old copies in one batch behind one backup.</summary>
+        /// <summary>Retires the moved keys' old copies in one batch behind one backup.</summary>
         private static void RetireMovedGroupKeys()
         {
             if (PendingGroupRetirements.Count > 0)
@@ -319,45 +246,50 @@ namespace Y4NGZUpgrades.Config
                 RetireBindings("lgu-group", "old copies of setting(s) that moved into the LGU group", retiring);
             }
 
-            if (_renamedValues > 0 || _movedValues > 0)
+            if (_movedValues > 0)
             {
                 Plugin.Log?.LogInfo(
-                    $"[Config] Carried {_renamedValues} setting(s) unchanged from [{Y4NGZConfigLayout.LegacyGeneralGroupName}] "
-                    + $"and {_movedValues} from their earlier groups into [{Y4NGZConfigLayout.LguScopeName}]; "
-                    + $"{_movedDefaultsReplaced} price(s) that still matched an old tier default took the new default.");
-                _renamedValues = 0;
+                    $"[Config] Carried {_movedValues} setting(s) unchanged from their earlier groups into "
+                    + $"[{Y4NGZConfigLayout.LguScopeName}].");
                 _movedValues = 0;
-                _movedDefaultsReplaced = 0;
             }
         }
 
         /// <summary>
-        /// After a save that holds the imported rows in their new group, the old-tier-default rule
-        /// has run its once: the sidecar marker makes every later move carry values verbatim.
+        /// Retires the Escape Artist animation-restore keys a released file still holds. Only keys
+        /// the file holds are adopted, so a clean file binds and backs up nothing.
         /// </summary>
-        private static void MarkMovedDefaults()
+        private static void RetireSlideRestoreKeys()
         {
-            if (!_movedPriceRowsBound || _movedDefaultsMarked)
-                return;
-            try
+            Y4NGZConfigScope scope = Upgrade("panic_slide");
+            var held = new List<ConfigEntryBase>();
+            foreach (string key in RetiredSlideRestoreKeys)
             {
-                Y4NGZConfigMigration.WriteMovedDefaultsMarker(ConfigDirectoryPath);
-                _movedDefaultsMarked = true;
+                if (_unifiedDocument.Contains(scope.GroupName, scope.Key(RetiredSlideRestoreSection, key)))
+                    held.Add(BindMigrated(scope, RetiredSlideRestoreSection, key, string.Empty, string.Empty));
             }
-            catch (Exception exception)
+
+            RetireBindings("slide-restore", "Escape Artist animation-restore setting(s)", held.ToArray());
+        }
+
+        /// <summary>Retires the cut Defuse contract's XP Sources keys a released file still holds.</summary>
+        private static void RetireDefuseKeys()
+        {
+            var held = new List<ConfigEntryBase>();
+            foreach (string key in RetiredDefuseKeys)
             {
-                Plugin.Log?.LogWarning(
-                    $"[Config] Imported upgrade settings moved, but the one-time migration marker could not be written: {exception.Message}");
+                if (_unifiedDocument.Contains(XpSources.GroupName, key))
+                    held.Add(_unifiedRoot.Bind(XpSources.GroupName, key, string.Empty, string.Empty));
             }
+
+            RetireBindings("defuse", "Defuse contract XP setting(s)", held.ToArray());
         }
 
         /// <summary>
-        /// Replaces XP Sources values that still hold a default the code has moved (#455), once
-        /// per profile. Called after the XP source bindings exist - including the legacy-section
-        /// fallback, so a value carried from an old key is judged the same way. Only in-memory
-        /// values change here; <see cref="CompleteMigration"/> saves them in one batch and then
-        /// stamps the profile. Adding a key is a row in
-        /// <see cref="XpSourceDefaultsMigration"/>, never a change here.
+        /// Replaces XP Sources values that still hold a default the code has moved, once per
+        /// profile. Called after the XP source bindings exist. Only in-memory values change here;
+        /// <see cref="CompleteMigration"/> saves them in one batch and then stamps the profile.
+        /// Adding a key is a row in <see cref="XpSourceDefaultsMigration"/>, never a change here.
         /// </summary>
         internal static void MigrateXpSourceDefaults()
         {
@@ -474,16 +406,91 @@ namespace Y4NGZUpgrades.Config
             }
         }
 
+        /// <summary>
+        /// The stamp a row's existing price keys are judged against (#701): the profile's own
+        /// stamp the first time the row resolves this boot, and the current version on every later
+        /// catalog pass, so a value the player changed since is never judged a second time.
+        /// </summary>
+        internal static int UpgradePriceDefaultsStampFor(string rowId)
+        {
+            EnsureInitialized();
+            return !string.IsNullOrEmpty(rowId) && UpgradePriceDefaultsJudged.Add(rowId)
+                ? _upgradePriceDefaultsStamp
+                : UpgradePriceDefaultsMigration.CurrentSchemaVersion;
+        }
+
+        /// <summary>
+        /// After the save that holds the migrated prices, the pass has run its once - but only if
+        /// every re-tiered row was judged this boot; otherwise the next boot judges them again.
+        /// </summary>
+        private static void MarkUpgradePriceDefaults()
+        {
+            if (!UpgradePriceDefaultsMigration.IsStale(_upgradePriceDefaultsStamp)
+                || !UpgradePriceDefaultsMigration.AllJudged(UpgradePriceDefaultsJudged.Contains))
+            {
+                return;
+            }
+
+            try
+            {
+                int stamp = UpgradePriceDefaultsMigration.NextStamp(_upgradePriceDefaultsStamp);
+                Directory.CreateDirectory(ConfigDirectoryPath);
+                File.WriteAllText(
+                    Path.Combine(ConfigDirectoryPath, UpgradePriceDefaultsMigration.MarkerFileName),
+                    UpgradePriceDefaultsMigration.FormatStamp(stamp));
+                _upgradePriceDefaultsStamp = stamp;
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Config] Re-tiered upgrade prices were migrated, but the one-time stamp could not be written: {exception.Message}");
+            }
+        }
+
+        /// <summary>
+        /// The re-tier price stamp beside the config. An unreadable or absent marker reads as the
+        /// legacy stamp, so the worst a damaged file costs is one more pass.
+        /// </summary>
+        private static int ReadUpgradePriceDefaultsStamp(string supportDirectory)
+        {
+            try
+            {
+                string path = Path.Combine(supportDirectory, UpgradePriceDefaultsMigration.MarkerFileName);
+                return File.Exists(path)
+                    ? UpgradePriceDefaultsMigration.ParseStamp(File.ReadAllText(path))
+                    : UpgradePriceDefaultsMigration.LegacySchemaVersion;
+            }
+            catch (Exception exception)
+            {
+                WarnStampUnreadable(
+                    UpgradePriceDefaultsMigration.MarkerFileName,
+                    "the re-tier price pass (prices equal to the old tier's default change)",
+                    exception);
+                return UpgradePriceDefaultsMigration.LegacySchemaVersion;
+            }
+        }
+
+        private static void WarnStampUnreadable(string markerFileName, string passWhichRuns, Exception exception)
+        {
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZUpgrades.Config] Could not read '{Path.Combine(ConfigDirectoryPath, markerFileName)}' "
+                + $"({exception.GetType().Name}: {exception.Message}); treated as the legacy stamp, so {passWhichRuns} runs again this boot; check the file's permissions.");
+            Plugin.Log?.LogDebug(exception.ToString());
+        }
+
         /// <summary>The moved-group tail for a row bound after <see cref="CompleteMigration"/>.</summary>
         private static void FinishMovedGroupMigration()
         {
-            if (PendingGroupRetirements.Count == 0 && (_movedDefaultsMarked || !_movedPriceRowsBound))
+            if (PendingGroupRetirements.Count == 0)
                 return;
             RetireMovedGroupKeys();
             _unifiedRoot.Save();
-            MarkMovedDefaults();
         }
 
+        /// <summary>
+        /// True when the grouped file read at startup already holds this key, under its live or
+        /// its earlier key prefix.
+        /// </summary>
         internal static bool TargetAlreadyDefines(
             Y4NGZConfigScope target,
             string section,
@@ -491,26 +498,8 @@ namespace Y4NGZUpgrades.Config
         {
             EnsureInitialized();
             return target != null
-                   && (_unifiedDocument.Contains(target.GroupName, target.PreviousKey(section, key))
-                       || (target.HasRenamedGroup
-                           && _unifiedDocument.Contains(target.RenamedFromGroupName, target.Key(section, key)))
-                       || (target.HasPreviousGroup
-                           && _unifiedDocument.Contains(target.PreviousGroupName, target.PreviousKey(section, key)))
-                       || Y4NGZConfigMigration.HasUserValue(
-                       _unifiedDocument,
-                       target.GroupName,
-                       target.Key(section, key),
-                       target.PreviousSection(section),
-                       key,
-                       target.SplitDocument,
-                       section,
-                       key));
-        }
-
-        internal static bool TryGetLegacy<T>(string section, string key, out T value)
-        {
-            EnsureInitialized();
-            return Legacy.TryGet(section, key, out value);
+                   && (_unifiedDocument.Contains(target.GroupName, target.Key(section, key))
+                       || _unifiedDocument.Contains(target.GroupName, target.PreviousKey(section, key)));
         }
 
         /// <summary>
@@ -577,46 +566,34 @@ namespace Y4NGZUpgrades.Config
             if (!_initialized || _completed)
                 return;
 
-            // This save is the transaction boundary. None of the source files are retired until
+            // This save is the transaction boundary: the one-time stamps are written only after
             // every live binding is safely represented in the unified file.
             RetireMovedGroupKeys();
+            RetireSlideRestoreKeys();
+            RetireDefuseKeys();
             _unifiedRoot.Save();
-            MarkMovedDefaults();
             MarkXpSourceDefaults();
+            MarkUpgradePriceDefaults();
             MarkLguLayoutDefault();
             CompactUnifiedSections();
             _unifiedRoot.SaveOnConfigSet = true;
-
-            ArchiveSplitFiles();
-            ArchiveLegacyRoot();
             _completed = true;
         }
 
         private static Y4NGZConfigScope OpenScope(
             string groupName,
             string keyPrefix,
-            string previousUnifiedScopeName,
-            string legacySplitFileName,
-            string previousKeyPrefix = null,
-            string previousGroupName = null,
-            int previousTier = 0)
+            string previousKeyPrefix = null)
         {
             EnsureInitialized();
-            // Keyed on the LIVE identity (group + key prefix), not on the previous scope name.
-            // Two rows can legitimately share a previous name - F-INFRA-12 gives "veteran" the
-            // "Veteran" that quota_guard now displays - and keying on the old name would hand the
-            // second row the first row's scope and bind its prices under the wrong prefix.
+            // Keyed on the live identity (group + key prefix), never on the previous key prefix:
+            // two rows can share a previous name, and keying on it would hand the second row the
+            // first row's scope and bind its prices under the wrong prefix.
             string cacheKey = groupName + "\n" + keyPrefix;
             if (Scopes.TryGetValue(cacheKey, out Y4NGZConfigScope existing))
                 return existing;
 
-            string splitPath = Path.Combine(ConfigDirectoryPath, legacySplitFileName);
-            var scope = new Y4NGZConfigScope(
-                groupName,
-                keyPrefix,
-                previousUnifiedScopeName,
-                legacySplitFileName,
-                LegacyConfigDocument.Load(splitPath), previousKeyPrefix, previousGroupName, previousTier);
+            var scope = new Y4NGZConfigScope(groupName, keyPrefix, previousKeyPrefix);
             Scopes[cacheKey] = scope;
             return scope;
         }
@@ -628,7 +605,7 @@ namespace Y4NGZUpgrades.Config
                 return;
 
             var allowed = new HashSet<string>(
-                Y4NGZConfigLayout.CompactionKeptGroupNames(),
+                Y4NGZConfigLayout.AllGroupNames(),
                 StringComparer.OrdinalIgnoreCase);
             string[] lines = File.ReadAllLines(source);
             IReadOnlyList<string> kept = Y4NGZConfigSectionCompaction.KeepOnlyGroups(
@@ -677,89 +654,6 @@ namespace Y4NGZUpgrades.Config
                 {
                     // Best-effort cleanup; the .tmp extension is never presented by Gale.
                 }
-            }
-        }
-
-        private static void ArchiveSplitFiles()
-        {
-            string archiveDirectory = Path.Combine(ConfigDirectoryPath, "Legacy");
-            var fileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Y4NGZConfigScope scope in Scopes.Values)
-                fileNames.Add(scope.LegacySplitFileName);
-
-            int retired = 0;
-            foreach (string fileName in fileNames)
-            {
-                string source = Path.Combine(ConfigDirectoryPath, fileName);
-                if (!File.Exists(source))
-                    continue;
-
-                try
-                {
-                    if (new FileInfo(source).Length > 0)
-                    {
-                        Directory.CreateDirectory(archiveDirectory);
-                        string archivePath = AvailableArchivePath(
-                            archiveDirectory,
-                            fileName + ".pre-unified.bak");
-                        File.Copy(source, archivePath, overwrite: false);
-                    }
-
-                    File.Delete(source);
-                    retired++;
-                }
-                catch (Exception exception)
-                {
-                    Plugin.Log?.LogWarning(
-                        $"[Config] Unified config saved, but '{fileName}' could not be archived safely: {exception.Message}");
-                }
-            }
-
-            if (retired > 0)
-            {
-                Plugin.Log?.LogInfo(
-                    $"[Config] Retired {retired} split config file(s); backups use .bak under "
-                    + $"'{archiveDirectory}'.");
-            }
-        }
-
-        private static void ArchiveLegacyRoot()
-        {
-            string source = _legacyRoot?.ConfigFilePath;
-            if (string.IsNullOrWhiteSpace(source) || !File.Exists(source))
-                return;
-
-            try
-            {
-                string archivePath = null;
-                if (new FileInfo(source).Length > 0)
-                {
-                    string archiveDirectory = Path.Combine(ConfigDirectoryPath, "Legacy");
-                    Directory.CreateDirectory(archiveDirectory);
-                    archivePath = AvailableArchivePath(
-                        archiveDirectory,
-                        "com.y4ngz.upgrades.pre-unified.cfg.bak");
-                    File.Copy(source, archivePath, overwrite: false);
-                }
-
-                // ConfigFile has no public orphan-removal API. Reloading an empty temporary file
-                // clears its in-memory orphan dictionary before deletion, preventing a later
-                // config-manager save from recreating the retired monolith.
-                File.WriteAllText(source, string.Empty);
-                _legacyRoot.Reload();
-                File.Delete(source);
-
-                string archiveMessage = archivePath == null
-                    ? "The empty legacy file was removed."
-                    : $"Original archived at '{archivePath}'.";
-                Plugin.Log?.LogInfo(
-                    $"[Config] Unified settings in {Y4NGZConfigLayout.UnifiedFileName}. "
-                    + archiveMessage);
-            }
-            catch (Exception exception)
-            {
-                Plugin.Log?.LogWarning(
-                    $"[Config] Unified config saved, but the legacy monolith could not be archived safely: {exception.Message}");
             }
         }
 

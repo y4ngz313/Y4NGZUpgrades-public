@@ -15,17 +15,14 @@ namespace Y4NGZUpgrades.Patches
     /// Host-visible Shadow Step state for every player in the lobby.
     ///
     /// WHY THIS EXISTS (#362 / S1): enemy AI runs on its owning peer, often the host. The old implementation early-returned
-    /// unless the detection result was <c>localPlayerController</c>, so a non-host client's crouch
-    /// reduction and cloak were evaluated on a machine that does not own the AI - they did nothing.
+    /// unless the detection result was <c>localPlayerController</c>, so a non-host client's cloak
+    /// was evaluated on a machine that does not own the AI - it did nothing.
     /// Every peer now publishes its own (tier, cloaked) pair and every peer keeps the full table, so
     /// the enemy owner can resolve the Shadow Step state of an arbitrary player.
     ///
-    /// Stance (crouch / sprint) is deliberately NOT synced. <c>isCrouching</c> IS replicated by
-    /// vanilla (<c>PlayerControllerB.Crouch</c> -> <c>SyncCrouchingClientRpc</c>), so the host reads
-    /// it straight off the target <see cref="PlayerControllerB"/>. <c>isSprinting</c> is NOT
-    /// replicated - every assignment lives in the owner-only branch of
-    /// <c>PlayerControllerB.Update</c> - so sprint is read from the replicated animator tag for
-    /// non-owners exactly as vanilla does (F-SHADOW-2).
+    /// Shadow Step has one rank. The tier byte stays on the wire and is clamped with
+    /// <see cref="ShadowStepCloakState.ClampSyncedTier"/> on send and on every receive, so a peer
+    /// still on the three-rank build (tier 2-3) applies as rank 1 instead of being dropped.
     ///
     /// Wire shapes (all named messages, ReliableFragmentedSequenced):
     ///   SetServerRpc      client -> host   : byte tier, bool cloaked           (owner implied by sender)
@@ -37,7 +34,7 @@ namespace Y4NGZUpgrades.Patches
     /// message arrived on, so a client can only ever cloak itself.
     ///
     /// Modeled on <see cref="UpgradeTierSync"/>. Shadow Step is kept out of that table because it
-    /// must also carry the volatile cloak flag, which changes many times per round and must not be
+    /// must also carry the volatile cloak flag, which changes mid-round and must not be
     /// coupled to the purchase-time tier broadcast.
     /// </summary>
 #pragma warning disable Harmony003 // Custom message serializers mutate FastBufferReader/FastBufferWriter by design.
@@ -47,8 +44,6 @@ namespace Y4NGZUpgrades.Patches
         private const string MSG_SET_CLIENT = "Y4NGZShadowStep.SetClientRpc";
         private const string MSG_REQUEST_ALL_SERVER = "Y4NGZShadowStep.RequestAllServerRpc";
         private const string MSG_SYNC_ALL_CLIENT = "Y4NGZShadowStep.SyncAllClientRpc";
-
-        private const byte MaxSyncedTier = 3;
 
         private struct Entry
         {
@@ -63,20 +58,11 @@ namespace Y4NGZUpgrades.Patches
         // postfix can bail with a single int compare when nobody in the lobby is cloaked.
         private static int _cloakedCount;
 
-        private static bool _handlersRegistered;
-        private static NetworkManager _registeredNetworkManager;
+        private static bool _messagesRegistered;
 
         // - Queries -
 
         internal static bool AnyCloaked => _cloakedCount > 0;
-
-        internal static int GetTier(PlayerControllerB player)
-        {
-            if (player == null)
-                return 0;
-
-            return StatesByClient.TryGetValue(player.actualClientId, out Entry entry) ? entry.Tier : 0;
-        }
 
         internal static bool IsCloaked(PlayerControllerB player)
         {
@@ -88,48 +74,27 @@ namespace Y4NGZUpgrades.Patches
 
         // - Lifecycle -
 
-        internal static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            NetworkManager network = NetworkManager.Singleton;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (network == null || messaging == null)
-                return;
-
-            // Netcode builds a fresh CustomMessagingManager per host/join, so comparing the manager
-            // instance (not a bare latch) re-registers exactly once per NetworkManager (#UpgradeTierSync).
-            if (_handlersRegistered && ReferenceEquals(_registeredNetworkManager, network))
-                return;
-            if (_handlersRegistered)
-                UnregisterNetworkHandlers();
-
-            try
+            CustomMessagingManager messaging = network.CustomMessagingManager;
+            if (network.IsServer)
             {
-                if (network.IsServer)
-                {
-                    messaging.RegisterNamedMessageHandler(MSG_SET_SERVER, OnSetStateServerRpc);
-                    messaging.RegisterNamedMessageHandler(MSG_REQUEST_ALL_SERVER, OnRequestAllServerRpc);
-                }
-
-                messaging.RegisterNamedMessageHandler(MSG_SET_CLIENT, OnSetStateClientRpc);
-                messaging.RegisterNamedMessageHandler(MSG_SYNC_ALL_CLIENT, OnSyncAllClientRpc);
-
-                _handlersRegistered = true;
-                _registeredNetworkManager = network;
-                Plugin.Log?.LogInfo("[Shadow Step] network handlers registered.");
+                messaging.RegisterNamedMessageHandler(MSG_SET_SERVER, OnSetStateServerRpc);
+                messaging.RegisterNamedMessageHandler(MSG_REQUEST_ALL_SERVER, OnRequestAllServerRpc);
             }
-            catch (Exception e)
-            {
-                _handlersRegistered = false;
-                _registeredNetworkManager = null;
-                Plugin.Log?.LogError($"[Shadow Step] handler registration failed: {e}");
-            }
+
+            messaging.RegisterNamedMessageHandler(MSG_SET_CLIENT, OnSetStateClientRpc);
+            messaging.RegisterNamedMessageHandler(MSG_SYNC_ALL_CLIENT, OnSyncAllClientRpc);
+
+            Plugin.Log?.LogInfo("[Shadow Step] network handlers registered.");
+            _messagesRegistered = true;
         }
 
         internal static void Clear()
         {
             StatesByClient.Clear();
             _cloakedCount = 0;
-            UnregisterNetworkHandlers();
+            _messagesRegistered = false;
         }
 
         /// <summary>
@@ -140,7 +105,6 @@ namespace Y4NGZUpgrades.Patches
         {
             StatesByClient.Clear();
             _cloakedCount = 0;
-            RegisterNetworkHandlers();
             ShadowStepPatch.PublishLocalState(force: true);
             RequestAllFromServer();
         }
@@ -192,7 +156,7 @@ namespace Y4NGZUpgrades.Patches
             // Always record locally so a single-player / pre-connect session still reads correctly.
             ApplyState(local.actualClientId, tier, cloaked, allowVisuals: false);
 
-            if (network == null || messaging == null || !network.IsClient || !_handlersRegistered)
+            if (network == null || messaging == null || !network.IsClient || !_messagesRegistered)
                 return;
 
             try
@@ -261,10 +225,10 @@ namespace Y4NGZUpgrades.Patches
 
             try
             {
-                reader.ReadValueSafe(out byte tier);
+                reader.ReadValueSafe(out byte wireTier);
                 reader.ReadValueSafe(out bool cloaked);
-                if (tier > MaxSyncedTier)
-                    return;
+                // A three-rank peer may still send 2-3: apply it as rank 1, never drop it.
+                byte tier = ShadowStepCloakState.ClampSyncedTier(wireTier);
 
                 // The owner is the connection, never a payload field: a client can only cloak itself.
                 ApplyState(senderClientId, tier, cloaked, allowVisuals: true);
@@ -285,10 +249,9 @@ namespace Y4NGZUpgrades.Patches
             try
             {
                 reader.ReadValueSafe(out ulong clientId);
-                reader.ReadValueSafe(out byte tier);
+                reader.ReadValueSafe(out byte wireTier);
                 reader.ReadValueSafe(out bool cloaked);
-                if (tier > MaxSyncedTier)
-                    return;
+                byte tier = ShadowStepCloakState.ClampSyncedTier(wireTier);
 
                 ApplyState(clientId, tier, cloaked, allowVisuals: true);
             }
@@ -348,8 +311,7 @@ namespace Y4NGZUpgrades.Patches
                     reader.ReadValueSafe(out ulong clientId);
                     reader.ReadValueSafe(out byte tier);
                     reader.ReadValueSafe(out bool cloaked);
-                    if (tier <= MaxSyncedTier)
-                        ApplyState(clientId, tier, cloaked, allowVisuals: true);
+                    ApplyState(clientId, ShadowStepCloakState.ClampSyncedTier(tier), cloaked, allowVisuals: true);
                 }
             }
             catch (Exception e)
@@ -409,36 +371,6 @@ namespace Y4NGZUpgrades.Patches
 
             return null;
         }
-
-        private static void UnregisterNetworkHandlers()
-        {
-            if (!_handlersRegistered)
-                return;
-
-            NetworkManager network = _registeredNetworkManager ?? NetworkManager.Singleton;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (messaging != null)
-            {
-                try
-                {
-                    if (network.IsServer)
-                    {
-                        messaging.UnregisterNamedMessageHandler(MSG_SET_SERVER);
-                        messaging.UnregisterNamedMessageHandler(MSG_REQUEST_ALL_SERVER);
-                    }
-
-                    messaging.UnregisterNamedMessageHandler(MSG_SET_CLIENT);
-                    messaging.UnregisterNamedMessageHandler(MSG_SYNC_ALL_CLIENT);
-                }
-                catch (Exception e)
-                {
-                    Plugin.Log?.LogWarning($"[Shadow Step] handler unregister failed: {e.Message}");
-                }
-            }
-
-            _handlersRegistered = false;
-            _registeredNetworkManager = null;
-        }
     }
 #pragma warning restore Harmony003
 
@@ -448,41 +380,28 @@ namespace Y4NGZUpgrades.Patches
 
         private const float RemoteReconcileInterval = 0.25f;
 
-        /// <summary>Tier that unlocks the final-second expiry cue and its vignette ramp (F-SHADOW-7).</summary>
-        private const int EXPIRY_CUE_TIER = 3;
-
         private static byte _publishedTier = 255;
         private static bool _publishedCloak;
         private static bool _publishedOnce;
         private static float _nextRemoteReconcile;
 
-        // F-SHADOW-17: the local tier used to be re-resolved (twice) per sight check per enemy.
+        // F-SHADOW-17: PublishLocalState reads the local tier every owner frame.
         // Cache it and let Y4NGZUpgradeManager.UpgradesChanged invalidate it, the same way
         // UpgradeTierSync already refreshes off that event.
         private static int _localTier = -1;
         private static bool _tierHookInstalled;
 
-        // --- Procedural audio clips (cached, generated once) ---
-        private static AudioClip _activationClip;
-        private static AudioClip _deactivationClip;
-        private static AudioClip _breakClip;
-
         // --- Cloak effects state ---
-        private static bool _audioVolumeDucked;
-        private static AudioSource _hissSource;
-        private static AudioClip _hissClip;
+        private static AudioSource _loopSource;
         private static bool _cloakEffectsActive = false;
         private static AudioLowPassFilter _cloakLowPassFilter;
-        private static bool _cloakLowPassWasAdded = false;
-        private static float _originalLowPassCutoff = 22000f;
-        private static float _originalLowPassResonance = 1f;
+        private static AudioSource _movementAudio;
+        private static UnityEngine.Audio.AudioMixerGroup _movementAudioMixerGroup;
+        private static bool _movementAudioBypassListenerEffects;
+        private static bool _movementAudioCaptured;
 
-        // F-SHADOW-5: the cloak used to deafen the player (850 Hz / 0.72 volume) and black out the
-        // screen for its whole duration, during the exact window they need to hear a chase. The
-        // penalty is now a tell, not a handicap: a light high-shelf roll-off and a faint vignette.
-        private const float CLOAK_AUDIO_VOLUME_SCALE = 0.92f;
-        private const float CLOAK_LOW_PASS_CUTOFF = 4000f;
-        private const float CLOAK_LOW_PASS_RESONANCE = 1.15f;
+        private const float CLOAK_LOW_PASS_CUTOFF = 2000f;
+        private const float CLOAK_LOW_PASS_RESONANCE = 1f;
         private const float CLOAK_VIGNETTE_BASE_ALPHA = 0.25f;
 
         // --- Cloak vignette ---
@@ -491,116 +410,42 @@ namespace Y4NGZUpgrades.Patches
         private static RawImage _cloakVignette;
         private static Texture2D _vignetteTexture;
 
-        private const float CooldownTipThrottleSeconds = 2f;
-        private static float _nextCooldownTipAt;
-
         // -----------------------------------------------------------------------
-        // PROCEDURAL AUDIO GENERATION
+        // VANILLA AUDIO PLACEHOLDERS
         // -----------------------------------------------------------------------
 
-        private static AudioClip GetActivationClip()
+        // ChangeSuit.ogg, StartOfRound.changeSuitSFX (SampleSceneRelay.unity:220620).
+        // S13 may replace this placeholder with an authored clip.
+        private static AudioClip ResolveActivationClip()
         {
-            if (_activationClip != null) return _activationClip;
-
-            int sampleRate = 44100;
-            float duration = 0.25f;
-            int sampleCount = (int)(sampleRate * duration);
-            float[] samples = new float[sampleCount];
-
-            for (int i = 0; i < sampleCount; i++)
-            {
-                float t = (float)i / sampleRate;
-                float progress = t / duration;
-
-                float freq = Mathf.Lerp(1200f, 200f, progress);
-                float envelope = Mathf.Exp(-t * 6f);
-                float sample = Mathf.Sin(2f * Mathf.PI * freq * t) * envelope * 1.5f;
-                float noise = (UnityEngine.Random.Range(-1f, 1f)) * envelope * 0.3f;
-
-                samples[i] = Mathf.Clamp(sample + noise, -1f, 1f);
-            }
-
-            _activationClip = AudioClip.Create("Y4NGZ_ShadowStep_PhaseOut", sampleCount, 1, sampleRate, false);
-            bool setDataOk = _activationClip.SetData(samples, 0);
-            Plugin.Log.LogInfo($"[Shadow Step] Generated activation clip: samples={sampleCount}, SetData={setDataOk}");
-            return _activationClip;
+            StartOfRound round = StartOfRound.Instance;
+            return round != null ? round.changeSuitSFX : null;
         }
 
-        private static AudioClip GetDeactivationClip()
+        // CutSpeaker.ogg, StartOfRound.disableSpeakerSFX (SampleSceneRelay.unity:220681).
+        // S13 may replace this placeholder with an authored clip.
+        private static AudioClip ResolveEndClip()
         {
-            if (_deactivationClip != null) return _deactivationClip;
-
-            int sampleRate = 44100;
-            float duration = 0.12f;
-            int sampleCount = (int)(sampleRate * duration);
-            float[] samples = new float[sampleCount];
-
-            for (int i = 0; i < sampleCount; i++)
-            {
-                float t = (float)i / sampleRate;
-                float progress = t / duration;
-
-                float freq = Mathf.Lerp(200f, 800f, progress);
-                float envelope = Mathf.Exp(-t * 10f);
-
-                samples[i] = Mathf.Clamp(Mathf.Sin(2f * Mathf.PI * freq * t) * envelope * 1.5f, -1f, 1f);
-            }
-
-            _deactivationClip = AudioClip.Create("Y4NGZ_ShadowStep_SnapOff", sampleCount, 1, sampleRate, false);
-            bool setDataOk = _deactivationClip.SetData(samples, 0);
-            Plugin.Log.LogInfo($"[Shadow Step] Generated deactivation clip: samples={sampleCount}, SetData={setDataOk}");
-            return _deactivationClip;
+            StartOfRound round = StartOfRound.Instance;
+            return round != null ? round.disableSpeakerSFX : null;
         }
 
-        /// <summary>
-        /// F-SHADOW-13: a cloak that was broken by an action must not sound like one that simply ran
-        /// out. This is a harsher, noisier downward chirp than <see cref="GetDeactivationClip"/>.
-        /// </summary>
-        private static AudioClip GetBreakClip()
+        // WarningHUD.ogg, HUDManager.warningSFX[0] (SampleSceneRelay.unity:224994-224996).
+        // S13 may replace this placeholder with an authored clip.
+        private static AudioClip ResolveBreakClip()
         {
-            if (_breakClip != null) return _breakClip;
-
-            int sampleRate = 44100;
-            float duration = 0.18f;
-            int sampleCount = (int)(sampleRate * duration);
-            float[] samples = new float[sampleCount];
-
-            for (int i = 0; i < sampleCount; i++)
-            {
-                float t = (float)i / sampleRate;
-                float progress = t / duration;
-
-                float freq = Mathf.Lerp(900f, 90f, progress * progress);
-                float envelope = Mathf.Exp(-t * 9f);
-                float square = Mathf.Sign(Mathf.Sin(2f * Mathf.PI * freq * t));
-                float noise = UnityEngine.Random.Range(-1f, 1f) * envelope * 0.55f;
-
-                samples[i] = Mathf.Clamp(square * envelope * 0.9f + noise, -1f, 1f);
-            }
-
-            _breakClip = AudioClip.Create("Y4NGZ_ShadowStep_CloakBroken", sampleCount, 1, sampleRate, false);
-            _breakClip.SetData(samples, 0);
-            return _breakClip;
+            HUDManager hud = HUDManager.Instance;
+            AudioClip[] clips = hud != null ? hud.warningSFX : null;
+            return clips != null && clips.Length > 0 ? clips[0] : null;
         }
 
-        private static AudioClip GetHissClip()
+        // BreathingUnderwater.ogg, HUDManager.breathingUnderwaterAudio.clip (SampleSceneRelay.unity:219046 -> 81654).
+        // S13 may replace this placeholder with an authored clip.
+        private static AudioClip ResolveLoopClip()
         {
-            if (_hissClip != null) return _hissClip;
-
-            int sampleRate = 44100;
-            float duration = 2f;
-            int sampleCount = (int)(sampleRate * duration);
-            float[] samples = new float[sampleCount];
-
-            System.Random rng = new System.Random(42);
-            for (int i = 0; i < sampleCount; i++)
-            {
-                samples[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.12f;
-            }
-
-            _hissClip = AudioClip.Create("Y4NGZ_ShadowStep_Hiss", sampleCount, 1, sampleRate, false);
-            _hissClip.SetData(samples, 0);
-            return _hissClip;
+            HUDManager hud = HUDManager.Instance;
+            AudioSource source = hud != null ? hud.breathingUnderwaterAudio : null;
+            return source != null ? source.clip : null;
         }
 
         // -----------------------------------------------------------------------
@@ -632,7 +477,7 @@ namespace Y4NGZUpgrades.Patches
 
         /// <summary>
         /// F-SHADOW-17: the local tier, resolved once and invalidated by the manager's own change
-        /// event instead of two dictionary lookups per candidate per sight check.
+        /// event instead of a dictionary lookup on every owner frame.
         /// </summary>
         private static int LocalTier
         {
@@ -652,84 +497,17 @@ namespace Y4NGZUpgrades.Patches
 
         private static void InvalidateLocalTier() => _localTier = -1;
 
-        private static int GetTierFor(PlayerControllerB player)
-        {
-            if (player == null)
-                return 0;
-            if (IsLocal(player))
-                return LocalTier;
-
-            return ShadowStepNetState.GetTier(player);
-        }
-
         /// <summary>
-        /// F-SHADOW-2: vanilla replicates <c>isCrouching</c> but NOT <c>isSprinting</c> - every
-        /// assignment sits in the owner-only branch of <c>PlayerControllerB.Update</c>. Vanilla
-        /// itself works around this by reading the replicated animator tag on non-owners
-        /// (<c>playerBodyAnimator.GetCurrentAnimatorStateInfo(0).IsTag("Sprinting")</c>); mirror it,
-        /// or a remote client at tier 2/3 keeps its 25% reduction while sprinting on the host.
+        /// True when <paramref name="player"/> must be removed from an enemy's visual result. Only a
+        /// live, controlled, cloaked player is hidden; everyone else keeps vanilla's answer.
         /// </summary>
-        private static bool IsSprinting(PlayerControllerB player)
+        private static bool IsHiddenFromSight(PlayerControllerB player)
         {
-            if (player.IsOwner)
-                return player.isSprinting;
-
-            return player.playerBodyAnimator != null
-                && player.playerBodyAnimator.GetCurrentAnimatorStateInfo(0).IsTag("Sprinting");
-        }
-
-        /// <summary>
-        /// Detection range multiplier for <paramref name="player"/>. 1 = unchanged, 0 = undetectable.
-        /// Crouch comes straight off the PlayerControllerB (vanilla replicates it); sprint goes
-        /// through <see cref="IsSprinting"/> because vanilla does not replicate that flag.
-        /// </summary>
-        private static float GetDetectionMultiplierFor(PlayerControllerB player)
-        {
-            if (player == null || player.isPlayerDead || !player.isPlayerControlled)
-                return 1f;
-            if (IsPlayerCloaked(player))
-                return 0f;
-
-            switch (GetTierFor(player))
-            {
-                case 1:
-                    return player.isCrouching ? ShadowStepUpgrade.REDUCED_DETECTION_MULTIPLIER : 1f;
-                case 2:
-                case 3:
-                    return IsSprinting(player) ? 1f : ShadowStepUpgrade.REDUCED_DETECTION_MULTIPLIER;
-                default:
-                    return 1f;
-            }
-        }
-
-        /// <summary>Distance the vanilla sight checks use: enemy eye to player camera.</summary>
-        private static float DetectionDistance(EnemyAI enemy, PlayerControllerB player)
-        {
-            Transform eye = enemy.eye != null ? enemy.eye : enemy.transform;
-            Transform target = player.gameplayCamera != null ? player.gameplayCamera.transform : player.transform;
-            return Vector3.Distance(eye.position, target.position);
-        }
-
-        /// <summary>
-        /// True when <paramref name="player"/> must be removed from a sight result: cloaked outright,
-        /// or outside the reduced version of the check's own range. No magic baseline range exists
-        /// any more (#362 / S9) - each check scales the range it was actually called with.
-        /// </summary>
-        private static bool ShouldDropFromSight(EnemyAI enemy, PlayerControllerB player, float baseRange)
-        {
-            float multiplier = GetDetectionMultiplierFor(player);
-            if (multiplier >= 1f)
-                return false;
-            if (multiplier <= 0f)
-                return true;
-            if (baseRange <= 0f)
-                return false;
-
-            return DetectionDistance(enemy, player) >= SightRange(enemy, (int)baseRange) * multiplier;
+            return player != null && !player.isPlayerDead && player.isPlayerControlled && IsPlayerCloaked(player);
         }
 
         // -----------------------------------------------------------------------
-        // 2) DETECTION OVERRIDES (POSTFIX) - APPLY TO EVERY PLAYER, NOT JUST LOCAL
+        // 2) CLOAK SIGHT FILTER (POSTFIX) - APPLIES TO EVERY PLAYER, NOT JUST LOCAL
         // -----------------------------------------------------------------------
 
         private static int SightRange(EnemyAI enemy, int range)
@@ -740,8 +518,9 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// Byte-for-byte vanilla <c>CheckLineOfSightFor(Closest)Player</c> with one change: each
-        /// candidate's range is scaled by its detection multiplier.
+        /// Vanilla <c>CheckLineOfSightFor(Closest)Player</c> with cloaked players skipped. It runs
+        /// only when vanilla's own pick was cloaked, so the next visible crewmate is still found and
+        /// every player who is not cloaked gets exactly vanilla's answer.
         ///
         /// F-SHADOW-6: this deliberately does NOT call <c>PlayerIsTargetable</c>. Vanilla's two
         /// sight methods iterate <c>allPlayerScripts</c> raw, so adding that gate would have
@@ -756,15 +535,17 @@ namespace Y4NGZUpgrades.Patches
             if (round == null || enemy == null || enemy.eye == null) return null;
             int effectiveRange = SightRange(enemy, range);
             PlayerControllerB best = null;
-            float bestDistance = float.PositiveInfinity;
+            // Vanilla EnemyAI.CheckLineOfSightForClosestPlayer starts its minimum at 1000f and keeps only
+            // a strictly smaller distance, so a visible player 1000 m or more away is never picked.
+            float bestDistance = 1000f;
             foreach (var candidate in round.allPlayerScripts)
             {
                 if (candidate == null || candidate.gameplayCamera == null) continue;
-                float multiplier = GetDetectionMultiplierFor(candidate);
-                if (multiplier <= 0f) continue;
+                if (IsHiddenFromSight(candidate)) continue;
                 Vector3 position = candidate.gameplayCamera.transform.position;
                 float distance = Vector3.Distance(enemy.eye.position, position);
-                if (distance >= effectiveRange * multiplier) continue;
+                // Vanilla's closest-player variant clamps the range for fog but never compares to it.
+                if (!closest && distance >= effectiveRange) continue;
                 if (Vector3.Angle(enemy.eye.forward, position - enemy.eye.position) >= width
                     && (proximityAwareness < 0 || distance >= proximityAwareness)) continue;
                 int mask = round.collidersAndRoomMaskAndDefault;
@@ -788,18 +569,15 @@ namespace Y4NGZUpgrades.Patches
             return best;
         }
 
-        // F-SHADOW-6: postfix, not prefix. The old prefix skipped the original whenever ANY player
-        // was reduced, which at tier 2/3 is permanently true, so the replacement ran for the whole
-        // crew. A reduction can only ever REMOVE candidates, so when vanilla's own pick is not
-        // reduced it is still the right answer and the selection never has to be re-run - which
-        // shrinks the blast radius to zero for lobbies and enemies that have nothing to hide.
+        // F-SHADOW-6: postfix, not prefix. Hiding a player can only REMOVE candidates, so when
+        // vanilla's own pick is not cloaked it is still the right answer and the selection never
+        // has to be re-run. F-SHADOW-17: one int compare when nobody in the lobby is cloaked.
         [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.CheckLineOfSightForPlayer))]
         [HarmonyPostfix]
         private static void PostCheckLineOfSightForPlayer(EnemyAI __instance,
             ref PlayerControllerB __result, float width, int range, int proximityAwareness)
         {
-            if (__instance == null || __result == null) return;
-            if (GetDetectionMultiplierFor(__result) >= 1f) return;
+            if (!ShadowStepNetState.AnyCloaked || __instance == null || !IsHiddenFromSight(__result)) return;
             __result = SelectVisiblePlayer(__instance, width, range, proximityAwareness, false, 0f);
         }
 
@@ -808,8 +586,7 @@ namespace Y4NGZUpgrades.Patches
         private static void PostCheckLineOfSightForClosestPlayer(EnemyAI __instance,
             ref PlayerControllerB __result, float width, int range, int proximityAwareness, float bufferDistance)
         {
-            if (__instance == null || __result == null) return;
-            if (GetDetectionMultiplierFor(__result) >= 1f) return;
+            if (!ShadowStepNetState.AnyCloaked || __instance == null || !IsHiddenFromSight(__result)) return;
             __result = SelectVisiblePlayer(__instance, width, range, proximityAwareness, true, bufferDistance);
         }
 
@@ -860,31 +637,30 @@ namespace Y4NGZUpgrades.Patches
 
         [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.GetAllPlayersInLineOfSight))]
         [HarmonyPostfix]
-        private static void PostGetAllPlayersInLineOfSight(
-            EnemyAI __instance, ref PlayerControllerB[] __result, int range)
+        private static void PostGetAllPlayersInLineOfSight(ref PlayerControllerB[] __result)
         {
             try
             {
-                if (__instance == null || __result == null || __result.Length == 0) return;
+                if (!ShadowStepNetState.AnyCloaked || __result == null || __result.Length == 0) return;
 
-                bool anyDropped = false;
+                bool anyHidden = false;
                 for (int i = 0; i < __result.Length; i++)
                 {
-                    if (__result[i] != null && ShouldDropFromSight(__instance, __result[i], range))
+                    if (IsHiddenFromSight(__result[i]))
                     {
-                        anyDropped = true;
+                        anyHidden = true;
                         break;
                     }
                 }
 
-                if (!anyDropped) return;
+                if (!anyHidden) return;
 
                 // Vanilla returns StartOfRound.allPlayerScripts itself when all four are visible,
                 // so the filtered result MUST be a fresh array - mutating that one corrupts the game.
                 var kept = new List<PlayerControllerB>(__result.Length);
                 for (int i = 0; i < __result.Length; i++)
                 {
-                    if (__result[i] != null && !ShouldDropFromSight(__instance, __result[i], range))
+                    if (__result[i] != null && !IsHiddenFromSight(__result[i]))
                         kept.Add(__result[i]);
                 }
 
@@ -899,40 +675,37 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.GetAllPlayersInLineOfSightNonAlloc),
             new[] { typeof(float), typeof(int), typeof(Transform), typeof(float), typeof(int) })]
         [HarmonyPostfix]
-        private static void PostGetAllPlayersNonAlloc(EnemyAI __instance, ref int __result, int range)
+        private static void PostGetAllPlayersNonAlloc(ref int __result)
         {
-            FilterNonAllocSight(__instance, RoundManager.Instance?.tempPlayersArray, ref __result, range);
+            if (!ShadowStepNetState.AnyCloaked) return;
+            FilterNonAllocSight(RoundManager.Instance?.tempPlayersArray, ref __result);
         }
 
         [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.GetAllPlayersInLineOfSightNonAlloc),
             new[] { typeof(PlayerControllerB[]), typeof(float), typeof(int), typeof(Transform), typeof(float), typeof(int) })]
         [HarmonyPostfix]
-        private static void PostGetAllPlayersNonAllocBuffer(EnemyAI __instance, PlayerControllerB[] playersArray,
-            ref int __result, int range)
+        private static void PostGetAllPlayersNonAllocBuffer(PlayerControllerB[] playersArray, ref int __result)
         {
-            FilterNonAllocSight(__instance, playersArray, ref __result, range);
+            FilterNonAllocSight(playersArray, ref __result);
         }
 
-        private static void FilterNonAllocSight(EnemyAI enemy, PlayerControllerB[] results, ref int count, int range)
+        private static void FilterNonAllocSight(PlayerControllerB[] results, ref int count)
         {
-            if (enemy == null || results == null || count <= 0) return;
+            if (!ShadowStepNetState.AnyCloaked || results == null || count <= 0) return;
             int length = Mathf.Min(count, results.Length);
             int kept = 0;
             for (int i = 0; i < length; i++)
-                if (results[i] != null && !ShouldDropFromSight(enemy, results[i], range))
+                if (results[i] != null && !IsHiddenFromSight(results[i]))
                     results[kept++] = results[i];
             for (int i = kept; i < length; i++) results[i] = null;
             count = kept;
         }
 
         /// <summary>
-        /// GetClosestPlayer has no range argument, so there is nothing to scale directly. Instead the
-        /// vanilla selection is re-run with each candidate's distance divided by its detection
-        /// multiplier: a crouching Shadow Step player reads as 1/0.75 = 1.33x farther away, so the
-        /// enemy prefers a nearer, unreduced crew mate exactly as a shrunk detection radius would.
-        /// This replaces the old hardcoded 40 m CLOSEST_PLAYER_BASELINE_RANGE (#362 / S9).
         /// Only visual searches filter cloak. Non-visual searches and physical collisions retain
-        /// vanilla targetability so noise and contact can still endanger a cloaked player.
+        /// vanilla targetability so noise and contact can still endanger a cloaked player. When
+        /// vanilla's nearest pick is cloaked, its selection is re-run without cloaked players, so
+        /// the enemy turns to the nearest visible crewmate exactly as vanilla would without them.
         /// </summary>
         [HarmonyPatch(typeof(EnemyAI), nameof(EnemyAI.GetClosestPlayer))]
         [HarmonyPostfix]
@@ -945,25 +718,26 @@ namespace Y4NGZUpgrades.Patches
         {
             try
             {
-                if (__instance == null || __result == null || (!requireLineOfSight && !(__instance is FlowermanAI))) return;
+                if (!ShadowStepNetState.AnyCloaked || __instance == null
+                    || (!requireLineOfSight && !(__instance is FlowermanAI))) return;
 
-                // Vanilla already returned the nearest real distance. If that player is not reduced,
-                // no reduction on anyone else can beat them, so there is nothing to re-evaluate.
-                if (GetDetectionMultiplierFor(__result) >= 1f) return;
+                // Vanilla already returned the nearest real distance. If that player is visible, no
+                // cloaked player elsewhere can change the answer.
+                if (!IsHiddenFromSight(__result)) return;
 
                 PlayerControllerB[] players = StartOfRound.Instance != null
                     ? StartOfRound.Instance.allPlayerScripts
                     : null;
                 if (players == null) return;
 
+                // Vanilla's own cut-off, which is also its "nobody found" sentinel.
                 PlayerControllerB best = null;
-                float bestEffective = float.MaxValue;
-                float bestReal = 0f;
+                float bestDistance = 2000f;
 
                 for (int i = 0; i < players.Length; i++)
                 {
                     PlayerControllerB candidate = players[i];
-                    if (candidate == null) continue;
+                    if (candidate == null || IsHiddenFromSight(candidate)) continue;
                     if (!__instance.PlayerIsTargetable(candidate, cannotBeInShip)) continue;
 
                     if (cannotBeNearShip)
@@ -979,15 +753,10 @@ namespace Y4NGZUpgrades.Patches
                         continue;
                     }
 
-                    float multiplier = GetDetectionMultiplierFor(candidate);
-                    if (multiplier <= 0f) continue;
-
-                    float real = Vector3.Distance(__instance.transform.position, candidate.transform.position);
-                    float effective = real / multiplier;
-                    if (effective < bestEffective)
+                    float distance = Vector3.Distance(__instance.transform.position, candidate.transform.position);
+                    if (distance < bestDistance)
                     {
-                        bestEffective = effective;
-                        bestReal = real;
+                        bestDistance = distance;
                         best = candidate;
                     }
                 }
@@ -995,9 +764,9 @@ namespace Y4NGZUpgrades.Patches
                 __result = best;
                 // Downstream vanilla logic reads mostOptimalDistance; keep it the REAL distance.
                 // F-SHADOW-15: when the only candidate was cloaked, vanilla has already written that
-                // player's distance here. Restore vanilla's "nobody found" sentinel instead of
-                // leaving a cloaked player's distance visible to an AI that skips the null check.
-                __instance.mostOptimalDistance = best != null ? bestReal : 2000f;
+                // player's distance here. bestDistance is still vanilla's 2000 sentinel then, so a
+                // cloaked player's distance never reaches an AI that skips the null check.
+                __instance.mostOptimalDistance = bestDistance;
             }
             catch (Exception e)
             {
@@ -1026,24 +795,27 @@ namespace Y4NGZUpgrades.Patches
         // 3) LOCAL-PLAYER UPDATE TICK (KEYBIND POLL + HUD/OVERLAY DRIVERS)
         // -----------------------------------------------------------------------
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            if (__instance == null) return;
-            if (!IsLocal(__instance)) return;
+            if (player == null) return;
+            if (!IsLocal(player)) return;
 
             // Janitors first: they must keep running even when the local player is dead or the
             // owner checks below bail out (#362 / S7-S8).
             CamoShellCloak.Tick();
             ReconcileRemoteCloakVisuals();
 
-            if (!__instance.IsOwner || !__instance.isPlayerControlled) return;
+            if (!player.IsOwner || !player.isPlayerControlled) return;
 
             PublishLocalState(force: false);
-            PollKeybind(__instance);
-            if (__instance.isSprinting) BreakCloakForAction(__instance);
-            UpdateInvisibilityTimer(__instance);
+            PollKeybind(player);
+            UpdateInvisibilityTimer(player);
+            if (ShadowStepUpgrade.Cloak.IsCloaked)
+            {
+                // Shadow Step rule: a cloaked owner's stamina stays full and never exhausts.
+                player.sprintMeter = 1f;
+                player.isExhausted = false;
+            }
             UpdateCloakVignette();
         }
 
@@ -1053,7 +825,7 @@ namespace Y4NGZUpgrades.Patches
         /// </summary>
         internal static void PublishLocalState(bool force)
         {
-            byte tier = (byte)Mathf.Clamp(LocalTier, 0, 3);
+            byte tier = ShadowStepCloakState.ClampSyncedTier(LocalTier);
             bool cloaked = IsAnyInvisibilityActive();
 
             if (!force && _publishedOnce && tier == _publishedTier && cloaked == _publishedCloak)
@@ -1097,11 +869,13 @@ namespace Y4NGZUpgrades.Patches
         private static void PollKeybind(PlayerControllerB player)
         {
             if (!ShadowStepUpgrade.HasActiveAbility()) return;
+            // The drone pilot captures every gameplay key (local-only predicate).
+            if (CourierDronePatch.IsLocalInputCaptured) return;
             if (player.isPlayerDead) return;
             if (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen) return;
             if (player.isTypingChat) return;
             if (player.inSpecialInteractAnimation) return;
-            if (player.inTerminalMenu || player.isSprinting) return;
+            if (player.inTerminalMenu) return;
 
             if (Gui.UpgradeInput.WasPressed(Gui.Plugin.Keybinds?.ShadowStep))
                 ActivateInvisibility(player);
@@ -1113,82 +887,39 @@ namespace Y4NGZUpgrades.Patches
 
         private static void ActivateInvisibility(PlayerControllerB player)
         {
-            if (!ShadowStepUpgrade.HasActiveAbility()) return;
-            if (ShadowStepUpgrade.IsInvisible) return;
-            if (Time.time < ShadowStepUpgrade.CooldownEndTime)
-            {
-                ShowCooldownTip();
-                return;
-            }
-
-            _expiryCuePlayed = false;
-            ShadowStepUpgrade.IsInvisible         = true;
-            ShadowStepUpgrade.InvisibilityEndTime = Time.time + ShadowStepUpgrade.INVISIBILITY_DURATION;
-            ShadowStepUpgrade.CooldownEndTime     =
-                Time.time + ShadowStepUpgrade.COOLDOWN_DURATION;
+            // One cloak per round, no cooldown: a press while cloaked or after this round's cloak
+            // is spent is silent (no tip, no sound).
+            if (!ShadowStepUpgrade.Cloak.TryActivate(ShadowStepUpgrade.GetTier(), Time.time)) return;
 
             // The de-aggro is host work: publishing the cloak makes the host run it (S3).
             // F-SHADOW-14: PublishLocalState -> ShadowStepNetState.ApplyState already calls
             // ForceDeaggroForPlayer on the becameCloaked edge, so do NOT call it again here.
             PublishLocalState(force: true);
-
-            var clip = GetActivationClip();
-            PlayLocalShadowStepClip(clip, player.transform.position, 0.75f);
-
+            PlayActivationCue(player);
             StartCloakEffects();
 
-            Plugin.Log.LogInfo($"[Shadow Step] Invisibility ACTIVATED - duration={ShadowStepUpgrade.INVISIBILITY_DURATION}s, IsInvisible={ShadowStepUpgrade.IsInvisible}");
+            Plugin.Log.LogInfo($"[Shadow Step] Cloak ACTIVATED - {ShadowStepCloakState.CloakSeconds}s, spent for this round.");
         }
 
-        private static void ShowCooldownTip()
-        {
-            float now = Time.unscaledTime;
-            if (now < _nextCooldownTipAt)
-                return;
-
-            _nextCooldownTipAt = now + CooldownTipThrottleSeconds;
-            int remainingSeconds = Mathf.CeilToInt(Mathf.Max(
-                0f,
-                ShadowStepUpgrade.CooldownEndTime - Time.time));
-            HUDManager.Instance?.DisplayTip(
-                "SHADOW STEP",
-                "Cloak ready in " + remainingSeconds + "s.",
-                isWarning: false);
-        }
-
-        private static bool _expiryCuePlayed;
-
+        /// <summary>An attack ends the cloak early (ShadowStepActionPatch, NativeFistsPatch).</summary>
         internal static void BreakCloakForAction(PlayerControllerB player)
         {
-            if (!IsLocal(player) || !IsAnyInvisibilityActive()) return;
-            ShadowStepUpgrade.IsInvisible = false;
-            PublishLocalState(force: true);
+            if (!IsLocal(player) || !ShadowStepUpgrade.Cloak.Break()) return;
             StopCloakEffects();
-            // F-SHADOW-13: "I sprinted / swung and lost it" must not sound or read like "it ran out".
-            PlayLocalShadowStepClip(GetBreakClip(), player.transform.position, 0.6f);
-            HUDManager.Instance?.DisplayTip("SHADOW STEP", "Cloak broken.", isWarning: true);
+            PublishLocalState(force: true);
+            // F-SHADOW-13: "I swung and lost it" must not sound like "it ran out".
+            PlayBreakCue(player);
         }
 
         private static void UpdateInvisibilityTimer(PlayerControllerB player)
         {
-            if (!ShadowStepUpgrade.IsInvisible) return;
-            float remaining = ShadowStepUpgrade.InvisibilityEndTime - Time.time;
-            // F-SHADOW-7: the final-second cue is the level 3 differentiator the catalog sells, so
-            // it must not fire at level 1 or 2.
-            if (remaining > 0f && remaining <= 1f && !_expiryCuePlayed && LocalTier >= EXPIRY_CUE_TIER)
-            {
-                _expiryCuePlayed = true;
-                PlayLocalShadowStepClip(GetDeactivationClip(), player.transform.position, 0.25f);
-            }
-            if (remaining > 0f) return;
+            if (!ShadowStepUpgrade.Cloak.Tick(Time.time)) return;
 
-            ShadowStepUpgrade.IsInvisible = false;
-
-            PublishLocalState(force: true);
-            PlayLocalShadowStepClip(GetDeactivationClip(), player.transform.position, 0.7f);
             StopCloakEffects();
+            PublishLocalState(force: true);
+            PlayEndCue(player);
 
-            Plugin.Log.LogInfo("[Shadow Step] Invisibility ENDED - cooldown active.");
+            Plugin.Log.LogInfo("[Shadow Step] Cloak ENDED.");
         }
 
         // -----------------------------------------------------------------------
@@ -1249,7 +980,7 @@ namespace Y4NGZUpgrades.Patches
 
 
         // -----------------------------------------------------------------------
-        // 7) CLOAK EFFECTS - CAMO SHELL + AUDIO DAMPENING + HISS + VIGNETTE
+        // 7) CLOAK EFFECTS - CAMO SHELL + AUDIO DAMPENING + LOOP + VIGNETTE
         // -----------------------------------------------------------------------
 
         private static void StartCloakEffects()
@@ -1268,14 +999,20 @@ namespace Y4NGZUpgrades.Patches
 
                 StartAudioDampening(player);
 
-                Transform audioHost = player.gameplayCamera != null ? player.gameplayCamera.transform : player.transform;
-                _hissSource = audioHost.gameObject.AddComponent<AudioSource>();
-                _hissSource.clip = GetHissClip();
-                _hissSource.loop = true;
-                _hissSource.volume = 0.09f;
-                _hissSource.spatialBlend = 0f;
-                _hissSource.playOnAwake = false;
-                _hissSource.Play();
+                AudioClip loopClip = ResolveLoopClip();
+                if (loopClip != null)
+                {
+                    Transform audioHost = player.gameplayCamera != null ? player.gameplayCamera.transform : player.transform;
+                    _loopSource = audioHost.gameObject.AddComponent<AudioSource>();
+                    _loopSource.clip = loopClip;
+                    _loopSource.loop = true;
+                    _loopSource.volume = 0.09f;
+                    _loopSource.spatialBlend = 0f;
+                    _loopSource.outputAudioMixerGroup = null;
+                    _loopSource.bypassListenerEffects = true;
+                    _loopSource.playOnAwake = false;
+                    _loopSource.Play();
+                }
             }
 
             CreateCloakVignette();
@@ -1289,56 +1026,53 @@ namespace Y4NGZUpgrades.Patches
             if (player != null)
                 CamoShellCloak.Decloak(player);
 
-            // F-SHADOW-9: undo the duck as the same multiplicative delta that applied it. Writing a
-            // captured absolute back would revert a master-volume change the player made from the
-            // pause menu while cloaked, and leave it reverted.
-            if (_audioVolumeDucked)
-            {
-                AudioListener.volume = Mathf.Clamp01(AudioListener.volume / CLOAK_AUDIO_VOLUME_SCALE);
-                _audioVolumeDucked = false;
-            }
-
             StopAudioDampening();
 
             // F-SHADOW-9: null the handle even when the Unity-null check fails because a scene load
             // destroyed the camera GameObject - otherwise a destroyed reference is held until the
             // next StartCloakEffects overwrites it.
-            if (_hissSource != null)
+            if (_loopSource != null)
             {
-                _hissSource.Stop();
-                UnityEngine.Object.Destroy(_hissSource);
+                _loopSource.Stop();
+                UnityEngine.Object.Destroy(_loopSource);
             }
-            _hissSource = null;
+            _loopSource = null;
 
             DestroyCloakVignette();
         }
 
         private static void StartAudioDampening(PlayerControllerB player)
         {
-            if (!_audioVolumeDucked)
+            if (!IsLocal(player)) return;
+
+            AudioSource movementAudio = player.movementAudio;
+            if (!_movementAudioCaptured && movementAudio != null)
             {
-                AudioListener.volume = Mathf.Clamp01(AudioListener.volume * CLOAK_AUDIO_VOLUME_SCALE);
-                _audioVolumeDucked = true;
+                _movementAudio = movementAudio;
+                _movementAudioMixerGroup = movementAudio.outputAudioMixerGroup;
+                _movementAudioBypassListenerEffects = movementAudio.bypassListenerEffects;
+                _movementAudioCaptured = true;
+
+                // Unity ignores bypassListenerEffects for mixer-routed sources; movementAudio uses
+                // Diagetic/SFX (Player.prefab:9205). Vanilla UIAudio/breathing use no group + bypass
+                // (SampleSceneRelay.unity:82711/82728, 81653/81670). For these 6 s, owner footsteps
+                // skip Diagetic's SFX +2 dB/chorus and master echo/compressor effects.
+                movementAudio.outputAudioMixerGroup = null;
+                movementAudio.bypassListenerEffects = true;
             }
 
-            GameObject filterHost = null;
-            AudioListener listener = UnityEngine.Object.FindObjectOfType<AudioListener>();
-            if (listener != null) filterHost = listener.gameObject;
-            if (filterHost == null && player != null && player.gameplayCamera != null)
-                filterHost = player.gameplayCamera.gameObject;
-            if (filterHost == null) return;
+            if (_cloakLowPassFilter != null) return;
 
-            _cloakLowPassFilter = filterHost.GetComponent<AudioLowPassFilter>();
-            _cloakLowPassWasAdded = _cloakLowPassFilter == null;
+            StartOfRound round = StartOfRound.Instance;
+            AudioListener listener = round != null ? round.audioListener : null;
+            if (listener == null)
+                listener = UnityEngine.Object.FindObjectOfType<AudioListener>();
+            if (listener == null) return;
 
-            if (_cloakLowPassFilter == null)
-                _cloakLowPassFilter = filterHost.AddComponent<AudioLowPassFilter>();
-
-            // F-SHADOW-9: capture in BOTH branches. The added-filter branch used to leave the
-            // "original" values on their 22000/1 defaults - correct only by luck.
-            _originalLowPassCutoff = _cloakLowPassFilter.cutoffFrequency;
-            _originalLowPassResonance = _cloakLowPassFilter.lowpassResonanceQ;
-
+            // Vanilla HUDManager.audioListenerLowPass shares this object (SampleSceneRelay.unity:18361-18375).
+            // HUDManager.UnderwaterScreenFilters (HUDManager.cs:1551-1580) rewrites/disables it each frame.
+            _cloakLowPassFilter = listener.gameObject.AddComponent<AudioLowPassFilter>();
+            _cloakLowPassFilter.enabled = true;
             _cloakLowPassFilter.cutoffFrequency = CLOAK_LOW_PASS_CUTOFF;
             _cloakLowPassFilter.lowpassResonanceQ = CLOAK_LOW_PASS_RESONANCE;
         }
@@ -1346,43 +1080,54 @@ namespace Y4NGZUpgrades.Patches
         private static void StopAudioDampening()
         {
             if (_cloakLowPassFilter != null)
-            {
-                if (_cloakLowPassWasAdded)
-                {
-                    UnityEngine.Object.Destroy(_cloakLowPassFilter);
-                }
-                else
-                {
-                    _cloakLowPassFilter.cutoffFrequency = _originalLowPassCutoff;
-                    _cloakLowPassFilter.lowpassResonanceQ = _originalLowPassResonance;
-                }
-            }
-
+                UnityEngine.Object.Destroy(_cloakLowPassFilter);
             _cloakLowPassFilter = null;
-            _cloakLowPassWasAdded = false;
-            _originalLowPassCutoff = 22000f;
-            _originalLowPassResonance = 1f;
+
+            // Restore the captured source, not a replacement player/source after a scene change.
+            if (_movementAudio != null)
+            {
+                _movementAudio.outputAudioMixerGroup = _movementAudioMixerGroup;
+                _movementAudio.bypassListenerEffects = _movementAudioBypassListenerEffects;
+            }
+            _movementAudio = null;
+            _movementAudioMixerGroup = null;
+            _movementAudioBypassListenerEffects = false;
+            _movementAudioCaptured = false;
         }
+
+        // Owner-only cues; remote players hear SpawnSmokePoof instead.
+        private static void PlayActivationCue(PlayerControllerB player) =>
+            PlayLocalShadowStepClip(ResolveActivationClip(), player.transform.position, 0.75f);
+
+        private static void PlayEndCue(PlayerControllerB player) =>
+            PlayLocalShadowStepClip(ResolveEndClip(), player.transform.position, 0.7f);
+
+        private static void PlayBreakCue(PlayerControllerB player) =>
+            PlayLocalShadowStepClip(ResolveBreakClip(), player.transform.position, 0.3f);
 
         private static void PlayLocalShadowStepClip(AudioClip clip, Vector3 position, float volume)
         {
             if (clip == null) return;
 
-            AudioSource uiAudio = HUDManager.Instance?.UIAudio;
+            HUDManager hud = HUDManager.Instance;
+            AudioSource uiAudio = hud != null ? hud.UIAudio : null;
             if (uiAudio != null)
+            {
                 uiAudio.PlayOneShot(clip, volume);
+                return;
+            }
 
-            PlayerControllerB player = LocalPlayer;
-            if (player != null && player.gameplayCamera != null)
-            {
-                AudioSource source = player.gameplayCamera.GetComponent<AudioSource>();
-                if (source != null)
-                    source.PlayOneShot(clip, volume * 0.65f);
-            }
-            else
-            {
-                AudioSource.PlayClipAtPoint(clip, position, volume * 0.5f);
-            }
+            GameObject host = new GameObject("Y4NGZ_ShadowStep_LocalCue");
+            host.transform.position = position;
+            AudioSource source = host.AddComponent<AudioSource>();
+            source.clip = clip;
+            source.volume = volume;
+            source.spatialBlend = 0f;
+            source.outputAudioMixerGroup = null;
+            source.bypassListenerEffects = true;
+            source.playOnAwake = false;
+            source.Play();
+            UnityEngine.Object.Destroy(host, clip.length + 0.1f);
         }
 
         // --- Vignette texture generation (cached once) ---
@@ -1475,22 +1220,7 @@ namespace Y4NGZUpgrades.Patches
             if (!_cloakEffectsActive || _cloakVignette == null) return;
 
             _cloakVignetteObj?.transform.SetAsLastSibling();
-            float remaining = GetCurrentInvisibilityEndTime() - Time.time;
-
-            float pulseSpeed = 2f;
-            float pulseRange = 0.05f;
-            float baseAlpha = CLOAK_VIGNETTE_BASE_ALPHA;
-
-            // F-SHADOW-7: the "about to expire" ramp is part of the level 3 expiry cue, so it is
-            // gated with it rather than running at every level.
-            if (remaining < 2f && LocalTier >= EXPIRY_CUE_TIER)
-            {
-                pulseSpeed = 6f;
-                pulseRange = 0.09f;
-                baseAlpha = CLOAK_VIGNETTE_BASE_ALPHA + 0.13f;
-            }
-
-            float pulse = baseAlpha + Mathf.Sin(Time.time * pulseSpeed) * pulseRange;
+            float pulse = CLOAK_VIGNETTE_BASE_ALPHA + Mathf.Sin(Time.time * 2f) * 0.05f;
             _cloakVignette.color = new Color(0f, 0.02f, 0.015f, Mathf.Clamp01(pulse));
         }
 
@@ -1498,11 +1228,6 @@ namespace Y4NGZUpgrades.Patches
         // EscapeReflexPatch, which was itself dead (F-SHADOW-10). Cloak state is now just the
         // Shadow Step flag.
         private static bool IsAnyInvisibilityActive() => ShadowStepUpgrade.IsInvisible;
-
-        private static float GetCurrentInvisibilityEndTime()
-        {
-            return ShadowStepUpgrade.IsInvisible ? ShadowStepUpgrade.InvisibilityEndTime : 0f;
-        }
 
         // -----------------------------------------------------------------------
         // 8) NETWORK LIFECYCLE HOOKS
@@ -1514,8 +1239,7 @@ namespace Y4NGZUpgrades.Patches
         {
             try
             {
-                // S4: a late joiner registers, publishes its own state, then pulls everyone else's.
-                ShadowStepNetState.RegisterNetworkHandlers();
+                // A late joiner publishes its own state, then pulls everyone else's.
                 PublishLocalState(force: true);
                 ShadowStepNetState.RequestAllFromServer();
             }
@@ -1525,9 +1249,7 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "ResetShip")]
-        [HarmonyPostfix]
-        private static void PostResetShip()
+        internal static void OnRunReset()
         {
             try
             {
@@ -1566,7 +1288,7 @@ namespace Y4NGZUpgrades.Patches
         }
 
         // -----------------------------------------------------------------------
-        // 9) SMOKE POOF (BORROWED PARTICLE + PROCEDURAL AUDIO)
+        // 9) SMOKE POOF AUDIO
         // -----------------------------------------------------------------------
 
         /// <summary>
@@ -1580,10 +1302,9 @@ namespace Y4NGZUpgrades.Patches
         ///
         /// F-SHADOW-1: the 2D HUDManager.UIAudio one-shot and the 7-intensity point light are gone.
         /// They announced every cloak AND every decloak to the entire lobby, through walls, from
-        /// anywhere on the map, with the same clip for both directions. The cue that replaces them
-        /// is a world-space AudioSource that falls off within 12 m and plays the clip matching the
-        /// direction of the transition. The owner's own audio stays with
-        /// ActivateInvisibility / BreakCloakForAction / UpdateInvisibilityTimer.
+        /// anywhere on the map. The replacement is a world-space AudioSource that falls off within
+        /// 12 m and uses ChangeSuit as the placeholder poof for either transition. The owner's own
+        /// audio stays with PlayActivationCue / PlayBreakCue / PlayEndCue.
         /// </summary>
         internal static void SpawnSmokePoof(Vector3 position, bool cloaked)
         {
@@ -1615,7 +1336,7 @@ namespace Y4NGZUpgrades.Patches
             ps.Play(withChildren: true);
             UnityEngine.Object.Destroy(poof, 1.4f);
 
-            PlayWorldShadowStepCue(cloaked ? GetActivationClip() : GetDeactivationClip(), position, 0.5f);
+            PlayWorldShadowStepCue(ResolveActivationClip(), position, 0.5f);
         }
 
         /// <summary>
@@ -1650,24 +1371,16 @@ namespace Y4NGZUpgrades.Patches
         // StartOfRound.StartGame, which never runs on a client (#214).
         internal static void OnRoundStarted()
         {
-            ShadowStepUpgrade.IsInvisible         = false;
-            ShadowStepUpgrade.CooldownEndTime     = 0f;
-            ShadowStepUpgrade.InvisibilityEndTime = 0f;
-            // F-SHADOW-7: the expiry latch used to be reset only on activation, so a round that
-            // started mid-cloak inherited a consumed cue.
-            _expiryCuePlayed = false;
-            _nextCooldownTipAt = 0f;
-            _localTier = -1;
-
             StopCloakEffects();
             DestroyCloakVignette();
             CamoShellCloak.CleanupAll();
+            // One cloak per round on every peer: RoundLifecycle dispatches this on host and clients.
+            ShadowStepUpgrade.Cloak.ResetRound();
+            _localTier = -1;
             PublishLocalState(force: true);
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             Cleanup();
         }
@@ -1685,7 +1398,7 @@ namespace Y4NGZUpgrades.Patches
 
                 if (!IsLocal(__instance)) return;
 
-                ShadowStepUpgrade.IsInvisible = false;
+                ShadowStepUpgrade.Cloak.Break();
                 StopCloakEffects();
                 PublishLocalState(force: true);
             }
@@ -1695,9 +1408,7 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
             Cleanup();
             ShadowStepNetState.Clear();
@@ -1708,11 +1419,7 @@ namespace Y4NGZUpgrades.Patches
             StopCloakEffects();
             DestroyCloakVignette();
 
-            ShadowStepUpgrade.IsInvisible         = false;
-            ShadowStepUpgrade.CooldownEndTime     = 0f;
-            ShadowStepUpgrade.InvisibilityEndTime = 0f;
-            _expiryCuePlayed = false;      // F-SHADOW-7
-            _nextCooldownTipAt = 0f;
+            ShadowStepUpgrade.Cloak.Break();
             _localTier = -1;
 
             _publishedOnce = false;

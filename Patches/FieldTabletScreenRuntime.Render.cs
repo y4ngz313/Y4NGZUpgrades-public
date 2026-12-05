@@ -8,6 +8,7 @@ using UnityEngine.InputSystem;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
 using Y4NGZUpgrades.Upgrades;
+using static Y4NGZUpgrades.Patches.TerminalUiKit;
 
 namespace Y4NGZUpgrades.Patches
 {
@@ -15,28 +16,28 @@ namespace Y4NGZUpgrades.Patches
     {
         private static void RenderActiveScreen(PlayerControllerB player)
         {
-            if (_screenCanvasRoot == null)
+            if (_screenCanvasRoot == null || _view == null)
                 return;
 
             float time = Time.unscaledTime;
             UpdateScanlines(time);
-            RenderTabBar();
+            RefreshDynamicScreenData(player);
 
             if (_mode == TabletScreenMode.Boot)
-                RenderTabletBootView();
+                RenderTabletBootView(player);
+            else if (AimMachine.ShowsTarget)
+                RenderTabletTargetView();
             else if (_mode == TabletScreenMode.Radar)
                 RenderTabletRadarView(player);
             else if (_mode == TabletScreenMode.Drone)
                 RenderTabletDroneView(player);
-            else if (_mode == TabletScreenMode.Command)
-                RenderTabletCommandView(player);
-            else if (_mode == TabletScreenMode.Hack)
-                RenderTabletHackView();
-            else if (_mode == TabletScreenMode.Mainframe)
-                RenderTabletMainframeView(player);
-            else
-                RenderTabletScanView();
+            else if (_mode == TabletScreenMode.Crew)
+                RenderTabletCrewView();
+            else if (_mode == TabletScreenMode.Ops || _mode == TabletScreenMode.Facility)
+                RenderTabletListView();
 
+            RenderTabBar();
+            RenderLegend();
             RenderScreenTexture();
         }
 
@@ -48,7 +49,6 @@ namespace Y4NGZUpgrades.Patches
             if (!ShouldRenderScreenTexture(time))
                 return;
 
-            long startedAt = FieldTabletPerfMeter.Timestamp();
             try
             {
                 // F-TABLET-11: the global Canvas.ForceUpdateCanvases() used to run here at 30 Hz,
@@ -90,7 +90,6 @@ namespace Y4NGZUpgrades.Patches
             {
                 Plugin.Log?.LogDebug("[Field Tablet] screen render skipped: " + ex.Message);
             }
-            FieldTabletPerfMeter.AddTextureRender(startedAt);
         }
 
         private static float ProbeRenderTextureMaxLuma(RenderTexture texture)
@@ -130,45 +129,6 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        // F-TABLET-19: splicing is only bound on the SCAN tab (and the Hack tab is the SCAN tab
-        // mid-channel), so scanning on MAP/DRONE/MFRM bought nothing but an amber world reticle and
-        // a "Splice" prompt over a tab where Enter fires a lockdown. Skipping the scan there also
-        // removes the RaycastAll from every other tab (part of F-TABLET-11).
-        private static bool IsTargetScanRelevant =>
-            _mode == TabletScreenMode.Scan || _mode == TabletScreenMode.Hack;
-
-        private static void RefreshHackableTargetScan(PlayerControllerB player)
-        {
-            if (!IsTargetScanRelevant)
-            {
-                if (_currentTarget.IsValid)
-                {
-                    _currentTarget = default;
-                    _lastTargetWasValid = false;
-                }
-                return;
-            }
-
-            float time = Time.unscaledTime;
-            if (time < _nextTargetScanAt)
-                return;
-
-            _nextTargetScanAt = time + TargetScanInterval;
-            if (TryFindHackableTarget(player, out TabletHackTarget target))
-            {
-                _currentTarget = target;
-                return;
-            }
-
-            _currentTarget = default;
-            // F-TABLET-16: BuildTarget sets "OBJECT DETECTED" on the rising edge but nothing ever
-            // put the header back, so the SCAN tab read "OBJECT DETECTED" forever after the first
-            // lock even with the reticle on empty air.
-            if (_lastTargetWasValid && _mode == TabletScreenMode.Scan)
-                _statusLine = "SCAN READY";
-            _lastTargetWasValid = false;
-        }
-
         private static bool ShouldRenderScreenTexture(float time)
         {
             if (_hasRenderedScreenTexture && time < _nextScreenRenderAt)
@@ -188,101 +148,18 @@ namespace Y4NGZUpgrades.Patches
             return true;
         }
 
-        private static void RefreshScanTargetText(bool hasTarget)
+        private static Color ResolveColor(FieldTabletColorRole role)
         {
-            if (_scanTarget == null)
-                return;
-            if (!hasTarget)
+            switch (role)
             {
-                _lastScanTargetRoot = null;
-                _lastScanTargetLabel = string.Empty;
-                _lastScanTargetName = string.Empty;
-                _lastScanTargetDistanceTenths = int.MinValue;
-                SetTextIfChanged(_scanTarget, string.Empty);
-                return;
+                case FieldTabletColorRole.Green: return ScreenGreen;
+                case FieldTabletColorRole.Dim: return ScreenDim;
+                case FieldTabletColorRole.Amber: return ScreenAmber;
+                case FieldTabletColorRole.Red: return ScreenRed;
+                case FieldTabletColorRole.Cyan: return ScreenCyan;
+                case FieldTabletColorRole.Panel: return ScreenPanel;
+                default: throw new ArgumentOutOfRangeException(nameof(role), role, null);
             }
-
-            int distanceTenths = Mathf.RoundToInt(Mathf.Max(0f, _currentTarget.Distance) * 10f);
-            string label = string.IsNullOrWhiteSpace(_currentTarget.Label)
-                ? FormatTargetKind(_currentTarget.Kind)
-                : _currentTarget.Label;
-            bool targetChanged = _lastScanTargetRoot != _currentTarget.Root
-                || !string.Equals(_lastScanTargetLabel, label, StringComparison.Ordinal);
-            bool distanceChanged = _lastScanTargetDistanceTenths != distanceTenths;
-            if (!targetChanged && (!distanceChanged || !ShouldRefreshDynamicText(Time.unscaledTime)))
-                return;
-
-            if (targetChanged)
-            {
-                _lastScanTargetRoot = _currentTarget.Root;
-                _lastScanTargetLabel = label;
-                // Only the name is cut, so the distance suffix always survives.
-                _lastScanTargetName = FieldTabletLayout.FitChars(label.ToUpperInvariant(),
-                    FieldTabletLayout.MaxChars(FieldTabletLayout.ScanTarget) - FieldTabletLayout.ScanTargetSuffixChars);
-            }
-            _lastScanTargetDistanceTenths = distanceTenths;
-            SetTextIfChanged(_scanTarget, _lastScanTargetName + ScanDistanceSuffix(distanceTenths));
-        }
-
-        private static string ScanDistanceSuffix(int distanceTenths)
-        {
-            if (distanceTenths < 0 || distanceTenths >= ScanDistanceSuffixes.Length)
-                return "  " + (distanceTenths / 10f).ToString("00.0") + "M";
-            return ScanDistanceSuffixes[distanceTenths]
-                ?? (ScanDistanceSuffixes[distanceTenths] = "  " + (distanceTenths / 10f).ToString("00.0") + "M");
-        }
-
-        private static void RefreshRadarStatusText()
-        {
-            if (_radarStatus == null)
-                return;
-
-            int zoomTenths = Mathf.RoundToInt(_radarZoom * 10f);
-            if (_lastRadarZoomTenths == zoomTenths)
-                return;
-
-            _lastRadarZoomTenths = zoomTenths;
-            if (zoomTenths < 0 || zoomTenths >= RadarZoomTexts.Length)
-                SetTextIfChanged(_radarStatus, "ZOOM " + (zoomTenths / 10f).ToString("0.0") + "X");
-            else
-                SetTextIfChanged(_radarStatus, RadarZoomTexts[zoomTenths]
-                    ?? (RadarZoomTexts[zoomTenths] = "ZOOM " + (zoomTenths / 10f).ToString("0.0") + "X"));
-        }
-
-        private static void RefreshHackTargetText()
-        {
-            if (_hackTargetText == null)
-                return;
-
-            string label = string.IsNullOrWhiteSpace(_hackTarget.Label) ? "FIELD TARGET" : _hackTarget.Label;
-            if (_lastHackTargetLabel.Equals(label, StringComparison.OrdinalIgnoreCase))
-                return;
-
-            _lastHackTargetLabel = label;
-            SetTextIfChanged(_hackTargetText, label.ToUpperInvariant());
-        }
-
-        private static void RefreshHackPercentText(bool solved)
-        {
-            if (_hackPercentText == null)
-                return;
-            if (solved)
-            {
-                _lastHackPercent = int.MinValue;
-                SetTextIfChanged(_hackPercentText, _hackResult);
-                return;
-            }
-
-            int percent = Mathf.FloorToInt(Mathf.Clamp01(_hackProgress) * 100f);
-            if (_lastHackPercent == percent)
-                return;
-
-            _lastHackPercent = percent;
-            if (percent < 0 || percent >= HackPercentTexts.Length)
-                SetTextIfChanged(_hackPercentText, percent.ToString("00") + "%");
-            else
-                SetTextIfChanged(_hackPercentText, HackPercentTexts[percent]
-                    ?? (HackPercentTexts[percent] = percent.ToString("00") + "%"));
         }
 
         private static void SetTextIfChanged(TMP_Text target, string value)
@@ -302,38 +179,6 @@ namespace Y4NGZUpgrades.Patches
             target.text = value;
             CachedTextValues[target] = value;
             _screenLayoutDirty = true;
-        }
-
-        private static void SetColorIfChanged(TMP_Text target, Color value)
-        {
-            if (target == null)
-                return;
-            if (CachedTextColors.TryGetValue(target, out Color cached) && cached == value)
-                return;
-            if (!CachedTextColors.ContainsKey(target) && target.color == value)
-            {
-                CachedTextColors[target] = value;
-                return;
-            }
-
-            target.color = value;
-            CachedTextColors[target] = value;
-        }
-
-        private static void SetColorIfChanged(Graphic target, Color value)
-        {
-            if (target == null)
-                return;
-            if (CachedGraphicColors.TryGetValue(target, out Color cached) && cached == value)
-                return;
-            if (!CachedGraphicColors.ContainsKey(target) && target.color == value)
-            {
-                CachedGraphicColors[target] = value;
-                return;
-            }
-
-            target.color = value;
-            CachedGraphicColors[target] = value;
         }
 
         private static void SetActiveIfChanged(GameObject target, bool active)
@@ -379,108 +224,48 @@ namespace Y4NGZUpgrades.Patches
         private static void ClearUiWriteCaches()
         {
             CachedTextValues.Clear();
-            CachedTextColors.Clear();
             CachedFontStyles.Clear();
-            CachedGraphicColors.Clear();
             CachedActiveStates.Clear();
+            _infoLineApplied = false;
+            ClearColorWriteCaches();
         }
 
         private static void ResetDynamicTextState()
         {
-            _lastScanTargetRoot = null;
-            _lastScanTargetLabel = string.Empty;
-            _lastScanTargetName = string.Empty;
-            _lastScanTargetDistanceTenths = int.MinValue;
-            _lastRadarZoomTenths = int.MinValue;
-            _lastHackPercent = int.MinValue;
-            _lastHackTargetLabel = string.Empty;
-            _lastCommandTelemetry = string.Empty;
-            _lastCommandStatusHint = string.Empty;
-            _commandHintBase = null;
-            _commandHintHasDrone = false;
-            _commandHintBindingPath = null;
-            _commandTelemetryHasDrone = false;
-            _commandTelemetryHealth = int.MinValue;
-            _commandTelemetryCargo = int.MinValue;
-            _commandTelemetryStatus = null;
-            _commandEntryCount = 0;
-            _nextCommandEntriesRefreshAt = 0f;
-            CameraRowLabels.Clear();
+            _nextDynamicTextRefreshAt = 0f;
+            MainframeRows.Clear();
+            CrewRows.Clear();
+            CommandRows.Clear();
+            FormattedStashCodes.Clear();
+            Array.Clear(_crewMembers, 0, _crewMembers.Length);
+            Array.Clear(_cameraEntries, 0, _cameraEntries.Length);
+            CameraLabels.Clear();
             StashCodeLabels.Clear();
-            Array.Clear(LastCommandEntryReasons, 0, LastCommandEntryReasons.Length);
-            Array.Clear(LastCommandEntryAvailable, 0, LastCommandEntryAvailable.Length);
         }
 
-        private static void RenderTabletHackView()
-        {
-            SetActiveGroup(_hackGroup);
-
-            bool solved = _hackSolvedAt > 0f;
-            if (_hackStatusText != null)
-            {
-                bool refused = solved && !string.IsNullOrEmpty(_hackStatusDetail);
-                SetTextIfChanged(_hackStatusText, !solved ? "SPLICING" : refused ? _hackStatusDetail : "LINKED");
-                SetColorIfChanged(_hackStatusText, !solved ? ScreenAmber : refused ? ScreenRed : ScreenGreen);
-            }
-            if (_hackTargetText != null)
-                RefreshHackTargetText();
-            if (_hackPercentText != null)
-            {
-                RefreshHackPercentText(solved);
-                bool awaitingHost = solved && _spliceCameraRequestPending && _hackTarget.Kind == TabletHackTargetKind.CctvCamera;
-                SetColorIfChanged(_hackPercentText,
-                    !solved || awaitingHost ? ScreenAmber : _hackResultFailed ? ScreenRed : ScreenGreen);
-            }
-            if (_hackHintText != null)
-                SetActiveIfChanged(_hackHintText.gameObject, !solved);
-            if (_hackProgressFill != null)
-                _hackProgressFill.anchorMax = new Vector2(Mathf.Lerp(0.16f, 0.84f, Mathf.Clamp01(_hackProgress)), 0.47f);
-
-            if (solved && Time.unscaledTime > _hackSolvedAt + HackSolvedLingerSeconds)
-                StopHack("solved");
-        }
-
-        private static void UpdateTabletScanReticle(bool hasTarget)
-        {
-            if (_scanReticleRoot == null)
-                return;
-
-            float pulse = 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * (hasTarget ? 7.8f : 2.2f));
-            float size = hasTarget ? Mathf.Lerp(172f, 192f, pulse) : Mathf.Lerp(68f, 80f, pulse);
-            _scanReticleRoot.sizeDelta = new Vector2(size, size);
-            Color color = hasTarget ? ScreenAmber : ScreenDim;
-            for (int i = 0; i < ScanReticleLines.Count; i++)
-            {
-                if (ScanReticleLines[i] != null)
-                    SetColorIfChanged(ScanReticleLines[i], color);
-            }
-            if (_scanPulse != null)
-            {
-                _scanPulse.color = hasTarget
-                    ? new Color(ScreenAmber.r, ScreenAmber.g, ScreenAmber.b, Mathf.Lerp(0.06f, 0.18f, pulse))
-                    : new Color(ScreenGreen.r, ScreenGreen.g, ScreenGreen.b, 0.035f);
-                _scanPulse.rectTransform.sizeDelta = new Vector2(size * 1.2f, size * 1.2f);
-            }
-        }
-
+        // Crt/Rolling sweeps the screen and flickers; the eight static lines are authored.
         private static void UpdateScanlines(float time)
         {
-            if (_rollingScanline == null)
+            if (_view == null)
                 return;
 
+            Gui.CrtView crt = _view.Crt;
             float y = Mathf.Lerp(-FieldTabletLayout.ScreenHeight * 0.52f, FieldTabletLayout.ScreenHeight * 0.52f, Mathf.Repeat(time * 0.18f, 1f));
-            _rollingScanline.rectTransform.anchoredPosition = new Vector2(0f, y);
-            float flicker = 0.17f + Mathf.PerlinNoise(time * 2.7f, 0.33f) * 0.11f;
-            _rollingScanline.color = new Color(ScreenGreen.r, ScreenGreen.g, ScreenGreen.b, flicker);
+            Vector2 position = new Vector2(0f, y);
+            if (crt.Rolling.anchoredPosition != position)
+                crt.Rolling.anchoredPosition = position;
+            float flicker = Mathf.Lerp(RollingAlphaMin, RollingAlphaMax, Mathf.PerlinNoise(time * 2.7f, 0.33f));
+            SetColorIfChanged(crt.RollingImage, new Color(ScreenGreen.r, ScreenGreen.g, ScreenGreen.b, flicker));
         }
 
-        internal static void SetDronePointerReticle(bool show, Color color, float flashSeconds = 0f, string label = null)
+        internal static void SetDronePointerReticle(bool show, Color color, float flashSeconds = 0f, string label = null, string keyLabel = null)
         {
             _dronePointerReticle.Show = show;
             _dronePointerReticle.Color = color;
             _dronePointerReticle.Size = WorldReticleBasePixels;
             _dronePointerReticle.FlashUntil = show && flashSeconds > 0f ? Time.unscaledTime + flashSeconds : (show ? _dronePointerReticle.FlashUntil : 0f);
             _dronePointerReticle.Label = show ? label ?? string.Empty : string.Empty;
+            _dronePointerReticle.KeyLabel = show ? keyLabel ?? string.Empty : string.Empty;
 
             PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController
                 ?? StartOfRound.Instance?.localPlayerController;
@@ -571,22 +356,34 @@ namespace Y4NGZUpgrades.Patches
                 SetTextIfChanged(_worldReticleLabel, label);
                 SetColorIfChanged(_worldReticleLabel, showLabel ? color : new Color(color.r, color.g, color.b, 0f));
             }
+
+            if (_worldReticleKeyLabel != null)
+            {
+                string keyLabel = show ? request.KeyLabel ?? string.Empty : string.Empty;
+                bool showKey = show && !string.IsNullOrWhiteSpace(keyLabel);
+                SetActiveIfChanged(_worldReticleKeyLabel.gameObject, showKey || _worldReticleAlpha > 0.001f);
+                SetTextIfChanged(_worldReticleKeyLabel, keyLabel);
+                SetColorIfChanged(_worldReticleKeyLabel, showKey ? color : new Color(color.r, color.g, color.b, 0f));
+            }
         }
 
         private static WorldReticleRequest BuildWorldReticleRequest()
         {
-            // F-TABLET-19: the amber world reticle is the splice affordance, so it follows the same
-            // tab scope (Hack included, so it stays up through the channel).
-            if (FieldOperationsTabletPatch.IsTabletActive && IsTargetScanRelevant && _currentTarget.IsValid)
+            // #806: the aimed tablet target has priority over the drone pointer, from the target
+            // plan: its word below, the primary key above when holding or splicing would act. It
+            // hides during HandBack, once the aim has left the target.
+            if (FieldOperationsTabletPatch.IsTabletActive
+                && AimMachine.ShowsTarget
+                && AimMachine.Phase != FieldTabletAimPhase.HandBack)
             {
-                float pulse = 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 8f);
                 return new WorldReticleRequest
                 {
                     Show = true,
                     Color = ScreenAmber,
-                    Size = Mathf.Lerp(54f, 64f, pulse),
+                    Size = WorldReticleBasePixels,
                     FlashUntil = 0f,
-                    Label = string.Empty
+                    Label = _targetScreen.WorldWord,
+                    KeyLabel = _targetScreen.WorldShowKey ? FieldOperationsTabletPatch.TabletWorldKey : null
                 };
             }
 
@@ -599,7 +396,8 @@ namespace Y4NGZUpgrades.Patches
                 Color = ScreenAmber,
                 Size = 30f,
                 FlashUntil = 0f,
-                Label = string.Empty
+                Label = string.Empty,
+                KeyLabel = string.Empty
             };
         }
     }

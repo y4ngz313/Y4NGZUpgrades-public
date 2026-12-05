@@ -194,13 +194,11 @@ namespace Y4NGZUpgrades
         internal NativeUpgradeFamily(
             string nativeId,
             string[] lguMemberIds,
-            NativeUpgradeVariant uniqueVariant,
-            string prerequisiteReplacementId = null)
+            NativeUpgradeVariant uniqueVariant)
         {
             NativeId = nativeId;
             LguMemberIds = lguMemberIds ?? Array.Empty<string>();
             UniqueVariant = uniqueVariant;
-            PrerequisiteReplacementId = prerequisiteReplacementId;
         }
 
         internal string NativeId { get; }
@@ -210,13 +208,6 @@ namespace Y4NGZUpgrades
 
         /// <summary>Null when the family is fully redundant and hides instead.</summary>
         internal NativeUpgradeVariant UniqueVariant { get; }
-
-        /// <summary>
-        /// The row that inherits this family's role as somebody else's purchase prerequisite when
-        /// it is not in Full mode. Only Pumping Iron has one: Lethal Hands is gated on melee
-        /// strength training, which stun-only Stagger is not.
-        /// </summary>
-        internal string PrerequisiteReplacementId { get; }
     }
 
     /// <summary>
@@ -319,62 +310,13 @@ namespace Y4NGZUpgrades
     {
         private static readonly NativeUpgradeFamily[] Families =
         {
-            // Late Game Upgrades' own Back Muscles covers the whole carry-weight effect.
-            new NativeUpgradeFamily("back_muscles", new[] { "lgu_back_muscles" }, null),
-            new NativeUpgradeFamily(
-                "protein_powder",
-                new[] { "lgu_protein_powder" },
-                new NativeUpgradeVariant(
-                    "Stagger",
-                    "Description: Melee weapon hits have a 25% chance to stun the struck enemy for 1 second.\nLevel 1: Stagger chance active.",
-                    new[] { 2 }),
-                "lgu_protein_powder"),
-            // Stimpack and Medical Nanobots cover the health cap and the healing ceiling, and
-            // Resilience has nothing left of its own, so it hides.
-            new NativeUpgradeFamily("thick_skin", new[] { "lgu_stimpack", "lgu_medical_nanobots" }, null),
-            // Sprinter's speed, stamina and quiet-crouch ladder is covered whole.
-            new NativeUpgradeFamily(
-                "physical_conditioning",
-                new[] { "lgu_running_shoes", "lgu_bigger_lungs", "lgu_carbon_kneejoints" },
-                null),
-            // Only the sinking reduction of Surefooted's first rank is its own.
-            new NativeUpgradeFamily(
-                SurefootedId,
-                new[]
-                {
-                    "lgu_strong_legs",
-                    "lgu_hiking_boots",
-                    "lgu_reinforced_boots",
-                    "lgu_traction_boots",
-                    "lgu_climbing_gloves"
-                },
-                new NativeUpgradeVariant(
-                    "Firm Footing",
-                    "Description: You sink 20% slower in water and quicksand.\nLevel 1: Sinking slowed by 20%.",
-                    new[] { 1 })),
-            // Interaction speed and reach are both sold by Late Game Upgrades.
-            new NativeUpgradeFamily("quick_hands", new[] { "lgu_quick_hands", "lgu_mechanical_arms" }, null),
-            new NativeUpgradeFamily(
-                "better_scanner",
-                new[] { "lgu_better_scanner" },
-                new NativeUpgradeVariant(
-                    "Field Lighting",
-                    "Description: Brighter, wider flashlight beam.\nLevel 1: Flashlight brightness +10%, cone width +10%.\nLevel 2: Brightness +15%, cone width +20%.\nLevel 3: Brightness +40%, cone width +30%.",
-                    new[] { 1, 2, 3 })),
             new NativeUpgradeFamily(
                 "extra_inventory_slot",
                 new[] { "lgu_deeper_pockets" },
                 new NativeUpgradeVariant(
                     "Expanded Hotbar",
                     "Description: Adds hotbar slots to the standard four.\nLevel 1: Five hotbar slots.\nLevel 2: Six hotbar slots.\nLevel 3: Seven hotbar slots.",
-                    new[] { 1, 2, 3 })),
-            new NativeUpgradeFamily(
-                "turret_hacker",
-                new[] { "lgu_locksmith" },
-                new NativeUpgradeVariant(
-                    "Field Mechanic",
-                    "Description: On-site sabotage of facility hardware. Every hold interaction takes 1.2 seconds.\nLevel 1: Fuel pumps are half as likely to stall, and Company CCTV cameras can be disabled for the rest of the round.\nLevel 2: Turrets can be disabled for 90 seconds from the Field Operations tablet or a nearby hold, with a 20 second cooldown.",
-                    new[] { 1, 3 }))
+                    new[] { 1, 2, 3 }))
         };
 
         private static readonly Dictionary<string, NativeUpgradeFamily> ByNativeId = BuildIndex();
@@ -382,7 +324,7 @@ namespace Y4NGZUpgrades
 
         internal static IReadOnlyList<NativeUpgradeFamily> All => Families;
 
-        /// <summary>The imported rows that replace family effects: 17 of the 38.</summary>
+        /// <summary>The imported rows that replace family effects: 1 of the 38.</summary>
         internal static IReadOnlyCollection<string> OverlapMemberIds => Overlap;
 
         internal static bool TryGet(string nativeId, out NativeUpgradeFamily family)
@@ -410,16 +352,17 @@ namespace Y4NGZUpgrades
         }
 
         internal const string FieldMechanicId = "turret_hacker";
-        internal const string SurefootedId = "surefooted";
         internal const string CommandNetId = "command_net";
         internal const string WalkieGpsId = "lgu_walkie_gps";
+        internal const string LocksmithId = "lgu_locksmith";
 
         /// <summary>
         /// Whether an imported row is adopted but not sold because a native row already supplies
         /// it (#435). The row stays out of Late Game Upgrades' own store and its effect stays
         /// unwound; owned ranks stay dormant. Native-preferred mode suppresses the family overlap
-        /// members, and Walkie GPS yields to Command Net wherever Command Net is enabled. LGU-only
-        /// mode sells every imported row, since no native row is live there.
+        /// members and Locksmith (<see cref="LocksmithYieldsToFieldMechanic"/>), and Walkie GPS
+        /// yields to Command Net wherever Command Net is enabled. LGU-only mode sells every
+        /// imported row, since no native row is live there.
         /// </summary>
         /// <param name="commandNetEnabled">Command Net's own Enabled switch.</param>
         internal static bool IsSuppressedImport(LguUpgradeMode mode, string importedId, bool commandNetEnabled)
@@ -428,21 +371,34 @@ namespace Y4NGZUpgrades
                 return false;
             if (mode == LguUpgradeMode.NativePreferred && IsOverlapMember(importedId))
                 return true;
+            if (LocksmithYieldsToFieldMechanic(mode, importedId))
+                return true;
 
             return commandNetEnabled && string.Equals(importedId, WalkieGpsId, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
-        /// Field Mechanic's full rank 1 (fuel pumps and Company CCTV cameras) acts only through Y4NGZ
-        /// Ship Systems or LethalCCTV. Without either it is not sold (#441).
+        /// Locksmith is not sold in native-preferred mode, because Field Mechanic's rank 1 unlocks
+        /// the same locked doors (#806). Field Mechanic is no family, so LGU-preferred mode sells
+        /// both rows in full and both unlock doors; LGU-only mode hides every native row and sells
+        /// Locksmith.
         /// </summary>
-        private const int FieldMechanicProviderRank = 1;
+        internal static bool LocksmithYieldsToFieldMechanic(LguUpgradeMode mode, string importedId)
+        {
+            return mode == LguUpgradeMode.NativePreferred
+                && string.Equals(importedId, LocksmithId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Field Mechanic's rank 2 repairs the ship battery and is sold only with Ship Systems.
+        /// </summary>
+        private const int FieldMechanicBatteryRank = 2;
 
         /// <summary>
         /// The live ladder a row sells in this process, or null when it sells every stored rank.
-        /// Only Field Mechanic without its hacking providers has one: Full mode sells doors and
-        /// turrets (stored ranks 2 and 3), the unique variant sells turrets (unique rank 2). The
-        /// provider set is fixed for the process, so this never changes a policy generation.
+        /// Only Field Mechanic without Ship Systems has one: it sells doors (stored rank 1) and
+        /// keeps a stored rank 2 dormant. The provider set is fixed for the process, so this never
+        /// changes a policy generation.
         /// </summary>
         /// <param name="authoredRanks">The row's authored full-native rank count.</param>
         internal static LiveRankLadder LiveLadderFor(
@@ -452,37 +408,20 @@ namespace Y4NGZUpgrades
             bool fieldMechanicProvidersInstalled)
         {
             if (fieldMechanicProvidersInstalled
+                || mode != NativeFamilyMode.Full
                 || !string.Equals(nativeId, FieldMechanicId, StringComparison.OrdinalIgnoreCase))
             {
                 return null;
             }
 
             var live = new List<int>();
-            switch (mode)
+            for (int rank = 1; rank <= authoredRanks; rank++)
             {
-                case NativeFamilyMode.Full:
-                    for (int rank = 1; rank <= authoredRanks; rank++)
-                    {
-                        if (rank != FieldMechanicProviderRank)
-                            live.Add(rank);
-                    }
-
-                    return live.Count == 0 ? null : new LiveRankLadder(live.ToArray(), authoredRanks);
-                case NativeFamilyMode.UniqueOnly:
-                    if (!TryGet(nativeId, out NativeUpgradeFamily family) || family.UniqueVariant == null)
-                        return null;
-
-                    int[] milestones = family.UniqueVariant.Milestones;
-                    for (int uniqueRank = 1; uniqueRank <= milestones.Length; uniqueRank++)
-                    {
-                        if (milestones[uniqueRank - 1] != FieldMechanicProviderRank)
-                            live.Add(uniqueRank);
-                    }
-
-                    return live.Count == 0 ? null : new LiveRankLadder(live.ToArray(), milestones.Length);
-                default:
-                    return null;
+                if (rank != FieldMechanicBatteryRank)
+                    live.Add(rank);
             }
+
+            return live.Count == 0 ? null : new LiveRankLadder(live.ToArray(), authoredRanks);
         }
 
         /// <summary>

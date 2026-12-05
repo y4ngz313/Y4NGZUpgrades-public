@@ -26,33 +26,59 @@ namespace Y4NGZUpgrades
         private static MethodInfo _applyNotes;
         internal static bool HasNoteOwner { get { ResolveNoteOwner(); return _recordSources != null && _applyNotes != null; } }
 
+        /// <summary>
+        /// Contracted is installed but one of its report seams is not shaped as this bridge expects.
+        /// Both seams resolve once per session; with Contracted absent nothing is logged here.
+        /// </summary>
+        private static void WarnShapeChanged(string seam, string problem)
+        {
+            if (OptionalPluginCapabilities.Contracted)
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZUpgrades.Progression] Y4NGZCompany's {seam} is unusable: {problem}; contract XP stays on the Upgrades note; check the Y4NGZCompany (Contracted) version.");
+        }
+
         private static void ResolveNoteOwner()
         {
             if (_noteOwnerResolved) return;
             _noteOwnerResolved = true;
+            string problem = null;
             try
             {
                 Type ledger = Type.GetType("Y4NGZCompany.Contracts._Shared.PerformanceReportXpLedger, Y4NGZCompany", false);
-                if (!(ledger?.GetField("ProtocolVersion")?.GetRawConstantValue() is int version) || version != 1) return;
-                _recordSources = ledger.GetMethod("RecordSources", new[] { typeof(int), typeof(string[]), typeof(string[]), typeof(int[]), typeof(int) });
-                Type presenter = Type.GetType("Y4NGZCompany.Contracts._Shared.PerformanceReportXpPresenter, Y4NGZCompany", false);
-                _applyNotes = presenter?.GetMethod("TryApplyNotes", new[] { typeof(object), typeof(int) });
+                object raw = ledger?.GetField("ProtocolVersion")?.GetRawConstantValue();
+                if (ledger == null) problem = "PerformanceReportXpLedger was not found";
+                else if (!(raw is int version)) problem = "PerformanceReportXpLedger.ProtocolVersion is missing or not an int constant";
+                else if (version != SupportedProtocolVersion) problem = $"PerformanceReportXpLedger speaks protocol {version}, this plugin expects {SupportedProtocolVersion}";
+                else
+                {
+                    _recordSources = ledger.GetMethod("RecordSources", new[] { typeof(int), typeof(string[]), typeof(string[]), typeof(int[]), typeof(int) });
+                    Type presenter = Type.GetType(CompanyReportWriterLink.PresenterTypeName, false);
+                    _applyNotes = presenter?.GetMethod("TryApplyNotes", new[] { typeof(object), typeof(int) });
+                    if (_recordSources == null) problem = "PerformanceReportXpLedger.RecordSources(int, string[], string[], int[], int) was not found";
+                    else if (_applyNotes == null) problem = "PerformanceReportXpPresenter.TryApplyNotes(object, int) was not found";
+                }
             }
-            catch { _recordSources = null; _applyNotes = null; }
+            catch (Exception ex)
+            {
+                _recordSources = null; _applyNotes = null;
+                problem = "resolving threw " + ex.GetType().Name + ": " + ex.Message;
+                Plugin.Log?.LogDebug("[Y4NGZUpgrades.Progression] Report XP note owner resolve exception: " + ex);
+            }
+
+            if (problem != null) WarnShapeChanged("report XP note owner", problem);
         }
 
-        internal static void RecordSources(int playerIndex, IReadOnlyList<ProgressionReportSource> sources, int total, int sequence)
+        internal static void RecordSources(int playerIndex, IReadOnlyList<ProgressionReportSource> sources, int total)
         {
             if (OptionalPluginCapabilities.BetterExp || !HasNoteOwner || sources == null) return;
             try
             {
                 var keys = new string[sources.Count];
-                var labels = new string[sources.Count];
+                var labels = ProgressionReportNotePlan.DescribeSources(sources);
                 var amounts = new int[sources.Count];
                 for (int i = 0; i < sources.Count; i++)
                 {
                     keys[i] = sources[i].Key;
-                    labels[i] = ProgressionReportNotePlan.DescribeSource(sources[i], sequence);
                     amounts[i] = sources[i].Amount;
                 }
                 _recordSources.Invoke(null, new object[] { playerIndex, keys, labels, amounts, total });
@@ -72,23 +98,30 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// #458: whether this peer's report takes part in the crew share - Company is present on
-        /// protocol 1 with both seams and BetterEXP does not own the surface. Gates both the send
-        /// and the recording of a received share.
+        /// Whether <see cref="RecordShare"/> can record a received share into Company's report: Company
+        /// is present on protocol 1 with both note seams and its XP-amount sink, and BetterEXP does not
+        /// own the surface.
         /// </summary>
         internal static bool CanShare => !OptionalPluginCapabilities.BetterExp && HasNoteOwner && Resolve() != null;
 
         /// <summary>
-        /// #458: records another player's shared report for its own slot through the same two
-        /// seams the local round uses. Never called for the local slot.
+        /// Records another player's shared report for its own slot through the same two seams the
+        /// local round uses. Never called for the local slot.
         /// </summary>
-        internal static bool RecordShare(ProgressionReportShare share)
+        internal static void RecordShare(ProgressionReportShare share)
         {
             if (share == null || !CanShare)
-                return false;
+                return;
+            // #1614: debug-only; a crewmate's labels are recorded exactly as sent either way.
+            if (Plugin.ProgressionConfig?.DebugLogging?.Value == true)
+            {
+                string overBudget = XpSourceLabel.FirstOverBudget(share.SourceLabels);
+                if (overBudget != null)
+                    Plugin.Log?.LogWarning($"[Progression] Crew share label '{overBudget}' from slot {share.Slot} is {overBudget.Length} characters; the report budget is {XpSourceLabel.MaxChars} (#1614).");
+            }
             try
             {
-                return share.RecordInto(
+                share.RecordInto(
                     (slot, keys, labels, amounts, total) =>
                         _recordSources.Invoke(null, new object[] { slot, keys, labels, amounts, total }) is bool accepted && accepted,
                     (slot, key, amount) => _recordAmount.Invoke(null, new object[] { slot, key, amount }));
@@ -96,13 +129,11 @@ namespace Y4NGZUpgrades
             catch (Exception ex)
             {
                 Plugin.Log?.LogWarning("[Progression] Could not record a crewmate's report XP: " + ex.Message);
-                return false;
             }
         }
 
         private static bool _resolved;
         private static MethodInfo _recordAmount;
-        private static bool _loggedFailure;
 
         /// <summary>
         /// Records every positive line for the local player's report slot. Returns the XP
@@ -138,9 +169,8 @@ namespace Y4NGZUpgrades
             }
             catch (Exception ex)
             {
-                if (!_loggedFailure)
+                if (LogGate.Once("Y4NGZUpgrades.Progression.reportXpHandOver", LogScope.Session))
                 {
-                    _loggedFailure = true;
                     Plugin.Log?.LogWarning(
                         $"[Progression] Could not hand report XP amounts to Y4NGZCompany: {ex.GetType().Name}: {ex.Message}");
                 }
@@ -159,7 +189,10 @@ namespace Y4NGZUpgrades
             {
                 Type sink = Type.GetType(SinkTypeName, throwOnError: false);
                 if (sink == null)
+                {
+                    WarnShapeChanged("report XP sink", "PerformanceReportXpAmounts was not found");
                     return null;
+                }
 
                 FieldInfo version = sink.GetField("ProtocolVersion", BindingFlags.Public | BindingFlags.Static);
                 object raw = version != null && version.IsLiteral ? version.GetRawConstantValue() : version?.GetValue(null);
@@ -178,10 +211,14 @@ namespace Y4NGZUpgrades
                     null,
                     new[] { typeof(int), typeof(string), typeof(int) },
                     null);
+                if (_recordAmount == null)
+                    WarnShapeChanged("report XP sink", "PerformanceReportXpAmounts.RecordAmount(int, string, int) was not found");
             }
-            catch
+            catch (Exception ex)
             {
                 _recordAmount = null;
+                WarnShapeChanged("report XP sink", "resolving threw " + ex.GetType().Name + ": " + ex.Message);
+                Plugin.Log?.LogDebug("[Y4NGZUpgrades.Progression] Report XP sink resolve exception: " + ex);
             }
 
             return _recordAmount;

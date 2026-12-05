@@ -7,40 +7,81 @@ using System.Text.RegularExpressions;
 namespace Y4NGZUpgrades
 {
     /// <summary>
-    /// Selects, words, and composes the XP notes that Upgrades owns in the performance report
-    /// (#220). Unity-free so <c>verification/ProgressionChecks</c> can pin ordering, wording,
-    /// Coroner coexistence, and idempotence without loading the game.
+    /// Selects, words and composes the XP lines Upgrades writes into a player's Notes slot of the
+    /// performance report (#220, #671). A composed slot reads <c>Notes:</c> and at most
+    /// <see cref="MaxNoteLines"/> lines under it: at most one cause-of-death line another mod wrote
+    /// (Coroner's, or the one an earlier pass kept) first, then the highest XP lines as
+    /// <c>label: N XP</c>, and, under fewer than <see cref="MaxNoteLines"/> of those, one joke line
+    /// last (Coroner's note on a living player's slot); everything else the slot held is replaced.
+    /// Plain text only: no bullet, no plus sign, no dollar sign, no colour or other rich text, no
+    /// trailing period on an XP line, and never a shift total or remainder line. Unity-free so
+    /// <c>verification/ProgressionChecks</c> can pin ranking, wording, Coroner coexistence and
+    /// idempotence without loading the game.
     /// </summary>
     public static class ProgressionReportNotePlan
     {
-        // #349: the legacy mint default. Kept public for callers that pass no color, but the
-        // report writer now supplies a hex resolved from the shared UI theme so the decoration
-        // matches the active report palette instead of always reading mint-on-red.
-        public const string XpColorHex = "#6FE7A8";
-        // Own-line recognition is by tag shape, not one hex: any bullet whose XP decoration is
-        // wrapped in a color tag ending "XP)</color>" is ours regardless of the color it was
-        // composed with. Company's plain " (45 XP)" decorations carry no tag and stay foreign.
-        private const string XpTagOpen = "<color=";
-        private const string XpTagClose = "XP)</color>";
-        // The reconciliation remainder is ours by tag shape too, but it is not a named note.
-        private const string RemainderPrefix = "> Other work " + XpTagOpen;
+        public const string NotesHeader = "Notes:";
+
+        /// <summary>Lines under <see cref="NotesHeader"/>, the cause-of-death and joke lines included.</summary>
+        public const int MaxNoteLines = 3;
+
+        // Coroner 2.4.2's cause-of-death heading in every language it ships, trimmed
+        // (BepInEx/config/EliteMasterEric-Coroner/Strings_<lang>.xml, UICauseOfDeath). Coroner writes
+        // the heading as its own row and the cause on a bullet row under it; the slot shows the
+        // cause alone, as one line.
+        private static readonly string[] CauseOfDeathHeadings =
+        {
+            "Cause of Death:",     // en-us, test
+            "Todesursache:",       // de
+            "Causa de la muerte:", // es
+            "Cause de la mort:",   // fr
+            "Halál oka:",          // hu
+            "Causa della Morte:",  // it
+            "사망 원인:",          // ko
+            "Doodsoorzaak:",       // nl
+            "Causa da Morte:",     // pt-br
+            "Причина смерти:",     // ru
+            "死因:"                // zh-cn
+        };
+
+        // Vanilla's award notes (StartOfRound), never a joke.
+        private static readonly string[] VanillaAwards =
+        {
+            "The laziest employee.",
+            "The most paranoid employee.",
+            "Sustained the most injuries.",
+            "Most profitable"
+        };
+
+        private static readonly Regex RichTextTag = new Regex("<[^>]*>", RegexOptions.CultureInvariant);
+
+        // A row that ends in an XP amount, ours ("label: N XP") or another writer's ("(N XP)").
+        private static readonly Regex XpShapedRow = new Regex(@"\d+ XP\)?$", RegexOptions.CultureInvariant);
 
         /// <summary>
-        /// Selects the highest-value unique XP sources and renders them as vanilla-style bullet
-        /// notes. Amount descending is authoritative; first-observed order resolves equal awards.
-        /// <paramref name="xpColorHex"/> tints the XP decoration; null keeps the legacy default.
-        /// #1201: a crew award (<see cref="ProgressionReportLineKeys.CrewWidePrefix"/> key) is
-        /// never a line.
+        /// One XP line, <c>label: N XP</c> with invariant digits. A CR, LF or tab in the label
+        /// becomes a space and the label is trimmed; a blank label gives an empty string.
         /// </summary>
-        public static IReadOnlyList<string> BuildXpNotes(
-            IReadOnlyList<ProgressionReportSource> sources,
-            int roundSequence,
-            int maxNotes = 3,
-            string xpColorHex = null)
+        public static string FormatXpLine(string label, int amount)
         {
-            string marker = BuildMarker(xpColorHex);
+            if (string.IsNullOrWhiteSpace(label))
+                return string.Empty;
+
+            string text = label.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Trim();
+            return text + ": " + amount.ToString(CultureInfo.InvariantCulture) + " XP";
+        }
+
+        /// <summary>
+        /// Every XP line of the local player's round, ranked: amount descending, then earned order
+        /// (<see cref="ProgressionReportSource.Order"/>), then key. Skips a null source, an unpaid
+        /// one, a crew award (#1201: a <see cref="ProgressionReportLineKeys.CrewWidePrefix"/> key is
+        /// never a line), a second source under a key already listed, and a source with no label.
+        /// <see cref="ComposeNotes"/> decides how many of them the slot shows.
+        /// </summary>
+        public static IReadOnlyList<string> BuildXpNotes(IReadOnlyList<ProgressionReportSource> sources)
+        {
             var result = new List<string>();
-            if (sources == null || maxNotes <= 0)
+            if (sources == null)
                 return result;
 
             var ranked = new List<ProgressionReportSource>();
@@ -65,333 +106,399 @@ namespace Y4NGZUpgrades
                     : string.Compare(left.Key, right.Key, StringComparison.Ordinal);
             });
 
-            for (int i = 0; i < ranked.Count && result.Count < maxNotes; i++)
+            for (int i = 0; i < ranked.Count; i++)
             {
-                ProgressionReportSource source = ranked[i];
-                string sentence = BuildSentence(source, UseAlternateWording(roundSequence, source.Key));
-                if (string.IsNullOrWhiteSpace(sentence))
-                    continue;
-
-                result.Add(
-                    $"> {sentence} {marker}({source.Amount.ToString(CultureInfo.InvariantCulture)} XP)</color>");
+                string line = FormatXpLine(BuildSentence(ranked[i]), ranked[i].Amount);
+                if (line.Length > 0)
+                    result.Add(line);
             }
 
             return result;
         }
 
         /// <summary>
-        /// #1201: the XP of the crew-award sources, which the report hides from its lines and its
-        /// remainder while the shift total still counts it.
+        /// #458: a crewmate's XP lines from the share it sent, whose sources arrive in the sender's
+        /// earned order. The same filters as the local overload (a null key stands for a null
+        /// source); ranked by amount descending, then share index. Each label is read through
+        /// <see cref="XpSourceLabel.Sanitize"/> first (an older peer may still send a dollar sign or
+        /// a label past the line budget) and an entry whose label ends blank is skipped. Entries
+        /// past the shortest of the three lists are ignored.
         /// </summary>
-        public static int SumCrewWide(IReadOnlyList<ProgressionReportSource> sources)
+        public static IReadOnlyList<string> BuildXpNotes(
+            IReadOnlyList<string> keys,
+            IReadOnlyList<string> labels,
+            IReadOnlyList<int> amounts)
         {
-            if (sources == null)
-                return 0;
+            var result = new List<string>();
+            if (keys == null || labels == null || amounts == null)
+                return result;
 
-            long total = 0;
-            for (int i = 0; i < sources.Count; i++)
+            int count = Math.Min(keys.Count, Math.Min(labels.Count, amounts.Count));
+            var ranked = new List<int>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < count; i++)
             {
-                ProgressionReportSource source = sources[i];
-                if (source != null && source.Amount > 0 && ProgressionReportLineKeys.IsCrewWideKey(source.Key))
-                    total += source.Amount;
+                string key = keys[i];
+                if (key == null || amounts[i] <= 0 || ProgressionReportLineKeys.IsCrewWideKey(key)
+                    || !seen.Add(key))
+                    continue;
+                ranked.Add(i);
             }
 
-            return total > int.MaxValue ? int.MaxValue : (int)total;
+            ranked.Sort((left, right) =>
+            {
+                int amount = amounts[right].CompareTo(amounts[left]);
+                return amount != 0 ? amount : left.CompareTo(right);
+            });
+
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                string line = FormatXpLine(XpSourceLabel.Sanitize(labels[ranked[i]]), amounts[ranked[i]]);
+                if (line.Length > 0)
+                    result.Add(line);
+            }
+
+            return result;
         }
 
         /// <summary>
-        /// Merges Upgrades notes into the vanilla slot. <paramref name="maxLines"/> is the TOTAL
-        /// rendered-line budget: heading rows count against it exactly like bullets, because the
-        /// slot's underline graphics only cover so many rows no matter who wrote them (#360). A
-        /// Coroner-style writer that contributes several heading rows therefore costs XP notes
-        /// instead of pushing text past the rect. Reapplying after Company's delayed writer is
-        /// idempotent because lines carrying Upgrades' XP tag shape are stripped first, whichever
-        /// color they were composed with. #1201: <paramref name="hiddenXp"/> is the crew-award XP
-        /// inside <paramref name="totalXp"/>; the remainder line leaves it out. #493: the remainder
-        /// only takes a line left free after the named notes and never replaces one.
+        /// The slot text with Upgrades' XP lines composed in (#671). With no XP line the existing
+        /// text is returned unchanged. Otherwise the result is <c>Notes:</c>, at most one
+        /// cause-of-death line, then as many of <paramref name="xpNotes"/> (already ranked) as fit
+        /// under <see cref="MaxNoteLines"/>, then, when that leaves a line free, the joke line;
+        /// joined by newlines with no trailing one. Every other row of the existing text (headers,
+        /// vanilla's award notes, an earlier pass's XP lines, unknown mods' lines, a second cause) is
+        /// replaced.
+        /// The cause comes from a Coroner cause-of-death heading row in any language Coroner ships:
+        /// the next row that is not blank once its rich text is stripped, read as one plain line;
+        /// the first heading with such a row wins.
+        /// The joke is the one row left when the text holds no cause heading at all (as a row, or
+        /// after a bullet) and blank rows, rows ending in a colon (headers, headings) and rows ending
+        /// in an XP amount are set aside, when that row is a bullet row and not one of vanilla's
+        /// award notes. It is written as one plain line, with no bullet and no rich text, after the
+        /// XP lines, and dropped when the cause and XP lines fill the slot. That is Coroner's note on
+        /// a living player's slot in any language, another mod's single line, and also a dead
+        /// player's cause under a heading Coroner does not ship or with no heading at all, which
+        /// cannot be told apart from a joke.
+        /// Text with no heading that already holds one of <paramref name="xpNotes"/> is an earlier
+        /// pass of this method: the first non-blank row under its <c>Notes:</c> header, when it is
+        /// not an XP line, is that pass's cause, and the first non-blank row after its last XP line,
+        /// when it is not a header or a row ending in an XP amount, is that pass's joke. Composing
+        /// the result again therefore returns it unchanged.
         /// </summary>
-        public static string ComposeNotes(
-            string existingText,
-            IReadOnlyList<string> xpNotes,
-            int maxLines = 4,
-            bool preferLastForeign = false,
-            int totalXp = -1,
-            string xpColorHex = null,
-            int hiddenXp = 0)
+        public static string ComposeNotes(string existingText, IReadOnlyList<string> xpNotes)
         {
-            if (maxLines <= 0 || ((xpNotes == null || xpNotes.Count == 0) && totalXp <= 0))
-                return existingText ?? string.Empty;
+            string existing = existingText ?? string.Empty;
+            List<string> mine = TrimmedLines(xpNotes);
+            if (mine.Count == 0)
+                return existing;
 
-            xpNotes = xpNotes ?? Array.Empty<string>();
-            string normalized = (existingText ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n');
-            string[] rows = normalized.Split(new[] { '\n' }, StringSplitOptions.None);
-            var header = new List<string>();
-            var foreign = new List<string>();
-            bool sawBullet = false;
-
-            for (int i = 0; i < rows.Length; i++)
+            var own = new HashSet<string>(mine, StringComparer.Ordinal);
+            string[] rows = SplitRows(existing);
+            string cause = ReadCoronerCause(rows, own, out bool hasHeading);
+            string joke = string.Empty;
+            if (!hasHeading)
             {
-                string row = rows[i]?.TrimEnd() ?? string.Empty;
-                string trimmed = row.TrimStart();
-                if ((trimmed.StartsWith("* ", StringComparison.Ordinal) || trimmed.StartsWith("> ", StringComparison.Ordinal)))
+                // Vanilla text never holds one of this slot's XP lines: text that does is an
+                // earlier pass of this method.
+                if (Array.Exists(rows, row => own.Contains(row.Trim())))
                 {
-                    sawBullet = true;
-                    if (!IsXpNoteLine(trimmed))
-                        foreign.Add(trimmed);
-                    continue;
+                    cause = ReadEarlierCause(rows, own);
+                    joke = ReadEarlierJoke(rows, own);
                 }
-
-                // A slot written by an older Contracted can already carry a stacked pair of
-                // "Notes:" headers (Y4NGZCompany#654); keep the first and drop the copies so
-                // this pass never republishes the duplication.
-                if (row.Length > 0 && (!sawBullet || trimmed.EndsWith(":", StringComparison.Ordinal)))
+                else
                 {
-                    if (IsNotesHeaderRow(row) && HasNotesHeader(header))
-                        continue;
-                    header.Add(row);
+                    joke = ReadJoke(rows);
                 }
             }
 
-            if (header.Count == 0)
-                header.Add("Notes:");
-
-            if (preferLastForeign && foreign.Count > 1)
-                foreign.RemoveAll(line => line.StartsWith("> Died ", StringComparison.OrdinalIgnoreCase));
-
-            var candidates = new List<string>();
-            for (int i = 0; i < xpNotes.Count; i++)
-            {
-                string note = xpNotes[i]?.Trim();
-                if (!string.IsNullOrEmpty(note))
-                    candidates.Add(note);
-            }
-            var mine = new List<string>(candidates);
-
-            // Drop order over budget, least valuable first: our lowest-XP notes down to a single
-            // note, then surplus non-"Notes:" heading rows, then surplus foreign bullets, and only
-            // when a single line is all that fits, our last note. Headings go before bullets
-            // because a "Cause of Death:" label whose bullet was stripped reads as broken, while
-            // the bullet on its own still reads correctly. Surplus headings come off the front so
-            // the row nearest the bullets - the one most likely to label them - survives, and the
-            // "Notes:" row is never dropped because it names the whole slot.
-            int overflow = header.Count + foreign.Count + mine.Count - maxLines;
-            while (overflow > 0 && mine.Count > 1)
-            {
-                mine.RemoveAt(mine.Count - 1);
-                overflow--;
-            }
-            while (overflow > 0 && TryDropLeadingHeading(header))
-                overflow--;
-            while (overflow > 0 && foreign.Count > 0)
-            {
-                // preferLastForeign keeps Coroner's final cause-of-death bullet, so the surplus
-                // comes off the front; otherwise the earliest bullets are the ones worth keeping.
-                foreign.RemoveAt(preferLastForeign ? 0 : foreign.Count - 1);
-                overflow--;
-            }
-            while (overflow > 0 && mine.Count > 0)
-            {
-                mine.RemoveAt(mine.Count - 1);
-                overflow--;
-            }
-
-            // Orphan guard: budgeting can still leave a heading as the final rendered row with
-            // nothing beneath it. Retire it and hand the freed line to our highest-XP note.
-            while (header.Count > 0
-                   && foreign.Count == 0
-                   && mine.Count == 0
-                   && !IsNotesHeaderRow(header[header.Count - 1]))
-            {
-                header.RemoveAt(header.Count - 1);
-                if (candidates.Count > 0)
-                {
-                    mine.Add(candidates[0]);
-                    break;
-                }
-            }
-
-            // #493: the "Other work" remainder only takes a line that is still free once the named
-            // notes and foreign lines have been budgeted. It never evicts a line to make room: an
-            // evicted top award replaced by the remainder read as "Notes: Other work (170 XP)"
-            // although named notes covered the whole shift, and the shift total stays visible in
-            // the rank/XP strip regardless. With no free line the remainder is simply omitted.
-            if (totalXp >= 0 && header.Count + foreign.Count + mine.Count < maxLines)
-            {
-                long shown = 0;
-                foreach (string line in foreign) shown += ReadXpAmount(line);
-                foreach (string line in mine) shown += ReadXpAmount(line);
-                long owed = (long)totalXp - Math.Max(0, hiddenXp);
-                // #456: the remainder carries the same XP tag as every other Upgrades line,
-                // so a delayed second pass recognises it by shape instead of by label text.
-                if (shown < owed)
-                    mine.Add("> Other work " + BuildMarker(xpColorHex)
-                             + "(" + (owed - shown).ToString(CultureInfo.InvariantCulture) + " XP)</color>");
-            }
-
-            var output = new StringBuilder();
-            for (int i = 0; i < header.Count; i++)
-                output.Append(header[i]).Append('\n');
-            for (int i = 0; i < foreign.Count; i++)
-                output.Append(foreign[i]).Append('\n');
-            for (int i = 0; i < mine.Count; i++)
-                output.Append(mine[i]).Append('\n');
-
+            int room = MaxNoteLines - (cause.Length > 0 ? 1 : 0);
+            int shown = Math.Min(mine.Count, room);
+            var output = new StringBuilder(NotesHeader);
+            if (cause.Length > 0)
+                output.Append('\n').Append(cause);
+            for (int i = 0; i < shown; i++)
+                output.Append('\n').Append(mine[i]);
+            if (joke.Length > 0 && shown < room)
+                output.Append('\n').Append(joke);
             return output.ToString();
         }
 
-        /// <summary>
-        /// Removes the first heading row that is not the slot's own "Notes:" label, returning
-        /// false once nothing but that label remains.
-        /// </summary>
-        private static bool TryDropLeadingHeading(List<string> header)
-        {
-            for (int i = 0; i < header.Count; i++)
-            {
-                if (IsNotesHeaderRow(header[i]))
-                    continue;
-                header.RemoveAt(i);
-                return true;
-            }
-            return false;
-        }
-
-        private static bool IsNotesHeaderRow(string row)
-        {
-            return (row ?? string.Empty).Trim().EndsWith("Notes:", StringComparison.OrdinalIgnoreCase);
-        }
-
-        internal static int ReadXpAmount(string line)
-        {
-            Match match = Regex.Match(line ?? string.Empty, @"\(\+?(\d+)\s*XP\)");
-            return match.Success && int.TryParse(match.Groups[1].Value, out int amount) ? amount : 0;
-        }
-
-        /// <summary>
-        /// #493: how many named Upgrades XP notes a composed slot text renders: rows carrying the
-        /// XP tag shape, excluding the "Other work" remainder.
-        /// </summary>
-        public static int CountNamedXpNotes(string composedText)
+        /// <summary>How many rows of <paramref name="composedText"/> are one of <paramref name="xpNotes"/>.</summary>
+        public static int CountXpLines(string composedText, IReadOnlyList<string> xpNotes)
         {
             if (string.IsNullOrEmpty(composedText))
                 return 0;
 
+            var own = new HashSet<string>(TrimmedLines(xpNotes), StringComparer.Ordinal);
+            if (own.Count == 0)
+                return 0;
+
             int count = 0;
-            string[] rows = composedText.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            string[] rows = SplitRows(composedText);
             for (int i = 0; i < rows.Length; i++)
             {
-                string trimmed = rows[i].Trim();
-                if ((trimmed.StartsWith("* ", StringComparison.Ordinal) || trimmed.StartsWith("> ", StringComparison.Ordinal))
-                    && IsXpNoteLine(trimmed)
-                    && !trimmed.StartsWith(RemainderPrefix, StringComparison.Ordinal))
-                {
+                if (own.Contains(rows[i].Trim()))
                     count++;
-                }
             }
             return count;
         }
 
         /// <summary>
-        /// Ours iff the bullet carries Upgrades' XP tag shape, whatever color composed it and
-        /// whatever the label says. Company's plain decorations ("> Other work (30 XP)",
-        /// "> Restored the breaker box (35 XP)") carry no tag and stay foreign (#456).
+        /// The cause under the first cause-of-death heading row that has one: the next row not
+        /// blank after tag stripping, when it reads as a usable cause. A header, heading or XP row
+        /// there leaves that heading without a cause. Empty when no heading yields one;
+        /// <paramref name="hasHeading"/> says whether the text holds a heading row at all.
         /// </summary>
-        private static bool IsXpNoteLine(string line)
+        private static string ReadCoronerCause(string[] rows, HashSet<string> own, out bool hasHeading)
         {
-            int open = line.IndexOf(XpTagOpen, StringComparison.Ordinal);
-            return open >= 0 && line.IndexOf(XpTagClose, open, StringComparison.Ordinal) > open;
-        }
-
-        private static string BuildMarker(string xpColorHex)
-        {
-            return XpTagOpen
-                   + (string.IsNullOrWhiteSpace(xpColorHex) ? XpColorHex : xpColorHex.Trim())
-                   + ">";
-        }
-
-        private static bool HasNotesHeader(List<string> header)
-        {
-            for (int i = 0; i < header.Count; i++)
+            hasHeading = false;
+            for (int i = 0; i < rows.Length; i++)
             {
-                if (IsNotesHeaderRow(header[i]))
-                    return true;
+                if (!IsCauseHeading(rows[i].Trim()))
+                    continue;
+
+                hasHeading = true;
+                for (int next = i + 1; next < rows.Length; next++)
+                {
+                    string cause = ReadCause(rows[next]);
+                    if (cause.Length == 0)
+                        continue;
+                    if (IsUsableCause(cause, own))
+                        return cause;
+                    break;
+                }
             }
-            return false;
+            return string.Empty;
         }
 
-        public static string DescribeSource(ProgressionReportSource source, int roundSequence)
+        /// <summary>
+        /// The cause an earlier pass of <see cref="ComposeNotes"/> kept: the first row under the
+        /// first <c>Notes:</c> header that is not blank after tag stripping, unless it is an XP line.
+        /// Empty otherwise.
+        /// </summary>
+        private static string ReadEarlierCause(string[] rows, HashSet<string> own)
         {
-            return BuildSentence(source, UseAlternateWording(roundSequence, source.Key));
+            int header = Array.FindIndex(rows,
+                row => string.Equals(row.Trim(), NotesHeader, StringComparison.OrdinalIgnoreCase));
+            if (header < 0)
+                return string.Empty;
+
+            for (int next = header + 1; next < rows.Length; next++)
+            {
+                // A doubled header collapses.
+                if (string.Equals(rows[next].Trim(), NotesHeader, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string cause = ReadCause(rows[next]);
+                if (cause.Length == 0)
+                    continue;
+                return IsUsableCause(cause, own) ? cause : string.Empty;
+            }
+            return string.Empty;
         }
 
-        private static string BuildSentence(ProgressionReportSource source, bool alternate)
+        /// <summary>
+        /// The joke an earlier pass of <see cref="ComposeNotes"/> kept: the first row after the last
+        /// of this slot's XP lines that is not blank after tag stripping, unless it ends in a colon
+        /// or an XP amount. Empty otherwise.
+        /// </summary>
+        private static string ReadEarlierJoke(string[] rows, HashSet<string> own)
+        {
+            int last = Array.FindLastIndex(rows, row => own.Contains(row.Trim()));
+            for (int next = last + 1; last >= 0 && next < rows.Length; next++)
+            {
+                string joke = ReadCause(rows[next]);
+                if (joke.Length == 0)
+                    continue;
+                return IsHeaderRow(joke) || XpShapedRow.IsMatch(joke) ? string.Empty : joke;
+            }
+            return string.Empty;
+        }
+
+        /// <summary>
+        /// The joke in text no pass of <see cref="ComposeNotes"/> wrote: with no cause heading in any
+        /// row (at its start or after a bullet), and blank rows, rows ending in a colon and rows ending
+        /// in an XP amount set aside (tags stripped), exactly one row is left, a bullet row that is
+        /// not one of vanilla's award notes. That row as one plain line; empty otherwise.
+        /// </summary>
+        private static string ReadJoke(string[] rows)
+        {
+            string joke = null;
+            for (int i = 0; i < rows.Length; i++)
+            {
+                string line = ReadCause(rows[i]);
+                if (OpensWithCauseHeading(line))
+                    return string.Empty;
+
+                string text = RichTextTag.Replace(rows[i], string.Empty).Trim();
+                if (text.Length == 0 || IsHeaderRow(text) || XpShapedRow.IsMatch(text))
+                    continue;
+                if (joke != null || text[0] != '*')
+                    return string.Empty;
+                joke = line;
+            }
+
+            return joke == null || Array.Exists(VanillaAwards,
+                award => string.Equals(joke, award, StringComparison.OrdinalIgnoreCase))
+                ? string.Empty
+                : joke;
+        }
+
+        /// <summary>
+        /// A cause row as one plain line: rich-text tags stripped, the leading bullet and spaces
+        /// dropped, trimmed. Reading its own result again returns it unchanged.
+        /// </summary>
+        private static string ReadCause(string row)
+        {
+            string text = RichTextTag.Replace(row, string.Empty);
+            int start = 0;
+            while (start < text.Length && (text[start] == '*' || char.IsWhiteSpace(text[start])))
+                start++;
+            return text.Substring(start).TrimEnd();
+        }
+
+        // A cause that reads as a header, a heading or one of this slot's XP lines would not
+        // survive a second pass as a cause, so it is never one.
+        private static bool IsUsableCause(string cause, HashSet<string> own)
+        {
+            return !string.Equals(cause, NotesHeader, StringComparison.OrdinalIgnoreCase)
+                   && !IsCauseHeading(cause)
+                   && !own.Contains(cause);
+        }
+
+        private static bool IsCauseHeading(string text)
+        {
+            return Array.Exists(CauseOfDeathHeadings,
+                heading => string.Equals(text, heading, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool OpensWithCauseHeading(string text)
+        {
+            return Array.Exists(CauseOfDeathHeadings,
+                heading => text.StartsWith(heading, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // A header or a heading: a trimmed row ending in an ASCII or fullwidth colon.
+        private static bool IsHeaderRow(string text)
+        {
+            char last = text[text.Length - 1];
+            return last == ':' || last == '\uFF1A';
+        }
+
+        private static List<string> TrimmedLines(IReadOnlyList<string> lines)
+        {
+            var result = new List<string>();
+            if (lines == null)
+                return result;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string line = lines[i]?.Trim();
+                if (!string.IsNullOrEmpty(line))
+                    result.Add(line);
+            }
+            return result;
+        }
+
+        private static string[] SplitRows(string text)
+        {
+            return text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        }
+
+        public static string DescribeSource(ProgressionReportSource source)
+        {
+            return BuildSentence(source);
+        }
+
+        /// <summary>
+        /// #1614: <see cref="DescribeSource"/> for every source, in order - the labels handed to
+        /// Company's report and what the label budget check reads. A null source gives an empty
+        /// label so indices stay aligned with the keys and amounts.
+        /// </summary>
+        public static string[] DescribeSources(IReadOnlyList<ProgressionReportSource> sources)
+        {
+            if (sources == null)
+                return Array.Empty<string>();
+
+            var labels = new string[sources.Count];
+            for (int i = 0; i < sources.Count; i++)
+                labels[i] = sources[i] == null ? string.Empty : DescribeSource(sources[i]);
+            return labels;
+        }
+
+        /// <summary>
+        /// #1614: the one wording of a source, from the approved table. Each kind lists its
+        /// wordings longest first and <see cref="XpSourceLabel.Pick(string, string, string)"/> takes
+        /// the first that fits the Notes line; the last wording of every kind is a fixed phrase that
+        /// always fits. Never a player's name.
+        /// </summary>
+        private static string BuildSentence(ProgressionReportSource source)
         {
             switch (source.Kind)
             {
                 case ProgressionReportSourceKind.ScrapDiscovered:
-                    return (alternate ? "Discovered " : "Found ") + FormatScrapHaul(source);
+                    if (source.Value > 0)
+                    {
+                        // #671: the haul is a bare number; the report font has no usable dollar sign.
+                        string haul = source.Value.ToString(CultureInfo.InvariantCulture);
+                        return XpSourceLabel.Pick("Found " + haul + " of scrap", "Found " + haul + " scrap", "Found scrap");
+                    }
+                    return XpSourceLabel.Pick("Found " + FormatCount(source.Count) + " scrap", "Found scrap");
                 case ProgressionReportSourceKind.ScrapDelivered:
-                    return (alternate ? "Brought back " : "Delivered ") + FormatScrapHaul(source);
+                    if (source.Value > 0)
+                    {
+                        string haul = source.Value.ToString(CultureInfo.InvariantCulture);
+                        return XpSourceLabel.Pick("Delivered " + haul + " scrap", "Delivered " + haul, "Delivered scrap");
+                    }
+                    return XpSourceLabel.Pick("Delivered " + FormatCount(source.Count) + " scrap", "Delivered scrap");
                 case ProgressionReportSourceKind.MonsterKill:
                     // One line for the round's kills: the enemy name when every kill was the same
                     // type, the generic noun once the round mixed types (#456).
-                    return "Killed " + FormatCountedSubject(
-                        string.IsNullOrWhiteSpace(source.Subject) ? "monster" : source.Subject,
-                        source.Count);
+                    return XpSourceLabel.Pick(
+                        "Killed " + FormatCountedSubject(source.Subject, source.Count),
+                        "Killed " + FormatCountedSubject(null, source.Count),
+                        "Killed monsters");
                 case ProgressionReportSourceKind.Survival:
                     return string.Equals(source.Subject, "extracted", StringComparison.OrdinalIgnoreCase)
                         ? "Survived the shift"
-                        : $"Lasted {FormatMinutes(source.Count)}";
+                        : XpSourceLabel.Pick("Lasted " + FormatMinutes(source.Count), "Lasted a while");
                 case ProgressionReportSourceKind.BodyRetrieval:
-                    if (source.Count == 1 && !string.IsNullOrWhiteSpace(source.Subject))
-                        return $"Recovered {EscapeRichText(source.Subject)}'s body";
-                    return "Recovered "
-                           + (source.Count == 1
-                               ? "a crew member's body"
-                               : $"{Math.Max(2, source.Count).ToString(CultureInfo.InvariantCulture)} crew bodies");
+                    return source.Count <= 1
+                        ? "Recovered a body"
+                        : XpSourceLabel.Pick("Recovered " + FormatCount(source.Count) + " bodies", "Recovered bodies");
                 case ProgressionReportSourceKind.MainframeHack:
-                    if (source.Count > 1)
-                    {
-                        return (alternate ? "Breached " : "Hacked ")
-                               + source.Count.ToString(CultureInfo.InvariantCulture)
-                               + " mainframes";
-                    }
-                    return alternate ? "Breached the mainframe" : "Hacked the mainframe";
+                    return source.Count <= 1
+                        ? "Hacked a mainframe"
+                        : XpSourceLabel.Pick("Hacked " + FormatCount(source.Count) + " mainframes", "Hacked mainframes");
                 case ProgressionReportSourceKind.Clutch:
                     return "Last one out alive";
                 case ProgressionReportSourceKind.Contract:
-                    return TrimSentence(source.Subject, "Contract bonus");
-                // #459: one line per kind per round; " xN" once the round paid more than one.
+                    return XpSourceLabel.Pick(TrimSentence(source.Subject, "Contract bonus"), "Contract bonus");
+                // #459: one line per kind per round, counted once the round paid more than one.
                 case ProgressionReportSourceKind.ShipBatteryReplaced:
-                    return "Replaced the ship battery" + FormatRepeat(source.Count);
+                    return source.Count <= 1
+                        ? "Replaced a battery"
+                        : XpSourceLabel.Pick("Swapped " + FormatCount(source.Count) + " batteries", "Swapped batteries");
                 case ProgressionReportSourceKind.ShipApparatusDocked:
-                    return "Docked an apparatus" + FormatRepeat(source.Count);
+                    return source.Count <= 1
+                        ? "Docked an apparatus"
+                        : XpSourceLabel.Pick("Docked " + FormatCount(source.Count) + " apparatus", "Docked apparatus");
                 default:
                     return string.Empty;
             }
         }
 
-        /// <summary>
-        /// The round's scrap haul as one phrase. The credits are authoritative; the item count is
-        /// only the fallback for a haul that somehow paid XP without carrying a value.
-        /// </summary>
-        private static string FormatScrapHaul(ProgressionReportSource source)
+        private static string FormatCount(int count)
         {
-            if (source.Value > 0)
-                return "$" + source.Value.ToString(CultureInfo.InvariantCulture) + " of scrap";
-
-            int count = Math.Max(1, source.Count);
-            return count.ToString(CultureInfo.InvariantCulture)
-                   + (count == 1 ? " piece of scrap" : " pieces of scrap");
+            return Math.Max(1, count).ToString(CultureInfo.InvariantCulture);
         }
 
         private static string FormatCountedSubject(string subject, int count)
         {
-            int resolvedCount = Math.Max(1, count);
-            string noun = EscapeRichText(string.IsNullOrWhiteSpace(subject) ? "scrap" : subject.Trim());
+            string noun = EscapeRichText(string.IsNullOrWhiteSpace(subject) ? "monster" : subject.Trim());
             noun = LowerFirst(noun);
-            if (resolvedCount != 1)
+            if (Math.Max(1, count) != 1)
                 noun = Pluralize(noun);
-            return resolvedCount.ToString(CultureInfo.InvariantCulture) + " " + noun;
+            return FormatCount(count) + " " + noun;
         }
 
         private static string FormatMinutes(int minutes)
@@ -399,11 +506,6 @@ namespace Y4NGZUpgrades
             int resolved = Math.Max(1, minutes);
             return resolved.ToString(CultureInfo.InvariantCulture)
                    + (resolved == 1 ? " minute" : " minutes");
-        }
-
-        private static string FormatRepeat(int count)
-        {
-            return count > 1 ? " x" + count.ToString(CultureInfo.InvariantCulture) : string.Empty;
         }
 
         /// <summary>
@@ -462,21 +564,6 @@ namespace Y4NGZUpgrades
             }
 
             return noun + "s";
-        }
-
-        private static bool UseAlternateWording(int roundSequence, string key)
-        {
-            unchecked
-            {
-                uint hash = 2166136261;
-                string value = roundSequence.ToString(CultureInfo.InvariantCulture) + ":" + (key ?? string.Empty);
-                for (int i = 0; i < value.Length; i++)
-                {
-                    hash ^= value[i];
-                    hash *= 16777619;
-                }
-                return (hash & 1) != 0;
-            }
         }
     }
 }

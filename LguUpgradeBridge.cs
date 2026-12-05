@@ -23,7 +23,7 @@ namespace Y4NGZUpgrades
             "\n\n[Y4NGZUpgrades] Personal upgrade: buy with tokens in the Employee File skill tree. "
             + "Not available for company credits, refunds or scrap contributions.";
         private const string SuppressionNotice =
-            "\n\n[Y4NGZUpgrades] This upgrade is provided natively by Y4NGZUpgrades and is switched off here.";
+            "\n\n[Y4NGZUpgrades] This upgrade is provided as a Y4NGZ perk and is switched off here.";
 
         private sealed class Binding
         {
@@ -131,7 +131,6 @@ namespace Y4NGZUpgrades
         private static readonly HashSet<string> Enabled = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<string> Unavailable = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<string> Suppressed = new HashSet<string>(StringComparer.Ordinal);
-        private static readonly HashSet<string> StaticCopyLogged = new HashSet<string>(StringComparer.Ordinal);
         private static IList _creditNodes;
         private static int _pendingLoads;
         private static readonly List<MethodBase> Hooks = new List<MethodBase>();
@@ -213,7 +212,7 @@ namespace Y4NGZUpgrades
             }
 
             text = null;
-            if (StaticCopyLogged.Add(id))
+            if (LogGate.Once("Y4NGZUpgrades.LGU.staticCopy:" + id, LogScope.Session))
                 Plugin.Log?.LogWarning($"[LGU] '{binding.LguName}' keeps its static menu copy; {reason}.");
             return false;
         }
@@ -248,11 +247,24 @@ namespace Y4NGZUpgrades
             // #493: with the integration switched off nothing here touches Late Game Upgrades -
             // no adoption, no imported rows, no hooks, no edits to its credit store - so it keeps
             // its whole store. Token-owned imported ranks stay dormant in the Y4NGZ save.
-            if (_installed || harmony == null || !Plugin.LguIntegrationActive
-                || !Chainloader.PluginInfos.TryGetValue(
-                    OptionalPluginCapabilities.LateGameUpgradesGuid, out var plugin)
-                || plugin.Instance == null)
+            if (_installed || harmony == null)
                 return;
+            if (!Chainloader.PluginInfos.TryGetValue(
+                    OptionalPluginCapabilities.LateGameUpgradesGuid, out var plugin))
+            {
+                Plugin.Log?.LogInfo("[Y4NGZUpgrades.LGU] Late Game Upgrades is not installed; the personal-upgrade integration is off.");
+                return;
+            }
+
+            if (!Plugin.LguIntegrationActive)
+                return;
+            if (plugin.Instance == null)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZUpgrades.LGU] Late Game Upgrades is installed but has no plugin instance (it did not start); "
+                    + "the personal-upgrade integration is off and LGU keeps its own store; check the BepInEx log for a Late Game Upgrades error.");
+                return;
+            }
             _harmony = harmony;
             _assembly = plugin.Instance.GetType().Assembly;
             _quirkAccurateCopy = string.Equals(

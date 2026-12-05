@@ -8,7 +8,7 @@ namespace Y4NGZUpgrades
     internal static class LobbyTokenCommandNetwork
     {
         private const string SetTokensMessage = "Y4NGZUpgrades.SetLobbyTokens.v1";
-        private static NetworkManager _registeredNetworkManager;
+        private static readonly NamedMessageLatch Latch = new NamedMessageLatch();
 
         internal static bool TrySetLobbyTokens(
             int amount,
@@ -76,39 +76,21 @@ namespace Y4NGZUpgrades
         private static void EnsureRegistered()
         {
             NetworkManager network = NetworkManager.Singleton;
-            if (network?.CustomMessagingManager == null || _registeredNetworkManager == network)
+            CustomMessagingManager messages = network?.CustomMessagingManager;
+            if (messages == null || !Latch.TryArm(messages, network.ShutdownInProgress))
                 return;
 
-            Shutdown();
             try
             {
-                network.CustomMessagingManager.RegisterNamedMessageHandler(
+                messages.RegisterNamedMessageHandler(
                     SetTokensMessage,
                     OnSetTokensMessage);
-                _registeredNetworkManager = network;
             }
             catch (Exception ex)
             {
+                Latch.Disarm();
                 Plugin.Log?.LogWarning($"[SetTokens] Network handler registration failed: {ex.Message}");
             }
-        }
-
-        private static void Shutdown()
-        {
-            if (_registeredNetworkManager?.CustomMessagingManager != null)
-            {
-                try
-                {
-                    _registeredNetworkManager.CustomMessagingManager.UnregisterNamedMessageHandler(
-                        SetTokensMessage);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogWarning($"[SetTokens] Network handler unregister failed: {ex.Message}");
-                }
-            }
-
-            _registeredNetworkManager = null;
         }
 
         private static void OnSetTokensMessage(ulong senderClientId, FastBufferReader reader)
@@ -140,7 +122,7 @@ namespace Y4NGZUpgrades
         [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
         private static class DisconnectPatch
         {
-            private static void Prefix() => Shutdown();
+            private static void Prefix() => Latch.Disarm();
         }
     }
 }

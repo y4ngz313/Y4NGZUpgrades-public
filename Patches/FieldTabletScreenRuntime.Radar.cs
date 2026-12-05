@@ -8,6 +8,7 @@ using UnityEngine.InputSystem;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
 using Y4NGZUpgrades.Upgrades;
+using static Y4NGZUpgrades.Patches.TerminalUiKit;
 
 namespace Y4NGZUpgrades.Patches
 {
@@ -22,13 +23,11 @@ namespace Y4NGZUpgrades.Patches
             if (!modeChanged && time < _nextRadarRenderAt)
                 return _radarRendered;
 
-            long startedAt = FieldTabletPerfMeter.Timestamp();
             _nextRadarRenderAt = time + RadarRenderInterval;
             _lastRadarRenderedMode = _mode;
-            _radarRendered = RenderRadarTexture(player, focus ?? ResolveRadarFocus(player), insideFactory, inShipRoom);
+            _radarRendered = RenderRadarTexture(player, focus ?? VanillaMapUiCapture.ResolveMapFocus(player), insideFactory, inShipRoom);
             if (_radarRendered && updateMarkers)
                 UpdateRadarMarkers(player);
-            FieldTabletPerfMeter.AddRadarRender(startedAt);
             return _radarRendered;
         }
 
@@ -45,7 +44,7 @@ namespace Y4NGZUpgrades.Patches
                 return false;
 
             ConfigureRadarCamera(mapScreen, sourceCamera, focus, insideFactory, inShipRoom);
-            _vanillaMapUiState = HideVanillaMapUi(mapScreen);
+            VanillaMapUiCapture.VanillaMapUiState vanillaUi = VanillaMapUiCapture.HideVanillaMapUi(mapScreen);
             GameObject contourMap = ResolveContourMap(mapScreen);
             bool restoreContour = false;
             bool contourWasActive = false;
@@ -77,7 +76,7 @@ namespace Y4NGZUpgrades.Patches
                     contourMap.SetActive(contourWasActive);
                     contourMap.transform.position = contourPosition;
                 }
-                RestoreVanillaMapUi(mapScreen);
+                VanillaMapUiCapture.RestoreVanillaMapUi(mapScreen, vanillaUi);
             }
 
             return true;
@@ -86,11 +85,7 @@ namespace Y4NGZUpgrades.Patches
         private static void EnsureRadarTexture()
         {
             if (_radarTexture != null && _radarTexture.IsCreated())
-            {
-                if (_radarImage != null && _radarImage.texture != _radarTexture)
-                    _radarImage.texture = _radarTexture;
                 return;
-            }
 
             // F-TABLET-13: same leak as the screen RT, and worse here - _radarTexture carries
             // HideFlags.HideAndDontSave, so an orphaned one survives scene loads for the session.
@@ -111,8 +106,6 @@ namespace Y4NGZUpgrades.Patches
                 autoGenerateMips = false
             };
             _radarTexture.Create();
-            if (_radarImage != null)
-                _radarImage.texture = _radarTexture;
         }
 
         private static void EnsureRadarCamera(Camera sourceCamera)
@@ -167,128 +160,16 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static Vector3 ResolveRadarFocus(PlayerControllerB player)
-        {
-            Vector3 focus = player.transform.position;
-            int mask = StartOfRound.Instance != null ? StartOfRound.Instance.collidersAndRoomMask : ~0;
-            if (Physics.Raycast(player.transform.position + Vector3.up * 0.1f, Vector3.down, out RaycastHit hit, 5f, mask, QueryTriggerInteraction.Ignore))
-                focus = hit.point + Vector3.up * 0.06f;
-            return focus;
-        }
-
+        // A miss waits ContourMapRetrySeconds before the next tag search.
         private static GameObject ResolveContourMap(ManualCameraRenderer mapScreen)
         {
-            if (mapScreen == null)
+            if (mapScreen != null && mapScreen.contourMap == null && Time.unscaledTime < _contourMapRetryAt)
                 return null;
-            if (mapScreen.contourMap != null)
-                return mapScreen.contourMap;
-            // #500: a scene without the tag used to pay a tag search on every radar render; a
-            // miss now waits ContourMapRetrySeconds before the next search.
-            float now = Time.unscaledTime;
-            if (now < _contourMapRetryAt)
-                return null;
-            try
-            {
-                GameObject contour = GameObject.FindGameObjectWithTag("TerrainContourMap");
-                if (contour != null)
-                    mapScreen.contourMap = contour;
-                else
-                    _contourMapRetryAt = now + ContourMapRetrySeconds;
-                return contour;
-            }
-            catch
-            {
-                _contourMapRetryAt = now + ContourMapRetrySeconds;
-                return null;
-            }
-        }
 
-        private static VanillaMapUiState HideVanillaMapUi(ManualCameraRenderer mapScreen)
-        {
-            VanillaMapUiState state = new VanillaMapUiState();
-            StartOfRound round = StartOfRound.Instance;
-            if (round != null)
-            {
-                if (round.mapScreenPlayerName != null)
-                {
-                    state.MapScreenPlayerNameEnabled = round.mapScreenPlayerName.enabled;
-                    round.mapScreenPlayerName.enabled = false;
-                }
-                if (round.mapScreenPlayerNameBG != null)
-                {
-                    state.MapScreenPlayerNameBgEnabled = round.mapScreenPlayerNameBG.enabled;
-                    round.mapScreenPlayerNameBG.enabled = false;
-                }
-            }
-
-            if (mapScreen == null)
-                return state;
-
-            if (mapScreen.headMountedCamUI != null)
-            {
-                state.HeadMountedCamUiEnabled = mapScreen.headMountedCamUI.enabled;
-                mapScreen.headMountedCamUI.enabled = false;
-            }
-            if (mapScreen.localPlayerPlaceholder != null)
-            {
-                state.LocalPlayerPlaceholderEnabled = mapScreen.localPlayerPlaceholder.enabled;
-                mapScreen.localPlayerPlaceholder.enabled = false;
-            }
-            if (mapScreen.compassRose != null)
-            {
-                state.CompassRoseEnabled = mapScreen.compassRose.enabled;
-                mapScreen.compassRose.enabled = false;
-            }
-            if (mapScreen.shipArrowUI != null)
-            {
-                state.ShipArrowUiActive = mapScreen.shipArrowUI.activeSelf;
-                mapScreen.shipArrowUI.SetActive(false);
-            }
-            if (mapScreen.shipIcon != null)
-            {
-                state.ShipIconActive = mapScreen.shipIcon.activeSelf;
-                mapScreen.shipIcon.SetActive(false);
-            }
-            if (mapScreen.LostSignalUI != null)
-            {
-                state.LostSignalUiActive = mapScreen.LostSignalUI.activeSelf;
-                mapScreen.LostSignalUI.SetActive(false);
-            }
-            if (mapScreen.lineFromRadarTargetToExit != null)
-            {
-                state.ExitLineEnabled = mapScreen.lineFromRadarTargetToExit.enabled;
-                mapScreen.lineFromRadarTargetToExit.enabled = false;
-            }
-            return state;
-        }
-
-        private static void RestoreVanillaMapUi(ManualCameraRenderer mapScreen)
-        {
-            StartOfRound round = StartOfRound.Instance;
-            if (round != null)
-            {
-                if (round.mapScreenPlayerName != null)
-                    round.mapScreenPlayerName.enabled = _vanillaMapUiState.MapScreenPlayerNameEnabled;
-                if (round.mapScreenPlayerNameBG != null)
-                    round.mapScreenPlayerNameBG.enabled = _vanillaMapUiState.MapScreenPlayerNameBgEnabled;
-            }
-
-            if (mapScreen == null)
-                return;
-            if (mapScreen.headMountedCamUI != null)
-                mapScreen.headMountedCamUI.enabled = _vanillaMapUiState.HeadMountedCamUiEnabled;
-            if (mapScreen.localPlayerPlaceholder != null)
-                mapScreen.localPlayerPlaceholder.enabled = _vanillaMapUiState.LocalPlayerPlaceholderEnabled;
-            if (mapScreen.compassRose != null)
-                mapScreen.compassRose.enabled = _vanillaMapUiState.CompassRoseEnabled;
-            if (mapScreen.shipArrowUI != null)
-                mapScreen.shipArrowUI.SetActive(_vanillaMapUiState.ShipArrowUiActive);
-            if (mapScreen.shipIcon != null)
-                mapScreen.shipIcon.SetActive(_vanillaMapUiState.ShipIconActive);
-            if (mapScreen.LostSignalUI != null)
-                mapScreen.LostSignalUI.SetActive(_vanillaMapUiState.LostSignalUiActive);
-            if (mapScreen.lineFromRadarTargetToExit != null)
-                mapScreen.lineFromRadarTargetToExit.enabled = _vanillaMapUiState.ExitLineEnabled;
+            GameObject contour = VanillaMapUiCapture.ResolveContourMap(mapScreen);
+            if (contour == null && mapScreen != null)
+                _contourMapRetryAt = Time.unscaledTime + ContourMapRetrySeconds;
+            return contour;
         }
 
         private static EntranceTeleport[] ResolveRoundEntrances()
@@ -316,13 +197,33 @@ namespace Y4NGZUpgrades.Patches
             return _cachedEntrances;
         }
 
+        // Marker positions on Map/Markers, gathered per radar render and written into the pools.
+        private static readonly List<Vector2> TeammateMarkers = new List<Vector2>(4);
+        private static readonly List<Vector2> EntranceMarkers = new List<Vector2>(2);
+        private static readonly List<Vector2> FireExitMarkers = new List<Vector2>(4);
+
+        // MAP only: the local player turned to its heading, same-floor teammates, the main entrance
+        // and the fire exits of the floor shown, projected through the radar camera. The templates
+        // carry each marker's shape, size, colour and resting rotation.
         private static void UpdateRadarMarkers(PlayerControllerB player)
         {
-            if (_radarMarkerLayer == null || _radarCamera == null || player == null)
+            if (_view == null || _radarCamera == null || player == null)
                 return;
 
-            int used = 0;
-            AddRadarMarker(ref used, player.transform.position, ScreenGreen, 16f, player.transform.eulerAngles.y);
+            Rect layer = _view.Map.Markers.rect;
+            bool hasPlayer = TryWorldToRadarPosition(layer, player.transform.position, out Vector2 playerPosition);
+            IReadOnlyList<Gui.MarkerView> players = ShowList(_view.MapPlayers, hasPlayer ? 1 : 0);
+            if (hasPlayer)
+            {
+                RectTransform rt = players[0].Rect;
+                if (rt.anchoredPosition != playerPosition)
+                    rt.anchoredPosition = playerPosition;
+                Quaternion heading = Quaternion.Euler(0f, 0f, -player.transform.eulerAngles.y);
+                if (rt.localRotation != heading)
+                    rt.localRotation = heading;
+            }
+
+            TeammateMarkers.Clear();
             StartOfRound round = StartOfRound.Instance;
             if (round != null && round.allPlayerScripts != null)
             {
@@ -331,10 +232,13 @@ namespace Y4NGZUpgrades.Patches
                     PlayerControllerB teammate = round.allPlayerScripts[i];
                     if (teammate == null || teammate == player || teammate.isPlayerDead || !teammate.isPlayerControlled || teammate.isInsideFactory != player.isInsideFactory)
                         continue;
-                    AddRadarMarker(ref used, teammate.transform.position, ScreenAmber, 12f, float.NaN);
+                    if (TryWorldToRadarPosition(layer, teammate.transform.position, out Vector2 position))
+                        TeammateMarkers.Add(position);
                 }
             }
 
+            EntranceMarkers.Clear();
+            FireExitMarkers.Clear();
             EntranceTeleport[] entrances = ResolveRoundEntrances();
             bool wantEntranceToBuilding = !player.isInsideFactory;
             for (int i = 0; i < entrances.Length; i++)
@@ -343,55 +247,36 @@ namespace Y4NGZUpgrades.Patches
                 if (entrance == null || entrance.isEntranceToBuilding != wantEntranceToBuilding)
                     continue;
                 Vector3 pos = entrance.entrancePoint != null ? entrance.entrancePoint.position : entrance.transform.position;
-                AddRadarMarker(ref used, pos, entrance.entranceId == 0 ? ScreenCyan : ScreenAmber, entrance.entranceId == 0 ? 12f : 9f, float.NaN);
+                if (TryWorldToRadarPosition(layer, pos, out Vector2 position))
+                    (entrance.entranceId == 0 ? EntranceMarkers : FireExitMarkers).Add(position);
             }
 
-            for (int i = used; i < RadarMarkers.Count; i++)
-            {
-                if (RadarMarkers[i] != null)
-                    SetActiveIfChanged(RadarMarkers[i].gameObject, false);
-            }
+            PlaceRadarMarkers(_view.MapTeammates, TeammateMarkers);
+            PlaceRadarMarkers(_view.MapEntrances, EntranceMarkers);
+            PlaceRadarMarkers(_view.MapFireExits, FireExitMarkers);
         }
 
-        private static void AddRadarMarker(ref int used, Vector3 worldPosition, Color color, float size, float headingDegrees)
+        private static void PlaceRadarMarkers(Gui.FieldTabletUiList<Gui.MarkerView> pool, List<Vector2> positions)
         {
-            if (!TryWorldToRadarPosition(worldPosition + Vector3.up * 0.25f, out Vector2 anchoredPosition))
-                return;
-
-            Image marker = GetRadarMarker(used++);
-            RectTransform rt = marker.rectTransform;
-            rt.anchoredPosition = anchoredPosition;
-            rt.sizeDelta = new Vector2(size, size);
-            rt.localEulerAngles = float.IsNaN(headingDegrees) ? new Vector3(0f, 0f, 45f) : new Vector3(0f, 0f, -headingDegrees);
-            SetColorIfChanged(marker, color);
-            SetActiveIfChanged(marker.gameObject, true);
+            IReadOnlyList<Gui.MarkerView> markers = ShowList(pool, positions.Count);
+            for (int i = 0; i < markers.Count; i++)
+            {
+                RectTransform rt = markers[i].Rect;
+                if (rt.anchoredPosition != positions[i])
+                    rt.anchoredPosition = positions[i];
+            }
         }
 
-        private static bool TryWorldToRadarPosition(Vector3 worldPosition, out Vector2 anchoredPosition)
+        // A marker sits 0.25 m above its world point; layer is the marker layer's rect (the map box).
+        private static bool TryWorldToRadarPosition(Rect layer, Vector3 worldPosition, out Vector2 anchoredPosition)
         {
             anchoredPosition = Vector2.zero;
-            if (_radarCamera == null || _radarMarkerLayer == null)
-                return false;
-
-            Vector3 viewport = _radarCamera.WorldToViewportPoint(worldPosition);
+            Vector3 viewport = _radarCamera.WorldToViewportPoint(worldPosition + Vector3.up * 0.25f);
             if (viewport.z < 0f || viewport.x < 0f || viewport.x > 1f || viewport.y < 0f || viewport.y > 1f)
                 return false;
 
-            Rect rect = _radarMarkerLayer.rect;
-            anchoredPosition = new Vector2((viewport.x - 0.5f) * rect.width, (viewport.y - 0.5f) * rect.height);
+            anchoredPosition = new Vector2((viewport.x - 0.5f) * layer.width, (viewport.y - 0.5f) * layer.height);
             return true;
-        }
-
-        private static Image GetRadarMarker(int index)
-        {
-            while (RadarMarkers.Count <= index)
-            {
-                Image img = CreateImage("RadarMarker", _radarMarkerLayer, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(-6f, -6f), new Vector2(6f, 6f), ScreenGreen);
-                img.gameObject.SetActive(false);
-                _screenLayoutDirty = true;
-                RadarMarkers.Add(img);
-            }
-            return RadarMarkers[index];
         }
     }
 }

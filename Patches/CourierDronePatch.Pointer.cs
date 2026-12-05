@@ -1,8 +1,10 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using GameNetcodeStuff;
 using HarmonyLib;
+using TMPro;
 using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
@@ -11,7 +13,6 @@ using UnityEngine.InputSystem;
 using UnityEngine.UI;
 using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Upgrades;
-using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Y4NGZUpgrades.Patches
 {
@@ -23,7 +24,7 @@ namespace Y4NGZUpgrades.Patches
             {
                 _pointerCachedTarget = default;
                 _nextPointerResolveAt = 0f;
-                FieldTabletScreenRuntime.SetDronePointerReticle(false, Color.clear);
+                HidePointer();
                 return;
             }
 
@@ -40,46 +41,110 @@ namespace Y4NGZUpgrades.Patches
             PointerTarget target = _pointerCachedTarget;
             if (!target.IsValid)
             {
-                FieldTabletScreenRuntime.SetDronePointerReticle(false, Color.clear);
+                HidePointer();
                 return;
             }
 
-            string label = BuildPointerReticleLabel(target.CommandType);
-            FieldTabletScreenRuntime.SetDronePointerReticle(true, target.ReticleColor, 0f, label);
-            if (Time.time < _nextPointerCommandAt || !commandPressed)
+            // #701 S9: DroneRules decides; only a sendable decision sends, refusals just show their tip.
+            DroneRules.PointerDecision decision = ResolvePointerDecision(player, in target);
+            if (decision.Tip == null)
+            {
+                HidePointer();
+                return;
+            }
+
+            // #806: the bracket reticle owns the prompt: the key above it for a sendable order, the
+            // action or refusal text below it. Vanilla's cursor tip and hand icon are left alone.
+            string keyLine = BuildPointerKeyLine(in decision);
+            string labelLine = DroneRules.PointerLabelLine(decision);
+            Color color = decision.Send ? target.ReticleColor : PointerRefusedColor;
+            FieldTabletScreenRuntime.SetDronePointerReticle(true, color, 0f, labelLine, keyLine);
+            if (!decision.Send || !commandPressed || Time.time < _nextPointerCommandAt)
                 return;
 
             _nextPointerCommandAt = Time.time + POINTER_COMMAND_COOLDOWN_SECONDS;
-            FieldTabletScreenRuntime.SetDronePointerReticle(true, target.ReticleColor, 0.18f, label);
-            SendPointerCommand((int)player.playerClientId, CourierDroneUpgrade.GetTier(), target.CommandType, target.TargetReference);
+            FieldTabletScreenRuntime.SetDronePointerReticle(true, color, 0.18f, labelLine, keyLine);
+            SendPointerCommand((int)player.playerClientId, CourierDroneUpgrade.GetTier(), decision.Command, target.TargetReference);
         }
 
         /// <summary>
-        /// F-DRONE-9: this runs every frame from the PlayerControllerB.Update postfix. Both the
-        /// binding lookup (GetBindingDisplayString + Trim + ToUpperInvariant) and the concatenation
-        /// allocate, and the binding only changes when the player rebinds, so the pair of labels is
-        /// cached and refreshed on a slow timer instead of being rebuilt per frame.
+        /// #701 S9: classifies again only when an input changed (kind, busy, rank, fit or teammate),
+        /// so a steady aim reuses the decision and its tip string.
         /// </summary>
-        private static string BuildPointerReticleLabel(CourierCommandType commandType)
+        private static DroneRules.PointerDecision ResolvePointerDecision(PlayerControllerB player, in PointerTarget target)
         {
-            if (_pointerAttackLabel == null || Time.time >= _nextPointerLabelRefreshAt)
+            bool busy = IsDroneBusyForLocal(player);
+            int tier = CourierDroneUpgrade.GetTier();
+            if (_pointerDecisionValid
+                && _pointerDecisionKind == target.Kind
+                && _pointerDecisionBusy == busy
+                && _pointerDecisionTier == tier
+                && _pointerDecisionScrapFits == target.ScrapFits
+                && ReferenceEquals(_pointerDecisionName, target.TeammateName))
+                return _pointerDecision;
+
+            _pointerDecisionValid = true;
+            _pointerDecisionKind = target.Kind;
+            _pointerDecisionBusy = busy;
+            _pointerDecisionTier = tier;
+            _pointerDecisionScrapFits = target.ScrapFits;
+            _pointerDecisionName = target.TeammateName;
+            _pointerDecision = DroneRules.ClassifyPointer(
+                target.Kind, tier, busy, target.ScrapFits, CourierDroneUpgrade.MAX_CARGO_WEIGHT_LB, target.TeammateName);
+            return _pointerDecision;
+        }
+
+        /// <summary>
+        /// #806: the "[KEY]" line above the reticle for a sendable order, rebuilt only when the
+        /// rebind-aware key label changes; null for a refusal.
+        /// </summary>
+        private static string BuildPointerKeyLine(in DroneRules.PointerDecision decision)
+        {
+            if (!decision.Send)
+                return null;
+
+            string key = GetPointerKeyLabel();
+            if (_pointerKeyLine == null || !ReferenceEquals(_pointerKeyLineFromKey, key))
+            {
+                _pointerKeyLineFromKey = key;
+                _pointerKeyLine = DroneRules.PointerKeyLine(decision, key);
+            }
+
+            return _pointerKeyLine;
+        }
+
+        /// <summary>
+        /// F-DRONE-9: this runs every frame from the PlayerControllerB.Update postfix. The binding
+        /// lookup (GetBindingDisplayString + Trim + ToUpperInvariant) allocates and the binding only
+        /// changes when the player rebinds, so the label is refreshed on a slow timer and replaced only
+        /// when its text changes.
+        /// </summary>
+        private static string GetPointerKeyLabel()
+        {
+            if (_pointerKeyLabel == null || Time.time >= _nextPointerLabelRefreshAt)
             {
                 _nextPointerLabelRefreshAt = Time.time + POINTER_LABEL_REFRESH_SECONDS;
                 string key = Gui.UpgradeInput.DisplayLabel(Gui.Plugin.Keybinds?.CourierDroneCommand, "MMB");
-                _pointerAttackLabel = "[" + key + "] ATTACK";
-                _pointerFetchLabel = "[" + key + "] FETCH";
+                if (!string.Equals(key, _pointerKeyLabel, StringComparison.Ordinal))
+                    _pointerKeyLabel = key;
             }
 
-            return commandType == CourierCommandType.PointerAttack ? _pointerAttackLabel : _pointerFetchLabel;
+            return _pointerKeyLabel;
+        }
+
+        private static void HidePointer()
+        {
+            FieldTabletScreenRuntime.SetDronePointerReticle(false, Color.clear);
         }
 
         private static bool CanPointerCommandBeActive(PlayerControllerB player)
         {
+            // #701 S9: someone else's PILOT LINK still shows DRONE BUSY; the local pilot's own link
+            // (_manualControlActive) owns the input instead.
             return CourierDroneUpgrade.IsUnlocked()
                 && _droneVisual != null
                 && !_droneDestroyedThisRound
                 && _mode != DroneMode.NotSpawned
-                && _mode != DroneMode.ManualControl
                 && !_manualControlActive
                 && CanUsePointer(player);
         }
@@ -113,6 +178,7 @@ namespace Y4NGZUpgrades.Patches
                 if (collider == null)
                     continue;
 
+                // The local body (the player layer is in the mask for teammates) and the drone never count.
                 Transform hitTransform = collider.transform;
                 if (hitTransform != null && player != null && hitTransform.IsChildOf(player.transform))
                     continue;
@@ -124,6 +190,8 @@ namespace Y4NGZUpgrades.Patches
                 if (TryBuildPointerEnemyTarget(collider, out PointerTarget target))
                     return target;
                 if (TryBuildPointerItemTarget(collider, out target))
+                    return target;
+                if (TryBuildPointerTeammateTarget(collider, player, out target))
                     return target;
                 if (!collider.isTrigger)
                     break;
@@ -178,6 +246,8 @@ namespace Y4NGZUpgrades.Patches
             mask |= 1 << 9;
             mask |= 1 << 19;
             mask |= 1 << 23;
+            // #701 S9: teammates are pointer targets (GUARD <NAME>).
+            mask |= round != null ? round.playersMask : 1 << 3;
             _pointerRaycastMask = mask;
             _pointerRaycastMaskRound = round;
             _pointerRaycastMaskValid = true;
@@ -197,7 +267,7 @@ namespace Y4NGZUpgrades.Patches
 
             target = new PointerTarget
             {
-                CommandType = CourierCommandType.PointerAttack,
+                Kind = DroneRules.PointerTargetKind.Enemy,
                 TargetReference = new NetworkObjectReference(networkObject),
                 ReticleColor = PointerEnemyColor,
                 Source = enemy
@@ -209,7 +279,7 @@ namespace Y4NGZUpgrades.Patches
         {
             target = default;
             GrabbableObject item = collider.GetComponentInParent<GrabbableObject>();
-            if (!IsPointerFetchEligible(item))
+            if (!IsPointerScrapCandidate(item))
                 return false;
 
             NetworkObject networkObject = item.NetworkObject != null ? item.NetworkObject : item.GetComponentInParent<NetworkObject>();
@@ -218,10 +288,34 @@ namespace Y4NGZUpgrades.Patches
 
             target = new PointerTarget
             {
-                CommandType = CourierCommandType.PointerFetch,
+                Kind = DroneRules.PointerTargetKind.Scrap,
                 TargetReference = new NetworkObjectReference(networkObject),
                 ReticleColor = PointerItemColor,
-                Source = item
+                Source = item,
+                ScrapFits = !WouldExceedCargoWeight(item, GetCarriedCargoWeightPounds())
+            };
+            return true;
+        }
+
+        // #701 S9: another live, controlled player; the drone guards them on GUARD <NAME>.
+        private static bool TryBuildPointerTeammateTarget(Collider collider, PlayerControllerB localPlayer, out PointerTarget target)
+        {
+            target = default;
+            PlayerControllerB teammate = collider.GetComponentInParent<PlayerControllerB>();
+            if (teammate == null || teammate == localPlayer || !IsLiveControlledPlayer(teammate))
+                return false;
+
+            NetworkObject networkObject = teammate.NetworkObject;
+            if (networkObject == null)
+                return false;
+
+            target = new PointerTarget
+            {
+                Kind = DroneRules.PointerTargetKind.Teammate,
+                TargetReference = new NetworkObjectReference(networkObject),
+                ReticleColor = PointerTeammateColor,
+                Source = teammate,
+                TeammateName = teammate.playerUsername
             };
             return true;
         }

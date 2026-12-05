@@ -18,6 +18,7 @@ namespace Y4NGZUpgrades.Patches
         private const string MSG_SUPPORT_STATE = "ForemanSupport_State2";
         private const float STATE_BROADCAST_INTERVAL = 0.75f;
         private const float STATE_EXPIRY_SECONDS = 2.5f;
+        private const float SUPPLIED_SCAN_INTERVAL = 0.25f;
 
         private sealed class SupportState
         {
@@ -35,29 +36,20 @@ namespace Y4NGZUpgrades.Patches
         // F-FOREMAN-A-11: leftover sub-1HP mitigation, per player id, carried into the next hit.
         private static readonly Dictionary<int, float> MitigationCarry = new Dictionary<int, float>();
 
-        private static bool _handlersRegistered;
         private static float _nextStateBroadcastTime;
+        private static float _nextSuppliedScanTime;
+        private static bool _isReceivingBuddyAura;
 
-        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-        [HarmonyPostfix]
-        private static void PostConnectClientToPlayerObject()
-        {
-            RegisterNetworkHandlers();
-        }
+        public static bool IsBuddyAuraActiveForLocal => IsRoundLive() && _isReceivingBuddyAura && HasLivingLocalPlayer();
+        public static bool IsBuddyAuraSuppliedByLocal => IsRoundLive() && SuppliedTeammateCount > 0 && HasLivingLocalPlayer();
+        internal static int SuppliedTeammateCount { get; private set; }
 
-        /// <summary>
-        /// Netcode nulls the CustomMessagingManager on shutdown and creates a fresh one for the
-        /// next host/join, so the registration latch has to drop here or the second lobby of a
-        /// session never receives support state.
-        /// </summary>
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
-            _handlersRegistered = false;
             SupportStates.Clear();
             UnwindAppliedSpeedBonuses();
             MitigationCarry.Clear();
+            ResetBuddyAuraStatus();
         }
 
         // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
@@ -68,15 +60,15 @@ namespace Y4NGZUpgrades.Patches
             UnwindAppliedSpeedBonuses();
             MitigationCarry.Clear();
             _nextStateBroadcastTime = 0f;
+            ResetBuddyAuraStatus();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             SupportStates.Clear();
             UnwindAppliedSpeedBonuses();
             MitigationCarry.Clear();
+            ResetBuddyAuraStatus();
         }
 
         /// <summary>
@@ -91,15 +83,20 @@ namespace Y4NGZUpgrades.Patches
             MergedUpgradePatches.ClearSpeedMultiplier(SPEED_MULTIPLIER_SOURCE);
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        private static void ResetBuddyAuraStatus()
         {
-            if (!IsLocalPlayer(__instance))
+            _isReceivingBuddyAura = false;
+            SuppliedTeammateCount = 0;
+            _nextSuppliedScanTime = 0f;
+        }
+
+        internal static void TickLocalPlayer(PlayerControllerB player)
+        {
+            if (!LocalPlayerCheck.IsLocal(player))
                 return;
 
-            RegisterNetworkHandlers();
-            BroadcastLocalStateIfNeeded(__instance, force: false);
+            BroadcastLocalStateIfNeeded(player, force: false);
+            UpdateSuppliedTeammateCount(player);
         }
 
 
@@ -107,7 +104,7 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPostfix]
         private static void PostPlayerLateUpdate(PlayerControllerB __instance)
         {
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(__instance))
                 return;
 
             ApplySpeedBuff(__instance);
@@ -117,15 +114,17 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPrefix]
         private static void DamagePlayerPrefix(PlayerControllerB __instance, ref int damageNumber)
         {
-            if (!IsLocalPlayer(__instance) || damageNumber <= 0)
+            if (!LocalPlayerCheck.IsLocal(__instance) || damageNumber <= 0)
                 return;
 
-            // The reductions deliberately do NOT stack - the largest one applies (documented in
-            // the Buddy System / Ping catalog text, F-FOREMAN-A-15).
-            float reduction = Mathf.Clamp01(Mathf.Max(
+            // The reductions deliberately do NOT stack - the largest of Buddy aura, both Ping
+            // reductions and Lone Wolf rank 2 applies (F-FOREMAN-A-15).
+            // This prefix runs before NineLivesPatch's Priority.Last prefix, so the shield absorbs the reduced hit.
+            float reduction = SurvivalAbilityRules.LargestDamageReduction(
                 GetSupportDamageReduction(__instance),
                 ForemanPingPatch.GetMarkedTeammateDamageReduction(__instance),
-                ForemanPingPatch.GetRecentMarkedEnemyDamageReduction()));
+                ForemanPingPatch.GetRecentMarkedEnemyDamageReduction(),
+                SurvivalAbilityRules.IsolatedDamageReduction(LoneWolfUpgrade.ActiveLevel, LoneWolfUpgrade.LoneWolfActive));
 
             if (reduction <= 0f)
                 return;
@@ -135,14 +134,8 @@ namespace Y4NGZUpgrades.Patches
             // the remainder to the next hit, so a small percentage pays out exactly over time.
             int playerId = (int)__instance.playerClientId;
             MitigationCarry.TryGetValue(playerId, out float carry);
-
-            float mitigation = damageNumber * reduction + carry;
-            int whole = Mathf.FloorToInt(mitigation);
-            if (whole > damageNumber)
-                whole = damageNumber;
-
-            MitigationCarry[playerId] = Mathf.Clamp(mitigation - whole, 0f, 1f);
-            damageNumber = Mathf.Max(0, damageNumber - whole);
+            damageNumber = SurvivalAbilityRules.ApplyDamageReduction(damageNumber, reduction, ref carry);
+            MitigationCarry[playerId] = carry;
         }
 
         private static void BroadcastLocalStateIfNeeded(PlayerControllerB player, bool force)
@@ -184,8 +177,46 @@ namespace Y4NGZUpgrades.Patches
             return player != null && player.isPlayerControlled && !player.isPlayerDead;
         }
 
+        private static void UpdateSuppliedTeammateCount(PlayerControllerB localPlayer)
+        {
+            int tier = GetLocalBuddyTier(localPlayer);
+            if (!IsRoundLive() || tier <= 0)
+            {
+                SuppliedTeammateCount = 0;
+                _nextSuppliedScanTime = 0f;
+                return;
+            }
+
+            if (Time.time < _nextSuppliedScanTime)
+                return;
+
+            _nextSuppliedScanTime = Time.time + SUPPLIED_SCAN_INTERVAL;
+            int count = 0;
+            StartOfRound round = StartOfRound.Instance;
+            PlayerControllerB[] players = round != null ? round.allPlayerScripts : null;
+            if (players != null)
+            {
+                float range = BuddySystemUpgrade.GetRange(tier);
+                Vector3 position = localPlayer.transform.position;
+                for (int i = 0; i < players.Length; i++)
+                {
+                    PlayerControllerB teammate = players[i];
+                    if (teammate == localPlayer || !CanSupplyBuddyAura(teammate))
+                        continue;
+
+                    if (Vector3.Distance(position, teammate.transform.position) <= range)
+                        count++;
+                }
+            }
+
+            SuppliedTeammateCount = count;
+        }
+
         private static float GetSupportSpeedBonus(PlayerControllerB localPlayer)
         {
+            if (!IsRoundLive())
+                return 0f;
+
             float bestBuddy = 0f;
             int localId = (int)localPlayer.playerClientId;
 
@@ -208,65 +239,18 @@ namespace Y4NGZUpgrades.Patches
 
         private static float GetSupportDamageReduction(PlayerControllerB localPlayer)
         {
-            float bestBuddy = 0f;
-            int localId = (int)localPlayer.playerClientId;
-
-            foreach (KeyValuePair<int, SupportState> pair in SupportStates)
-            {
-                SupportState state = pair.Value;
-                if (!IsStateFresh(state))
-                    continue;
-
-                if (pair.Key == localId || state.BuddyTier <= 0 || !CanUseProviderStateForBuddy(pair.Key))
-                    continue;
-
-                Vector3 providerPosition = ResolveProviderPosition(pair.Key, state);
-                if (Vector3.Distance(localPlayer.transform.position, providerPosition) <= BuddySystemUpgrade.GetRange(state.BuddyTier))
-                    bestBuddy = Mathf.Max(bestBuddy, BuddySystemUpgrade.GetBuff(state.BuddyTier));
-            }
-
-            return Mathf.Clamp01(bestBuddy);
-        }
-
-        /// <summary>
-        /// Read-only inspector query for the support auras currently applying to one player.
-        /// This follows the same fresh-state, provider-validity, and range gates as the actual
-        /// speed and damage effects; it never creates or refreshes network state.
-        /// </summary>
-        internal static int GetActiveBuddyAuraProviderCount(PlayerControllerB localPlayer)
-        {
-            if (localPlayer == null)
-                return 0;
-
-            int count = 0;
-            int localId = (int)localPlayer.playerClientId;
-            foreach (KeyValuePair<int, SupportState> pair in SupportStates)
-            {
-                SupportState state = pair.Value;
-                if (!IsStateFresh(state) || pair.Key == localId || state.BuddyTier <= 0 ||
-                    !CanUseProviderStateForBuddy(pair.Key))
-                {
-                    continue;
-                }
-
-                Vector3 providerPosition = ResolveProviderPosition(pair.Key, state);
-                if (Vector3.Distance(localPlayer.transform.position, providerPosition) <=
-                    BuddySystemUpgrade.GetRange(state.BuddyTier))
-                {
-                    count++;
-                }
-            }
-
-            return count;
+            return Mathf.Clamp01(GetSupportSpeedBonus(localPlayer));
         }
 
         /// <summary>Registers the aura with the sole owner of movementSpeed.</summary>
         private static void ApplySpeedBuff(PlayerControllerB player)
         {
+            float bonus = CanSupplyBuddyAura(player) ? GetSupportSpeedBonus(player) : 0f;
+            _isReceivingBuddyAura = bonus > 0f;
+
             // SetSpeedMultiplier drops the source when the value is <= 1, so a lapsed aura needs no
             // separate clear here.
-            MergedUpgradePatches.SetSpeedMultiplier(
-                SPEED_MULTIPLIER_SOURCE, 1f + GetSupportSpeedBonus(player));
+            MergedUpgradePatches.SetSpeedMultiplier(SPEED_MULTIPLIER_SOURCE, 1f + bonus);
         }
 
         private static SupportState GetState(int playerId)
@@ -318,29 +302,21 @@ namespace Y4NGZUpgrades.Patches
             return player != null;
         }
 
-        private static bool IsLocalPlayer(PlayerControllerB player)
+        private static bool IsRoundLive()
         {
-            if (player == null)
-                return false;
-
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
+            StartOfRound round = StartOfRound.Instance;
+            return round != null && !round.inShipPhase;
         }
 
-        private static void RegisterNetworkHandlers()
+        private static bool HasLivingLocalPlayer()
         {
-            if (_handlersRegistered) return;
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null) return;
+            GameNetworkManager network = GameNetworkManager.Instance;
+            return network != null && CanSupplyBuddyAura(network.localPlayerController);
+        }
 
-            try
-            {
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_SUPPORT_STATE, OnReceiveSupportState);
-                _handlersRegistered = true;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"ForemanSupportPatch: RegisterNamedMessageHandler failed: {ex.Message}");
-            }
+        internal static void RegisterNetworkMessages(NetworkManager network)
+        {
+            network.CustomMessagingManager.RegisterNamedMessageHandler(MSG_SUPPORT_STATE, OnReceiveSupportState);
         }
 
 #pragma warning disable Harmony003

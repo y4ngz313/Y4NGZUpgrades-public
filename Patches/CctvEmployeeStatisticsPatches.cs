@@ -59,10 +59,28 @@ namespace Y4NGZUpgrades.Patches
             _timedAlarmActiveProperty = directorType?.GetProperty(
                 "IsTimedAlarmActive",
                 BindingFlags.Static | BindingFlags.Public);
-            return _refreshAlarmMethod != null
-                   && _findCameraState != null
-                   && _trackedPlayerField != null
-                   && _timedAlarmActiveProperty != null;
+            if (_refreshAlarmMethod != null
+                && _findCameraState != null
+                && _trackedPlayerField != null
+                && _timedAlarmActiveProperty != null)
+            {
+                return true;
+            }
+
+            string missing = directorType == null ? "CctvSecurityDirector"
+                : _refreshAlarmMethod == null ? "CctvSecurityDirector.RefreshAlarmTimer"
+                : _timedAlarmActiveProperty == null ? "CctvSecurityDirector.IsTimedAlarmActive"
+                : registryType == null ? "CctvSecurityCameraRegistry"
+                : _findCameraState == null ? "CctvSecurityCameraRegistry.Find"
+                : stateType == null ? "CctvSecurityCameraState"
+                : "CctvSecurityCameraState.TrackedPlayer";
+            ProgressionPatches.WarnOptionalMissing(
+                "Progression",
+                $"{missing} (patch {nameof(CctvEmployeeStatisticsAlarmPatch)})",
+                OptionalPluginCapabilities.LethalCctvGuid,
+                "LethalCCTV",
+                "the personal alarm statistic is off");
+            return false;
         }
 
         private static MethodBase TargetMethod()
@@ -84,6 +102,9 @@ namespace Y4NGZUpgrades.Patches
             try
             {
                 object cameraState = _findCameraState.Invoke(null, new object[] { __0 });
+                if (cameraState == null)
+                    return;
+
                 PlayerControllerB actor = _trackedPlayerField.GetValue(cameraState) as PlayerControllerB;
                 if (actor == null)
                     return;
@@ -95,9 +116,10 @@ namespace Y4NGZUpgrades.Patches
                     CameraKey = "camera." + NetworkObjectKey.For(__0)
                 };
             }
-            catch
+            catch (Exception ex)
             {
                 // A provider update that changes this optional seam must not affect CCTV play.
+                WarnFailed("CctvEmployeeStatisticsAlarmPatch prefix", ex);
             }
         }
 
@@ -123,10 +145,17 @@ namespace Y4NGZUpgrades.Patches
                        && _timedAlarmActiveProperty.GetValue(null) is bool active
                        && active;
             }
-            catch
+            catch (Exception ex)
             {
+                WarnFailed("CctvSecurityDirector.IsTimedAlarmActive read", ex);
                 return false;
             }
+        }
+
+        private static void WarnFailed(string what, Exception ex)
+        {
+            ProgressionPatches.WarnOptionalThrew(
+                "Progression", what, ex, OptionalPluginCapabilities.LethalCctvGuid, "LethalCCTV", "the personal alarm statistic stops counting");
         }
     }
 }

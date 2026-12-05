@@ -1,5 +1,3 @@
-using System.Collections;
-using System.Collections.Generic;
 using GameNetcodeStuff;
 using UnityEngine;
 
@@ -27,19 +25,6 @@ namespace Y4NGZUpgrades.Upgrades
         internal static bool GetActiveUpgrade(string id)
         {
             return GetTier(id) > 0;
-        }
-
-        /// <summary>
-        /// The rank of a row whose every effect is also sold by Late Game Upgrades, or 0 whenever
-        /// the row is not selling its full self. Rows with no unique variant are hidden rather
-        /// than reduced, so this is the read that keeps LGU-preferred mode from stacking a native
-        /// contribution on top of the imported one.
-        /// </summary>
-        internal static int GetFullNativeTier(string id)
-        {
-            return Y4NGZUpgradeManager.ModeOf(id) == NativeFamilyMode.Full
-                ? Y4NGZUpgradeManager.GetExactLevel(id)
-                : 0;
         }
 
         /// <summary>
@@ -82,10 +67,6 @@ namespace Y4NGZUpgrades.Upgrades
         private const float TIER_1_DAMAGE = 0.5f;
         private const float TIER_2_DAMAGE = 1.0f;
         private const float TIER_3_DAMAGE = 1.5f;
-        public const float TIER_3_STUN_SECONDS = 1.0f;
-        // F-FIST-11: the tier at which a punch also stuns. NativeFistsPatch reads this and
-        // TIER_3_STUN_SECONDS instead of carrying its own copies of the same two numbers.
-        public const int STUN_TIER = 3;
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
@@ -102,18 +83,6 @@ namespace Y4NGZUpgrades.Upgrades
                 case 3: return TIER_3_DAMAGE;
                 default: return 0f;
             }
-        }
-
-        /// <summary>
-        /// F-FIST-11: single source for the stun rule. The tier overload is what the authoritative
-        /// hit path uses, because the server resolves a punch for an arbitrary client id and cannot
-        /// read the local player's upgrade level.
-        /// </summary>
-        public static bool ShouldStun(int tier) => tier >= STUN_TIER;
-
-        public static bool ShouldStun()
-        {
-            return IsUnlocked() && ShouldStun(GetTier());
         }
     }
 
@@ -142,63 +111,12 @@ namespace Y4NGZUpgrades.Upgrades
         public const string UPGRADE_ID = "light_feet";
         public const int TIER_LIGHT_FEET = 1;
         public const int TIER_TURRET_DELAY = 2;
-        public const int TIER_DONT_SHOOT = TIER_TURRET_DELAY;
         public const int TIER_GROUNDED = 3;
         public const float TURRET_FIRE_DELAY_SECONDS = 2.5f;
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
         public static bool HasTier(int requiredTier) => GetTier() >= requiredTier;
-    }
-
-    /// <summary>
-    /// Sprinter (#435): three ranks of speed, stamina and quiet movement. Late Game Upgrades'
-    /// Running Shoes, Bigger Lungs and Carbon Kneejoints sell every one of these effects, so the
-    /// row has no unique variant and reads nothing unless it is selling its full self.
-    /// </summary>
-    internal static class SprinterUpgrade
-    {
-        public const string UPGRADE_ID = "physical_conditioning";
-
-        /// <summary>
-        /// Wire id of the per-player quiet-footsteps capability in <c>UpgradeTierSync</c> (0 or 1).
-        /// The host attributes every remote footstep and needs only this answer. The synced
-        /// physical_conditioning rank cannot carry it: an older peer publishes that slot on the
-        /// old five-rank ladder, where rank 3 bought no footstep reduction. This is not a
-        /// catalog row and has no save state.
-        /// </summary>
-        public const string QUIET_FOOTSTEPS_CAPABILITY_ID = "sprinter_quiet_footsteps";
-
-        /// <summary>
-        /// Rank driving movement speed, sprint time, stamina regen, crouching speed and footstep
-        /// noise, and nothing else. Zero whenever the row is hidden.
-        /// </summary>
-        public static int GetAthleticsTier() => Y4NGZUpgradeState.GetFullNativeTier(UPGRADE_ID);
-
-        public static bool HasQuietFootsteps() =>
-            LguEffectComposition.SprinterQuietensFootsteps(GetAthleticsTier());
-    }
-
-    /// <summary>
-    /// Surefooted (#435): three ranks of ladder speed, sinking, traction, jumping, slopes and
-    /// landings. In LGU-preferred mode Late Game Upgrades sells every traversal effect and the
-    /// row keeps only Firm Footing, the slower sinking. Stable-id lookups throughout.
-    /// </summary>
-    internal static class SurefootedUpgrade
-    {
-        public const string UPGRADE_ID = "surefooted";
-
-        /// <summary>Full-native rank at which the sinking reduction unlocks; the unique milestone.</summary>
-        public const int SINKING_TIER = 1;
-
-        /// <summary>
-        /// Rank driving ladder speed, traction, jump force, slopes and fall damage. Zero in
-        /// unique-only mode, where those effects are LGU's, and while the row is hidden.
-        /// </summary>
-        public static int GetTraversalTier() => Y4NGZUpgradeState.GetFullNativeTier(UPGRADE_ID);
-
-        /// <summary>The one effect that survives in unique-only mode.</summary>
-        public static bool HasSinkingReduction() => Y4NGZUpgradeState.HasMilestone(UPGRADE_ID, SINKING_TIER);
     }
 
     // WP12 dead-code sweep (F-INFRA-13): SalvagerUpgrade and PredatorInstinctUpgrade are gone
@@ -222,89 +140,19 @@ namespace Y4NGZUpgrades.Upgrades
         public static bool ShowsEnemies() => GetTier() >= 3;
     }
 
-    internal static class FieldOpticsUpgrade
-    {
-        // Display rename only: id "better_scanner" is load-bearing (save keys, skill-tree node, icon).
-        public const string UPGRADE_ID = "better_scanner";
-        public const float RANGE_BONUS_PER_TIER = 0.15f;
-
-        private static readonly float[] LIGHT_INTENSITY_BONUS_BY_TIER = { 0.10f, 0.15f, 0.40f };
-        private static readonly float[] LIGHT_CONE_BONUS_BY_TIER = { 0.10f, 0.20f, 0.30f };
-
-        public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
-        public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
-
-        /// <summary>
-        /// Scanner node range. Neutral in unique-only mode: LGU's Better Scanner owns the scanner
-        /// there and the native row keeps only the lamp (#435). The light tables below still read
-        /// the rank directly - unique ranks 1-3 map onto the same three entries.
-        /// </summary>
-        public static float GetRangeMultiplier()
-        {
-            return Y4NGZUpgradeState.IsUniqueOnly(UPGRADE_ID)
-                ? 1f
-                : 1f + Mathf.Max(0, GetTier()) * RANGE_BONUS_PER_TIER;
-        }
-
-        public static float GetLightIntensityMultiplier() => 1f + BonusForTier(LIGHT_INTENSITY_BONUS_BY_TIER);
-        public static float GetLightConeMultiplier() => 1f + BonusForTier(LIGHT_CONE_BONUS_BY_TIER);
-
-        private static float BonusForTier(float[] table)
-        {
-            int tier = GetTier();
-            return tier <= 0 ? 0f : table[Mathf.Clamp(tier - 1, 0, table.Length - 1)];
-        }
-    }
-
-    internal static class TransporterUpgrade
-    {
-        // Fully redundant with LGU's own Back Muscles, so in LGU-preferred mode this row is hidden
-        // and every read below is 0. Stable id, never the display name: "back_muscles" normalizes
-        // to the imported row's own title, and only the id can be asked for its mode.
-        public const string UPGRADE_ID = "back_muscles";
-        public const float WEIGHT_REDUCTION_PER_TIER = 0.20f;
-
-        public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
-        public static bool IsUnlocked() => GetTier() > 0;
-        public static float GetCarryWeightMultiplier()
-        {
-            return Mathf.Clamp01(1f - Mathf.Max(0, GetTier()) * WEIGHT_REDUCTION_PER_TIER);
-        }
-
-        // WP12 dead-code sweep: the `=> false` CanCarryTwoTwoHandedItems() stub is gone.
-        // ExtraSlotUpgrade owns that promise (Deeper Pockets tier 3) and is what both call
-        // sites read; a second always-false copy on Transporter only invited a wrong call.
-    }
-
     internal static class ShadowStepUpgrade
     {
         public const string UPGRADE_ID = "shadow_step";
-        public static float INVISIBILITY_DURATION => SurvivalAbilityRules.CloakDuration(GetTier());
-        public const float COOLDOWN_DURATION = SurvivalAbilityRules.CloakCooldown;
-        public const float REDUCED_DETECTION_MULTIPLIER = 0.75f;
 
-        public static bool IsInvisible = false;
-        public static float InvisibilityEndTime = 0f;
-        public static float CooldownEndTime = 0f;
+        // One cloak per round; the owner's Update postfix drives it (ShadowStepPatch).
+        public static readonly Effects.ShadowStepCloakState Cloak = new Effects.ShadowStepCloakState();
+        public static bool IsInvisible => Cloak.IsCloaked;
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
 
         // F-SHADOW-17: this sits on the enemy-sight hot path; one level read per answer.
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
         public static bool HasActiveAbility() => GetTier() >= 1;
-    }
-
-    /// <summary>
-    /// Resilience (#435): three ranks of raised health cap, the extended recovery band from
-    /// rank 2 and the HUD reserve readout. LGU's Stimpack and Medical Nanobots replace all of it,
-    /// so the row has no unique variant and contributes exactly vanilla 100 unless it is
-    /// selling its full self.
-    /// </summary>
-    internal static class ResilienceUpgrade
-    {
-        public const string UPGRADE_ID = "thick_skin";
-
-        public static int GetHealthTier() => Y4NGZUpgradeState.GetFullNativeTier(UPGRADE_ID);
     }
 
     internal static class DeathboundUpgrade
@@ -347,10 +195,6 @@ namespace Y4NGZUpgrades.Upgrades
             !Y4NGZUpgradeState.IsUniqueOnly(UPGRADE_ID) && GetTier() >= TWO_HANDED_TIER;
     }
 
-    // F-FOREMAN-A-12: SquadSightUpgrade is gone. Y4NGZUpgradeCatalog migrates "squad_sight" into
-    // "buddy_system" and no catalog entry is named "Squad Sight", so GetTier() was permanently 0
-    // and nothing called it - SquadSightPatch reads BuddySystemUpgrade throughout.
-
     internal static class PanicSlideUpgrade
     {
         // Keep this stable ID rather than a display name so the Escape Artist rename
@@ -366,17 +210,19 @@ namespace Y4NGZUpgrades.Upgrades
         public const float SLIDE_SUSTAIN_FORCE = 4.5f;
         public const float SLIDE_STEERING_DEGREES_PER_SECOND = 60f;
         public const float SLIDE_CAMERA_DIP = 0.5f;
-        // legacy head-follow (removed): kept for compatibility with in-flight assets/tasks.
-        public const float SLIDE_CAMERA_HEAD_UP_OFFSET = 0.10f;
-        public const float SLIDE_CAMERA_HEAD_FORWARD_OFFSET = 0.10f;
-        public const float SLIDE_CAMERA_HEAD_SMOOTH_TIME = 0.08f;
-        public const float SLIDE_CAMERA_HEAD_MAX_OFFSET_METERS = 1.0f;
-        public const float SLIDE_CAMERA_HEAD_BLEND_IN_SECONDS = 0.12f;
-        public const float SLIDE_CAMERA_HEAD_BLEND_OUT_SECONDS = 0.15f;
         public const float SLIDE_CAMERA_ROLL_DEGREES = 7f;
         public const float SLIDE_CAMERA_DIP_IN_SECONDS = 0.15f;
         public const float SLIDE_CAMERA_DIP_OUT_SECONDS = 0.20f;
+        // The single exit hold: the slide state timer and the slide animation session's exit both
+        // read it, and the exit clips are 0.55 s long, the same as the hold. Both timers start in
+        // the StartLocalExit frame and UpdateLocalSlide runs before SlideAnimationBridge.Tick, so
+        // Crouch(false) runs before the session ends.
         public const float SLIDE_EXIT_ANIMATION_SECONDS = 0.55f;
+        // A slide session whose exit has not begun this long after its start (its stop message was
+        // lost) begins it; the session ends SLIDE_EXIT_ANIMATION_SECONDS later. SLIDE_DURATION_SECONDS + 0.6 s.
+        public const float SLIDE_REMOTE_EXIT_TIMEOUT_SECONDS = 1.95f;
+        // How long an observed slide body takes to ease off its ground pin and tilt once the slide ends.
+        public const float REMOTE_SLIDE_PIN_RELEASE_SECONDS = 0.2f;
         public const float SLIDE_AIRBORNE_CANCEL_SECONDS = 0.35f;
         public const float SLIDE_MIN_SPEED_GRACE_SECONDS = 0.40f;
         public const float SLIDE_MIN_HORIZONTAL_SPEED = 2.5f;
@@ -406,8 +252,6 @@ namespace Y4NGZUpgrades.Upgrades
         public const float MANTLE_CAMERA_DIP = 0.25f;
         public const float MANTLE_CAMERA_DIP_IN_SECONDS = 0.12f;
         public const float MANTLE_CAMERA_DIP_OUT_SECONDS = 0.18f;
-        public const float MANTLE_BODY_LOWER_METERS = 0.25f;
-        public const float MANTLE_BODY_LOWER_RAMP_OUT_FRACTION = 0.25f;
 
         // Tier 3 air jump tuning. F-ESCAPE-14: the cost used to be a bare literal in
         // EscapeArtistDoubleJumpPatch, so the catalog's "8%" had no single source of truth.
@@ -423,43 +267,42 @@ namespace Y4NGZUpgrades.Upgrades
         public const string UPGRADE_ID = "turret_hacker";
 
         /// <summary>
-        /// Wire id of the per-player turret-hack capability in <c>UpgradeTierSync</c> (0 or 1).
-        /// The host cannot authorise a turret hack from the synced RANK alone any more: full rank
-        /// 2 must be refused and unique rank 2 must be accepted, and neither peer may read the
-        /// other's preference. This is not a catalog row and has no save state (#435).
+        /// Wire id of the per-player Field Mechanic capability level in <c>UpgradeTierSync</c>
+        /// (0-2, see <see cref="GetCapabilityLevel"/>). Ship Systems authorises a battery repair
+        /// from the requesting player's published level, never from the host's own upgrade state.
+        /// This is not a catalog row and has no save state (#435).
         /// </summary>
         public const string TURRET_HACK_CAPABILITY_ID = "turret_hack_capability";
 
-        /// <summary>Full-native ranks behind each capability; the unique variant keeps 1 and 3.</summary>
-        public const int CAMERA_TIER = 1;
-        public const int DOOR_TIER = 2;
-        public const int TURRET_TIER = 3;
+        /// <summary>Ranks behind each effect (#806): rank 1 unlocks locked doors, rank 2 repairs the ship battery.</summary>
+        public const int DOOR_TIER = 1;
+        public const int BATTERY_REPAIR_TIER = 2;
 
-        public const float COOLDOWN_SECONDS = 20f;
-        /// <summary>Hold-interact duration for the camera hack and the door hack.</summary>
+        /// <summary>Hold-interact duration for the door unlock.</summary>
         public const float HACK_HOLD_SECONDS = 1.2f;
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
-        public static bool CanHackCameras() => Y4NGZUpgradeState.HasMilestone(UPGRADE_ID, CAMERA_TIER);
 
-        // The one grade the unique variant drops: LGU's Locksmith opens locked doors in
-        // LGU-preferred mode, so no unique rank may ever hack one.
-        public static bool CanHackDoors() =>
-            !Y4NGZUpgradeState.IsUniqueOnly(UPGRADE_ID) && GetTier() >= DOOR_TIER;
+        /// <summary>
+        /// The highest rank whose effect this save owns, or 0: 2 for the battery, 1 for doors.
+        /// UpgradeTierSync publishes it so Ship Systems can authorise a battery repair for any
+        /// player.
+        /// </summary>
+        public static int GetCapabilityLevel()
+        {
+            if (Y4NGZUpgradeState.HasMilestone(UPGRADE_ID, BATTERY_REPAIR_TIER))
+                return BATTERY_REPAIR_TIER;
+            return Y4NGZUpgradeState.HasMilestone(UPGRADE_ID, DOOR_TIER) ? DOOR_TIER : 0;
+        }
 
-        // Full rank 3 or unique rank 2; UpgradeTierSync publishes this answer so the host can
-        // authorise a remote hack without knowing which mode that client is in.
-        public static bool CanHackTurrets() => Y4NGZUpgradeState.HasMilestone(UPGRADE_ID, TURRET_TIER);
+        // Y4NGZShipSystems resolves this exact signature by reflection. Use the requesting
+        // player's synced capability level, never the host's local upgrade state.
+        public static bool CanRepairBatteries(PlayerControllerB player) =>
+            player != null
+            && Patches.UpgradeTierSync.GetTier(player.actualClientId, TURRET_HACK_CAPABILITY_ID) >= BATTERY_REPAIR_TIER;
 
-        // F-TECH-3: the fuel-pump stall roll only ever runs on the host, so it has to resolve
-        // the pump user's synced tier rather than read the local save state. Synced rank >= 1 is
-        // the camera/pump milestone in both modes.
-        public static float GetBreakChanceMultiplier(int tier) => tier >= CAMERA_TIER ? 0.5f : 1f;
-
-        // F-TECH-10: every caller is gated on CanHackTurrets(), so the old "tier < 2 -> 30f"
-        // branch was unreachable and contradicted the catalog's flat 90 s.
-        public static float GetDuration() => 90f;
+        public static bool CanHackDoors() => GetTier() >= DOOR_TIER;
     }
 
     internal static class FieldOperationsUpgrade
@@ -475,8 +318,8 @@ namespace Y4NGZUpgrades.Upgrades
         public const string UPGRADE_ID = "courier_drone";
         public const float COMMAND_COOLDOWN_SECONDS = 3f;
         public const float PICKUP_RADIUS = 10f;
-        public const int MAX_ITEMS_PER_SWEEP = 12;
-        public const float MAX_CARGO_WEIGHT_LB = 150f;
+        // #701 S9: the drone carries light scrap only.
+        public const float MAX_CARGO_WEIGHT_LB = 25f;
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
@@ -485,8 +328,8 @@ namespace Y4NGZUpgrades.Upgrades
     internal static class BuddySystemUpgrade
     {
         public const string UPGRADE_ID = "buddy_system";
-        private static readonly float[] RangeByTier = { 10f, 15f };
-        private static readonly float[] BuffByTier = { 0.03f, 0.06f };
+        private static readonly float[] RangeByTier = { 15f, 15f };
+        private static readonly float[] BuffByTier = { 0.07f, 0.07f };
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
@@ -502,13 +345,12 @@ namespace Y4NGZUpgrades.Upgrades
         public const float COOLDOWN_SECONDS = 3f;
         public const float MARK_DURATION = 5f;
         public const float TARGET_RANGE = 80f;
-        public const float ENEMY_DAMAGE_REDUCTION = 0.20f;
-        public const float TEAMMATE_DAMAGE_REDUCTION = 0.20f;
+        public const float ENEMY_DAMAGE_REDUCTION = 0.25f;
+        public const float TEAMMATE_DAMAGE_REDUCTION = 0.25f;
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
-        public static bool ReducesMarkedEnemyDamage() => GetTier() >= 2;
-        public static bool CanMarkTeammates() => GetTier() >= 3;
+        public static bool CanMarkTeammates() => GetTier() >= 2;
     }
 
     internal static class CommandNetUpgrade
@@ -532,14 +374,13 @@ namespace Y4NGZUpgrades.Upgrades
     internal static class WorklightBeaconUpgrade
     {
         public const string UPGRADE_ID = "worklight_beacon";
-        public const float COOLDOWN_SECONDS = 0.35f;
         public const float THROW_FORCE = 28f;
         public const float LIFE_SECONDS = 180f;
 
         // F-FOREMAN-B-20: the host will not relay more than this many live beacons per thrower.
         public const int MAX_LIVE_BEACONS_PER_THROWER = 9;
 
-        private static readonly int[] ChargesByTier = { 3, 5, 9 };
+        private static readonly int[] ChargesByTier = { 3, 5, 7 };
         private static readonly float[] IntensityByTier = { 12f, 18f, 26f };
         private static readonly float[] RangeByTier = { 10f, 13f, 17f };
         // F-FOREMAN-B-7: HDRP authors point lights in photometric units. The legacy
@@ -570,7 +411,7 @@ namespace Y4NGZUpgrades.Upgrades
         public const string UPGRADE_ID = "inspire";
         public const float REVIVE_RANGE = 7f;
         public const float REVIVE_CHANCE = 0.5f;
-        public const float COOLDOWN_SECONDS = 75f;
+        public const float COOLDOWN_SECONDS = 5f;
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
@@ -580,11 +421,10 @@ namespace Y4NGZUpgrades.Upgrades
     {
         // Keep this stable ID rather than a display name so the Overachiever rename
         // (and any future rename) preserves all existing purchase state. The id
-        // "veteran" is load-bearing: the force_field -> veteran save migration
-        // depends on it, and the NEW quota upgrade took the "Veteran" display name.
+        // "veteran" is load-bearing: the force_field -> veteran save migration depends on it.
         public const string UPGRADE_ID = "veteran";
 
-        private static readonly int[] BonusTokensByTier = { 1, 2, 4 };
+        private static readonly int[] BonusTokensByTier = { 1, 2, 3 };
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
@@ -602,71 +442,6 @@ namespace Y4NGZUpgrades.Upgrades
 
         /// <summary>Per-rank bonus at the highest tier; used by the economy margin audit.</summary>
         public static int MaxBonusTokensPerRank => BonusTokensByTier[BonusTokensByTier.Length - 1];
-    }
-
-    internal static class ProteinPowderUpgrade
-    {
-        // Stable-id lookup (display name is "Pumping Iron"), matching the modern accessor
-        // pattern: the id is what the save file, the node and the icon key are keyed on,
-        // and it survives a display rename the way "better_scanner"/"veteran" already had to.
-        public const string UPGRADE_ID = "protein_powder";
-
-        /// <summary>Full rank 1 and up: flat force added to a held melee weapon hit (vanilla shovel force is 1).</summary>
-        public const int MELEE_FORCE_BONUS = 1;
-
-        /// <summary>Full-native rank at which the force bonus unlocks.</summary>
-        public const int FORCE_TIER = 1;
-
-        /// <summary>Full-native rank at which the stagger roll unlocks; the unique variant's milestone.</summary>
-        public const int STUN_TIER = 2;
-
-        /// <summary>Tier 2: chance per landed melee hit to stagger the struck enemy.</summary>
-        public const float STUN_CHANCE = 0.25f;
-
-        /// <summary>Tier 2: stagger duration in seconds; at or below the shared relay clamp.</summary>
-        public const float STUN_SECONDS = 1f;
-
-        public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
-        public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
-
-        /// <summary>
-        /// The +1 melee force, which the unique variant drops entirely: LGU's Protein Powder is
-        /// the melee-strength training in LGU-preferred mode, and Stagger is stun-only (#435).
-        /// </summary>
-        public static bool HasForceBonus() =>
-            !Y4NGZUpgradeState.IsUniqueOnly(UPGRADE_ID) && GetTier() >= FORCE_TIER;
-
-        /// <summary>The stagger roll, which unique rank 1 owns on its own terms.</summary>
-        public static bool HasStagger() => Y4NGZUpgradeState.HasMilestone(UPGRADE_ID, STUN_TIER);
-    }
-
-    internal static class QuotaGuardUpgrade
-    {
-        // Stable-id lookup (display name is "Veteran"); tier effects are
-        // host-resolved as the MAX tier across all connected clients via
-        // UpgradeTierSync ("any crew member owns it").
-        public const string UPGRADE_ID = "quota_guard";
-
-        /// <summary>
-        /// Tier 1 (vanilla): multiplier applied to the vanilla end-of-round credit fine for
-        /// dead crew, i.e. the fine is halved.
-        /// </summary>
-        public const float DEATH_CREDIT_PENALTY_MULTIPLIER = 0.5f;
-
-        /// <summary>
-        /// Tier 1 (Y4NGZCompany bonus): crew-death quota penalty cap, as a fraction of the
-        /// pre-penalty quota per round-end. Opportunistic - it only binds when that mod is present.
-        /// </summary>
-        public const float DEATH_PENALTY_FRACTION_CAP = 0.10f;
-
-        /// <summary>Tier 2: quota deadline in days (vanilla default is 3).</summary>
-        public const int EXTENDED_DEADLINE_DAYS = 4;
-
-        public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
-        public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
-        public static bool HasCreditPenaltyRelief() => GetTier() >= 1;
-        public static bool HasQuotaCap() => GetTier() >= 1;
-        public static bool HasExtendedDeadline() => GetTier() >= 2;
     }
 
     internal static class ChameleonUpgrade
@@ -694,13 +469,12 @@ namespace Y4NGZUpgrades.Upgrades
     {
         public const string UPGRADE_ID = "scavenger";
 
-        private static readonly float[] BonusByTier = { 0.10f, 0.20f, 0.30f };
+        private static readonly float[] BonusByTier = { 0.10f, 0.25f, 0.40f };
 
         public static bool IsUnlocked() => Y4NGZUpgradeState.GetActiveUpgrade(UPGRADE_ID);
         public static int GetTier() => Y4NGZUpgradeState.GetTier(UPGRADE_ID);
 
         public static float GetAmmoMultiplier() => GetMultiplier(GetTier());
-        public static float GetFuelMultiplier(int tier) => GetMultiplier(tier);
 
         private static float GetMultiplier(int tier)
         {

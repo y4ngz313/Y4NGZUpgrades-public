@@ -6,6 +6,7 @@ using System.Text;
 using BepInEx;
 using GameNetcodeStuff;
 using UnityEngine;
+using Unity.Netcode;
 
 namespace Y4NGZUpgrades
 {
@@ -26,6 +27,8 @@ namespace Y4NGZUpgrades
         // Survives the per-round RoundTracker so the round sequence number is monotonic for
         // the lifetime of the process; see RoundLatch for why that matters to the XP bar.
         private static readonly RoundLatch _latch = new RoundLatch();
+        private static readonly SaveRetrySchedule SaveRetry = new SaveRetrySchedule();
+        private const string UnresolvedSaveKeyReason = "the save key is not resolved yet";
         private static readonly Dictionary<string, TokenReservation> TokenReservations =
             new Dictionary<string, TokenReservation>(StringComparer.Ordinal);
         private const int MaxCompletedTokenSpends = 256;
@@ -40,19 +43,6 @@ namespace Y4NGZUpgrades
         /// </summary>
         internal static IReadOnlyList<ProgressionReportSource> LastRoundReportSources { get; private set; }
             = Array.Empty<ProgressionReportSource>();
-
-        /// <summary>
-        /// #1201: the crew-award XP inside <see cref="LastRoundBreakdown"/>'s awarded total that
-        /// no report line and no remainder shows - the crew amounts handed to Company plus the
-        /// <c>crew.</c> sources. The standalone composer subtracts it from its remainder.
-        /// </summary>
-        internal static int LastRoundHiddenXp { get; private set; }
-
-        /// <summary>
-        /// The finalized round sequence the report-source snapshot describes. Zero invalidates
-        /// the snapshot on disabled, abandoned, or newly started rounds.
-        /// </summary>
-        private static int LastRoundReportSequence { get; set; }
 
         internal static int CurrentRankXp => _state?.RankXp ?? 0;
         internal static int CurrentUpgradeCurrency => _state?.UpgradeCurrency ?? 0;
@@ -173,11 +163,6 @@ namespace Y4NGZUpgrades
             return CurrentUpgradeCurrency == amount;
         }
 
-        internal static bool TryApplyExternalTokenGrant(string actionId, int amount)
-        {
-            return TryApplyExternalTokenGrant(actionId, amount, out _);
-        }
-
         /// <summary>
         /// Applies an external token grant exactly once per save. <paramref name="alreadyApplied"/>
         /// reports that this save's ledger already held <paramref name="actionId"/>, which makes the
@@ -195,17 +180,9 @@ namespace Y4NGZUpgrades
             if (_state == null)
                 _state = new ProgressionState();
 
-            actionId = actionId.Trim();
-            if (_state.ExternalTokenGrantIds.Contains(actionId))
-            {
-                alreadyApplied = true;
-                return true;
-            }
-
-            long updated = (long)Mathf.Max(0, _state.UpgradeCurrency) + amount;
-            _state.UpgradeCurrency = (int)Math.Min(int.MaxValue, updated);
-            _state.ExternalTokenGrantIds.Add(actionId);
-            Save();
+            alreadyApplied = !TokenGrantLedger.TryPay(_state, actionId.Trim(), amount);
+            if (!alreadyApplied)
+                Save();
             return true;
         }
 
@@ -228,21 +205,15 @@ namespace Y4NGZUpgrades
                 && string.Equals(saveKey, _currentSaveKey, StringComparison.OrdinalIgnoreCase)
                 && _state != null)
             {
-                if (!_state.ExternalTokenGrantIds.Add(grantId))
-                    return true;
-
-                _state.UpgradeCurrency = AddCurrencyClamped(_state.UpgradeCurrency, amount);
-                Save();
+                if (TokenGrantLedger.TryPay(_state, grantId, amount))
+                    Save();
                 return true;
             }
 
             if (!States.TryGetValue(saveKey, out ProgressionState state) || state == null)
                 return false;
-            if (!state.ExternalTokenGrantIds.Add(grantId))
-                return true;
-
-            state.UpgradeCurrency = AddCurrencyClamped(state.UpgradeCurrency, amount);
-            WriteStatesToDisk();
+            if (TokenGrantLedger.TryPay(state, grantId, amount))
+                WriteStatesToDisk();
             return true;
         }
 
@@ -250,7 +221,7 @@ namespace Y4NGZUpgrades
         /// Makes Overachiever order-independent. The per-round grant only pays for ranks earned
         /// after purchase, so each owned tier retroactively pays its own per-rank delta for the
         /// ranks already earned. Ledgered once per save per tier, which also makes saves that
-        /// bought the upgrade before this change whole on their first load after the update.
+        /// hold the upgrade without the grant whole on their first load.
         /// </summary>
         internal static void ApplyOverachieverRankBonusBackfill()
         {
@@ -279,7 +250,7 @@ namespace Y4NGZUpgrades
                                        - Upgrades.OverachieverUpgrade.GetBonusTokensForTier(t - 1);
                     int amount = Mathf.Max(0, earnedRanks * Mathf.Max(0, perRankDelta));
                     if (amount > 0)
-                        _state.UpgradeCurrency = AddCurrencyClamped(_state.UpgradeCurrency, amount);
+                        _state.UpgradeCurrency = TokenGrantLedger.AddClamped(_state.UpgradeCurrency, amount);
 
                     changed = true;
                     LogDebug($"Overachiever tier {t} retroactive grant +{amount} for {earnedRanks} already-earned rank(s).");
@@ -294,12 +265,6 @@ namespace Y4NGZUpgrades
             }
         }
 
-        private static int AddCurrencyClamped(int current, int amount)
-        {
-            long updated = (long)Mathf.Max(0, current) + Mathf.Max(0, amount);
-            return (int)Math.Min(int.MaxValue, updated);
-        }
-
         internal static void Load()
         {
             States.Clear();
@@ -309,21 +274,39 @@ namespace Y4NGZUpgrades
             {
                 if (File.Exists(SavePath))
                 {
+                    int lineNumber = 0;
+                    int unreadable = 0;
+                    int firstUnreadableLine = 0;
+                    void NoteUnreadable()
+                    {
+                        if (unreadable++ == 0)
+                            firstUnreadableLine = lineNumber;
+                    }
+
                     foreach (string line in File.ReadAllLines(SavePath))
                     {
+                        lineNumber++;
                         if (string.IsNullOrWhiteSpace(line))
                             continue;
 
                         string[] parts = line.Split('|');
                         if (parts.Length < 3)
+                        {
+                            NoteUnreadable();
                             continue;
+                        }
 
                         string saveKey = parts[0].Trim();
                         if (string.IsNullOrWhiteSpace(saveKey))
+                        {
+                            NoteUnreadable();
                             continue;
+                        }
 
-                        int.TryParse(parts[1], out int rankXp);
-                        int.TryParse(parts[2], out int currency);
+                        if (!int.TryParse(parts[1], out int rankXp))
+                            NoteUnreadable();
+                        if (!int.TryParse(parts[2], out int currency))
+                            NoteUnreadable();
 
                         var state = new ProgressionState
                         {
@@ -331,11 +314,19 @@ namespace Y4NGZUpgrades
                             UpgradeCurrency = Mathf.Max(0, currency)
                         };
                         if (parts.Length >= 4)
-                            state.ExternalTokenGrantIds.UnionWith(DecodeExternalGrantIds(parts[3]));
+                            state.ExternalTokenGrantIds.UnionWith(DecodeExternalGrantIds(parts[3], NoteUnreadable));
                         if (parts.Length >= 5)
-                            state.CompletedTokenSpendIds.UnionWith(DecodeExternalGrantIds(parts[4]));
+                            state.CompletedTokenSpendIds.UnionWith(DecodeExternalGrantIds(parts[4], NoteUnreadable));
                         TrimCompletedTokenSpends(state.CompletedTokenSpendIds);
                         States[saveKey] = state;
+                    }
+
+                    if (unreadable > 0)
+                    {
+                        Plugin.Log?.LogError(
+                            $"[Y4NGZUpgrades.Progression] {unreadable} unreadable entries in '{SavePath}', first on line {firstUnreadableLine}; "
+                            + "lines without a save key are skipped, an unreadable XP or token count loads as 0 and an unreadable grant id is dropped; "
+                            + "check the file for hand edits or restore a copy.");
                     }
                 }
             }
@@ -349,18 +340,92 @@ namespace Y4NGZUpgrades
 
         internal static void Save()
         {
+            string failure = null;
             try
             {
-                if (!SwitchToCurrentSave(preserveExistingState: true))
+                if (SwitchToCurrentSave(preserveExistingState: true))
+                {
+                    States[_currentSaveKey] = _state?.Clone() ?? new ProgressionState();
+                    WriteStatesToDisk();
+                }
+                else if (!IsNetworkSessionLive())
+                {
+                    // Quitting from the menu or leaving a lobby: no save key will resolve, so
+                    // there is nothing to retry.
+                    LogDebug("Progression not saved: no save key resolves outside a live network session.");
                     return;
-
-                States[_currentSaveKey] = _state?.Clone() ?? new ProgressionState();
-                WriteStatesToDisk();
+                }
+                else
+                {
+                    failure = UnresolvedSaveKeyReason;
+                }
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"[Progression] Failed writing progression save: {ex.Message}");
+                failure = ex.Message;
+                LogDebug("Progression save exception: " + ex);
             }
+
+            if (failure != null)
+            {
+                ReportSaveFailure(SaveRetry.RecordFailure(Time.unscaledTime), failure);
+                return;
+            }
+
+            int failedAttempts = SaveRetry.Failures;
+            if (SaveRetry.RecordSuccess())
+                LogDebug($"Progression saved after {failedAttempts} failed attempt(s).");
+        }
+
+        /// <summary>
+        /// From the local player tick: retries a failed save when it is due. With the save key still
+        /// unresolved the attempt counts as failed without calling <see cref="Save"/>, whose
+        /// unresolved switch would install a blank state.
+        /// </summary>
+        internal static void TickSaveRetry()
+        {
+            if (!SaveRetry.Pending || !SaveRetry.IsDue(Time.unscaledTime))
+                return;
+
+            if (SaveRetry.BeginDueRetry(SaveKey.TryGetCurrent(out _), Time.unscaledTime, out SaveRetrySchedule.Outcome failure))
+            {
+                LogDebug($"Retrying the progression save (attempt {SaveRetry.Failures + 1} of {SaveRetrySchedule.MaxAttempts}).");
+                Save();
+                return;
+            }
+
+            ReportSaveFailure(failure, UnresolvedSaveKeyReason);
+        }
+
+        internal static void ResetSaveRetry()
+        {
+            SaveRetry.Reset();
+        }
+
+        private static void ReportSaveFailure(SaveRetrySchedule.Outcome outcome, string reason)
+        {
+            if (outcome == SaveRetrySchedule.Outcome.GaveUp
+                && LogGate.Once("Y4NGZUpgrades.Progression.save.gaveUp", LogScope.Session))
+            {
+                Plugin.Log?.LogError(
+                    $"[Progression] Gave up saving progression after {SaveRetrySchedule.MaxAttempts} attempts ({reason}); "
+                    + "progress stays in memory until the next save.");
+                return;
+            }
+
+            if (outcome == SaveRetrySchedule.Outcome.FirstFailure
+                && LogGate.Once("Y4NGZUpgrades.Progression.save.retry", LogScope.Round))
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Progression] Could not save progression ({reason}); retrying every {SaveRetrySchedule.IntervalSeconds:0} s, "
+                    + $"up to {SaveRetrySchedule.MaxAttempts} attempts in all.");
+                return;
+            }
+
+            string next = outcome == SaveRetrySchedule.Outcome.GaveUp
+                ? "gave up"
+                : $"next retry in {SaveRetrySchedule.IntervalSeconds:0} s";
+            LogDebug($"Progression save attempt {SaveRetry.Failures} of {SaveRetrySchedule.MaxAttempts} failed ({reason}); {next}.");
         }
 
         internal static bool SwitchToCurrentSave(bool preserveExistingState = false)
@@ -390,20 +455,6 @@ namespace Y4NGZUpgrades
             return true;
         }
 
-        internal static void ResetCurrentSave()
-        {
-            if (!SaveKey.TryGetCurrentExistingOrSlot(out string key))
-            {
-                _state = new ProgressionState();
-                _currentSaveKey = null;
-                Plugin.Log?.LogInfo("[Progression] Reset skipped; no active save file.");
-                return;
-            }
-
-            DeleteForKeys(new[] { key });
-            Plugin.Log?.LogInfo($"[Progression] Reset progression state for save '{key}'.");
-        }
-
         internal static IReadOnlyCollection<string> GetKnownSaveKeys()
         {
             return States.Keys.ToArray();
@@ -411,6 +462,7 @@ namespace Y4NGZUpgrades
 
         internal static int DeleteForKeys(IEnumerable<string> keys)
         {
+            SaveRetry.Reset();
             var keySet = new HashSet<string>(
                 (keys ?? Enumerable.Empty<string>())
                 .Where(key => !string.IsNullOrWhiteSpace(key)),
@@ -450,6 +502,9 @@ namespace Y4NGZUpgrades
 
         internal static void BeginRound()
         {
+            // Before the enabled check: an entry this peer published last round must never
+            // outlive it, enabled or not.
+            UITheme.RoundEndRankBridge.Clear();
             if (!IsEnabled())
                 return;
 
@@ -462,7 +517,6 @@ namespace Y4NGZUpgrades
             {
                 RoundStartTime = Time.time,
                 MoonRisk = GetCurrentMoonRisk(),
-                MoonMultiplier = GetMoonMultiplier(GetCurrentMoonRisk()),
                 StartRankIndex = saveResolved
                     ? RankCatalog.GetRankIndex(CurrentRankXp)
                     : RoundTracker.UnpinnedRank
@@ -476,7 +530,64 @@ namespace Y4NGZUpgrades
             ClearLastRoundReportLines();
             SnapshotPreexistingShipScrap();
             SnapshotPreexistingShipBodies();
-            LogDebug($"Round {_latch.Sequence} started. risk={_round.MoonRisk} multiplier={_round.MoonMultiplier:0.##} banked={_round.Delivery.PreexistingInsideCount}");
+            LogDebug($"Round {_latch.Sequence} started. risk={_round.MoonRisk} banked={_round.Delivery.PreexistingInsideCount}");
+        }
+
+        /// <summary>
+        /// A peer that joins after landing never sees RoundStarted, so its round opens here, from
+        /// the local player tick, once the ship has landed and the save key resolves, and never
+        /// while the peer disconnects. Cheap checks run first; the save key read touches the save
+        /// file. A finalized round cannot reopen on its own landing: finalize runs only after
+        /// <c>ShipLeave</c> cleared <c>shipHasLanded</c>. A joiner who is already dead spectates,
+        /// so its round records the death at once and pays no survival time or extraction bonus.
+        /// </summary>
+        internal static void TryBeginLateJoinRound(PlayerControllerB localPlayer)
+        {
+            if (!IsEnabled() || _latch.Active || localPlayer == null)
+                return;
+
+            StartOfRound round = StartOfRound.Instance;
+            bool sessionLive = IsNetworkSessionLive();
+            if (!sessionLive
+                || round == null
+                || round.currentLevel == null
+                || !round.shipHasLanded
+                || round.inShipPhase
+                || round.shipIsLeaving)
+            {
+                return;
+            }
+
+            if (!_latch.ShouldBeginLateJoin(
+                    sessionLive,
+                    SaveKey.TryGetCurrent(out _),
+                    round.shipHasLanded,
+                    round.inShipPhase,
+                    round.shipIsLeaving))
+            {
+                return;
+            }
+
+            BeginRound();
+            LogDebug($"Round {_latch.Sequence} started late: this peer joined after the ship landed.");
+            if (localPlayer.isPlayerDead)
+                MarkLocalPlayerDeath();
+        }
+
+        /// <summary>
+        /// True while this peer is in a network session that is not shutting down. Vanilla
+        /// <c>GameNetworkManager.Disconnect</c> keeps the local player and <c>shipHasLanded</c> for
+        /// the frames it waits on the shutdown.
+        /// </summary>
+        private static bool IsNetworkSessionLive()
+        {
+            GameNetworkManager game = GameNetworkManager.Instance;
+            NetworkManager network = NetworkManager.Singleton;
+            return game != null
+                   && !game.isDisconnecting
+                   && network != null
+                   && network.IsListening
+                   && !network.ShutdownInProgress;
         }
 
         /// <summary>
@@ -493,13 +604,14 @@ namespace Y4NGZUpgrades
             _round = new RoundTracker();
             LastRoundBreakdown = null;
             ClearLastRoundReportLines();
+            UITheme.RoundEndRankBridge.Clear();
         }
 
         /// <summary>
         /// Records every scrap object that is already banked in the ship when the round starts.
-        /// Those objects can never pay delivery XP again, which is what stops re-touching banked
-        /// scrap (or dumping it outside and re-collecting it) from paying the 25% delivery rate
-        /// once per round forever.
+        /// Those objects can never pay delivery XP or found XP again, which is what stops
+        /// re-touching banked scrap (or dumping it outside and re-collecting it) from paying the
+        /// 25% delivery rate or the discovery rate once per round forever.
         /// </summary>
         private static void SnapshotPreexistingShipScrap()
         {
@@ -525,7 +637,7 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Records every corpse already aboard when the round starts (#219), into the SAME
+        /// Records every corpse already aboard when the round starts, into the SAME
         /// ledger snapshot the scrap sweep uses. Without it a body stored across rounds would
         /// pay its retriever again every single round, because it sits in the ship at every
         /// round end.
@@ -614,7 +726,7 @@ namespace Y4NGZUpgrades
         ///
         /// Deliberately not filtered to scrap: the ledger is object-kind agnostic, so a corpse
         /// crossing the boundary records a handler under its own network key exactly the way
-        /// scrap does (#219). The two finalize passes — delivered scrap and retrieved bodies —
+        /// scrap does. The two finalize passes — delivered scrap and retrieved bodies —
         /// then read their own kind of object out of the one ledger, and each object is keyed
         /// exactly once.
         /// </summary>
@@ -716,9 +828,12 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Pays a successful local LethalCCTV signal-splice once per distinct mainframe object.
-        /// The patched success path is local-player UI, so no actor guess or crew-wide fan-out is
-        /// needed; the object key only prevents replay/reopen duplication.
+        /// Pays the local player for a LethalCCTV mainframe hack once per distinct mainframe
+        /// object. On LethalCCTV 1.3.2 the hacking overlay's success callback calls this on the
+        /// hacker's machine. On a LethalCCTV without the overlay the host completes the hack: it
+        /// calls this in place when the host hacked, and a client's call comes from the host credit
+        /// message. Either way the caller is the hacker's own machine, and the object key only
+        /// prevents replay or reopen duplication.
         /// </summary>
         internal static void RecordMainframeHacked(Component target)
         {
@@ -733,7 +848,7 @@ namespace Y4NGZUpgrades
             if (xp <= 0)
                 return;
 
-            _round.MainframeHackXp = AddClamped(_round.MainframeHackXp, xp);
+            _round.MainframeHackXp = TokenGrantLedger.AddClamped(_round.MainframeHackXp, xp);
             _round.AddReportSource(
                 "mainframe.hacked",
                 ProgressionReportSourceKind.MainframeHack,
@@ -744,10 +859,11 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Pays the LOCAL player for restoring Ship Systems power at the battery socket (#459).
+        /// Pays the LOCAL player for restoring Ship Systems power at the battery socket.
         /// The host already decided the restore counts - power was down, and the restorer did not
-        /// break the battery - and delivered it here, on the actor's own machine. This side owns
-        /// the actor's config: the enable switch, the two amounts and the per-round cap.
+        /// break the battery - and delivered it here, on the actor's own machine. That machine
+        /// applies the enable switch, the two amounts and the per-round cap, with the values in
+        /// use (the host's in a lobby).
         /// <paramref name="eventKey"/> is the host's per-restore identity, so a replayed delivery
         /// cannot pay or burn a capped slot twice.
         /// </summary>
@@ -772,7 +888,7 @@ namespace Y4NGZUpgrades
 
             _round.ShipBatteryRestoreKeys.Add(eventKey);
             _round.ShipBatteryRestoresPaid++;
-            _round.ShipBatteryXp = AddClamped(_round.ShipBatteryXp, xp);
+            _round.ShipBatteryXp = TokenGrantLedger.AddClamped(_round.ShipBatteryXp, xp);
             _round.AddReportSource(
                 usedApparatus ? "ship.apparatus.docked" : "ship.battery.replaced",
                 usedApparatus ? ProgressionReportSourceKind.ShipApparatusDocked : ProgressionReportSourceKind.ShipBatteryReplaced,
@@ -788,7 +904,7 @@ namespace Y4NGZUpgrades
         /// so first-lift here means "first lift this peer saw", not a crew-wide first lift.
         /// That is an accepted limitation for discovery — each player is paid for what they
         /// personally found, and the payout is local anyway. Delivery attribution must NOT be
-        /// built on this hook; it lives on the SetItemInElevator stream instead (#215).
+        /// built on this hook; it lives on the SetItemInElevator stream instead.
         /// </summary>
         internal static void RecordScrapPickup(GrabbableObject item)
         {
@@ -797,9 +913,8 @@ namespace Y4NGZUpgrades
 
             PlayerControllerB holder = item.playerHeldBy;
             ulong key = GetNetworkKey(item);
-            if (holder == null || _round.FirstScrapDiscovererByKey.ContainsKey(key))
+            if (holder == null || !_round.Delivery.TryClaimFoundXp(key))
                 return;
-            _round.FirstScrapDiscovererByKey[key] = holder.actualClientId;
 
             PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController
                 ?? StartOfRound.Instance?.localPlayerController;
@@ -811,7 +926,7 @@ namespace Y4NGZUpgrades
                 return;
 
             _round.ScrapPickupXp += xp;
-            // #456: one discovery line per round, carrying the haul's credits. The report amount
+            // One discovery line per round, carrying the haul's credits. The report amount
             // is the sum of the same per-item awards the XP bar was paid, so the two reconcile.
             _round.AddReportSource(
                 "scrap.discovered",
@@ -833,7 +948,7 @@ namespace Y4NGZUpgrades
             if (local == null || playerWhoHit != local)
                 return;
 
-            _round.LastEnemyHitByLocalPlayer[GetNetworkKey(enemy)] = Time.time;
+            _round.Kills.RecordLocalHit(GetNetworkKey(enemy), Time.time);
         }
 
         internal static void RecordEnemyKilled(EnemyAI enemy)
@@ -841,22 +956,15 @@ namespace Y4NGZUpgrades
             if (!IsEnabled() || Plugin.ProgressionConfig.MonsterKillEnabled.Value == false || !_latch.Active || enemy == null)
                 return;
 
-            ulong key = GetNetworkKey(enemy);
-            if (!_round.KilledEnemies.Add(key))
+            if (!_round.Kills.TryClaimKill(GetNetworkKey(enemy), Time.time, Plugin.ProgressionConfig.KillAttributionWindowSeconds.Value))
                 return;
-
-            if (!_round.LastEnemyHitByLocalPlayer.TryGetValue(key, out float lastHitTime)
-                || Time.time - lastHitTime > Mathf.Max(1f, Plugin.ProgressionConfig.KillAttributionWindowSeconds.Value))
-            {
-                return;
-            }
 
             int xp = GetEnemyKillXp(enemy);
             if (xp <= 0)
                 return;
 
             _round.MonsterKillXp += xp;
-            // #456: one kill line per round. The enemy name survives while the round killed one
+            // One kill line per round. The enemy name survives while the round killed one
             // type; a second type collapses the subject so the line reads "Killed 3 monsters".
             _round.AddReportSource(
                 "monster.killed",
@@ -878,7 +986,7 @@ namespace Y4NGZUpgrades
         /// completion award of the rank they actually did the contract in, whatever order the
         /// buckets happen to settle in.
         ///
-        /// #457: it is also PARTICIPATION-gated. Company fans the outcome out to the whole crew,
+        /// It is also PARTICIPATION-gated. Company fans the outcome out to the whole crew,
         /// so without this a player who stayed in the ship all round - or joined late - collected
         /// the same completion award as the crew that ran the contract. Taking part means
         /// entering the facility or earning contract act XP; both are recorded during the round,
@@ -909,7 +1017,7 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// The price of one contract ACT (#457). A kind the rebalance does not scale - the small
+        /// The price of one contract ACT. A kind the rebalance does not scale - the small
         /// repeatable credits, and anything a newer Company publishes - is paid its flat award
         /// unchanged.
         ///
@@ -930,7 +1038,7 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// The Payload piloting ceiling for this round (#457): piloting pays per second, so the
+        /// The Payload piloting ceiling for this round: piloting pays per second, so the
         /// rank band raises the CAP rather than the rate.
         /// </summary>
         internal static int GetPayloadPilotMaxXp()
@@ -977,7 +1085,7 @@ namespace Y4NGZUpgrades
 
         /// <summary>
         /// Records one contract award. Returns true when the award actually landed, which is what
-        /// lets a count-capped caller advance its bucket only on a real payment (#194).
+        /// lets a count-capped caller advance its bucket only on a real payment.
         /// </summary>
         internal static bool AddContractXp(string key, string label, int amount, bool oncePerRound)
         {
@@ -987,7 +1095,7 @@ namespace Y4NGZUpgrades
         /// <summary>
         /// <paramref name="eventKind"/> is the published <c>ContractProgressionEventKind</c> member
         /// name, retained per kind so the performance report can decorate the line Company already
-        /// writes for that objective with this award's share of the bucket (#220). The scalar
+        /// writes for that objective with this award's share of the bucket. The scalar
         /// <see cref="RoundTracker.ContractXp"/> stays the payout authority; the per-kind sums are
         /// a reporting view of the same numbers and never feed the award.
         ///
@@ -996,10 +1104,10 @@ namespace Y4NGZUpgrades
         /// is never reported, but it must stay in the reconciliation input or its share of the
         /// scaled total would be spread over the lines that ARE reported and overstate them.
         ///
-        /// #1201: <paramref name="crewWide"/> is Company's per-occurrence <c>CrewWide</c> flag - a
-        /// crew award every player in the round received. It only moves the award into a separate
-        /// reporting bucket, so the report can hide it; payout, source gating and the #457
-        /// participation gate still read the plain kind.
+        /// <paramref name="crewWide"/> is Company's per-occurrence <c>CrewWide</c> flag - a crew
+        /// award every player in the round received. It moves the award into a separate reporting
+        /// bucket, so the report can hide it, and it never counts as taking part; payout and
+        /// source gating still read the plain kind.
         /// </summary>
         internal static bool AddContractXp(string key, string label, int amount, bool oncePerRound, string eventKind, bool crewWide)
         {
@@ -1015,18 +1123,19 @@ namespace Y4NGZUpgrades
 
             _round.ContractXp += amount;
             _round.AddContractXpForKind(ProgressionReportLineKeys.ContractBucket(eventKind, crewWide), amount);
-            // #457: the completion gate asks whether this player took part. Only a NAMED act kind
-            // answers that: the outcome awards are the thing being gated, and the unnamed public
-            // API bucket names no event and could have been granted to a ship-sitter.
-            if (ContractActCatalog.CountsAsParticipation(eventKind))
+            // The completion gate asks whether this player took part. Only a named, personal act
+            // answers that: the outcome awards are the thing being gated, a crew-wide award
+            // reached every player, and the unnamed public API bucket names no event and could
+            // have been granted to a ship-sitter.
+            if (ContractActCatalog.CountsAsParticipation(eventKind, crewWide))
                 _round.ContractActXp += amount;
             LogDebug($"Contract XP '{label ?? resolvedKey}' +{amount}.");
             return true;
         }
 
         /// <summary>
-        /// A repeatable contract award that is capped by OCCURRENCE COUNT within the round
-        /// (#194). The publisher gives every occurrence its own event id, so the id dedupe alone
+        /// A repeatable contract award that is capped by OCCURRENCE COUNT within the round.
+        /// The publisher gives every occurrence its own event id, so the id dedupe alone
         /// would pay an unbounded number of times for a re-armable objective; the counter here is
         /// what bounds it.
         ///
@@ -1034,12 +1143,6 @@ namespace Y4NGZUpgrades
         /// client replay channel overlapping the live mirror) cannot burn a slot, and a cap that
         /// rejects an occurrence does not consume one either.
         /// </summary>
-        internal static void AddCappedContractXp(string key, string label, int xpPerCredit, string capBucket, int maxPerRound)
-        {
-            AddCappedContractXp(key, label, xpPerCredit, capBucket, maxPerRound, eventKind: null, crewWide: false);
-        }
-
-        /// <inheritdoc cref="AddCappedContractXp(string,string,int,string,int)"/>
         internal static void AddCappedContractXp(
             string key,
             string label,
@@ -1072,6 +1175,45 @@ namespace Y4NGZUpgrades
             LogDebug($"Contract XP '{label ?? resolvedKey}' is {paid + 1}/{maxPerRound} in '{bucket}'.");
         }
 
+        /// <summary>
+        /// Whether this peer pays contract reward XP now: progression enabled and
+        /// <c>Contract Work</c> on. The kind has no switch of its own, so the master decides; a
+        /// client reads the host's table once it has arrived.
+        /// </summary>
+        internal static bool CanAwardContractRewardXp()
+        {
+            return IsEnabled()
+                   && Plugin.ProgressionConfig?.IsContractSourceEnabled(ContractRewardXpPolicy.Kind) == true;
+        }
+
+        /// <summary>
+        /// Pays the LOCAL player one contract reward XP award, once per <paramref name="key"/>
+        /// (<see cref="ContractRewardXpPolicy.AwardKey"/>, the same for every player's copy). The
+        /// amount is flat and kept apart from the contract bucket: it is never risk-scaled, never
+        /// counts as taking part and never feeds a Company line. Its report source is recorded
+        /// now, under the hidden crew key. Returns true when the award landed.
+        /// </summary>
+        internal static bool AddContractRewardXp(string key, int amount)
+        {
+            if (!CanAwardContractRewardXp()
+                || !_latch.Active
+                || amount <= 0
+                || string.IsNullOrWhiteSpace(key)
+                || !_round.ContractXpKeys.Add(key))
+                return false;
+
+            _round.ContractRewardXp = TokenGrantLedger.AddClamped(_round.ContractRewardXp, amount);
+            _round.AddReportSource(
+                ProgressionReportLineKeys.ContractSourceKey(
+                    ProgressionReportLineKeys.ContractBucket(ContractRewardXpPolicy.Kind, crewWide: true)),
+                ProgressionReportSourceKind.Contract,
+                "Contract reward",
+                count: 1,
+                amount: amount);
+            LogDebug($"Contract reward XP '{key}' +{amount}.");
+            return true;
+        }
+
         internal static RoundXpBreakdown FinalizeRound(int scrapCollected)
         {
             // Idempotent by design: whichever end-of-round trigger fires first (the
@@ -1083,6 +1225,9 @@ namespace Y4NGZUpgrades
             if (!IsEnabled())
             {
                 LastRoundBreakdown = BuildEmptyBreakdown();
+                // Not latched: a repeat call re-publishes the same zero-gain entry, which is
+                // harmless because Core's store is last-write.
+                PublishRoundEndRank(LastRoundBreakdown);
                 // The body sweep never ran on this path, so anything still stored belongs to an
                 // earlier round and must not survive into this round's report.
                 ClearLastRoundReportLines();
@@ -1096,9 +1241,9 @@ namespace Y4NGZUpgrades
             if (recoveredMissedStart)
             {
                 // The round-start event never reached this peer. Everything recorded during
-                // the round was dropped, so this payout is survival-only and wrong. Before
-                // #214 this was the client's permanent state; if it ever fires again it is a
-                // regression in the RoundLifecycle hooks, not a recoverable condition.
+                // the round was dropped, so this payout is survival-only and wrong. If this fires,
+                // the RoundLifecycle hooks failed to deliver the round start; it is not a
+                // recoverable condition.
                 Plugin.Log?.LogWarning(
                     "[Progression] FinalizeRound ran without a round start "
                     + $"(sequence={_latch.Sequence}, moon={GetCurrentMoonRisk()}, scrapCollected={scrapCollected}, "
@@ -1107,7 +1252,6 @@ namespace Y4NGZUpgrades
                     + "the RoundLifecycle.RoundStarted hook did not fire for this peer.");
                 _round.RoundStartTime = Time.time;
                 _round.MoonRisk = GetCurrentMoonRisk();
-                _round.MoonMultiplier = GetMoonMultiplier(_round.MoonRisk);
                 // Same rule as BeginRound: pin the rank the player holds before this payout is
                 // applied. SwitchToCurrentSave already ran above, and _state.RankXp is still the
                 // pre-round value here, so both paths pin the same thing.
@@ -1129,10 +1273,13 @@ namespace Y4NGZUpgrades
                 _round.MainframeHackXp,
                 _round.ClutchXp,
                 _round.ShipBatteryXp,
+                _round.ContractRewardXp,
                 _round.ContractXp,
                 _round.BodyRetrievalXp);
-            int contractAwarded = ProgressionEconomyMath.ScaleContractXp(_round.ContractXp, _round.MoonMultiplier);
-            int bodyAwarded = ProgressionEconomyMath.ScaleRiskXp(_round.BodyRetrievalXp, _round.MoonMultiplier);
+            // The tier was pinned when the round began; its multiplier is read from the values in use.
+            float moonMultiplier = GetMoonMultiplier(_round.MoonRisk);
+            int contractAwarded = ProgressionEconomyMath.ScaleContractXp(_round.ContractXp, moonMultiplier);
+            int bodyAwarded = ProgressionEconomyMath.ScaleRiskXp(_round.BodyRetrievalXp, moonMultiplier);
             int awarded = ProgressionEconomyMath.ComputeRoundAwardedXp(
                 _round.ScrapPickupXp,
                 _round.ScrapDeliveredXp,
@@ -1143,7 +1290,8 @@ namespace Y4NGZUpgrades
                 _round.ShipBatteryXp,
                 _round.ContractXp,
                 _round.BodyRetrievalXp,
-                _round.MoonMultiplier);
+                moonMultiplier,
+                _round.ContractRewardXp);
             int newXp = RankCatalog.ClampXp(oldXp + awarded);
             int newRank = RankCatalog.GetRankIndex(newXp);
             int ranksGained = Mathf.Max(0, newRank - oldRank);
@@ -1165,11 +1313,12 @@ namespace Y4NGZUpgrades
                 MainframeHackXp = _round.MainframeHackXp,
                 ClutchXp = _round.ClutchXp,
                 ShipBatteryXp = _round.ShipBatteryXp,
+                ContractRewardXp = _round.ContractRewardXp,
                 ContractXp = _round.ContractXp,
                 ContractXpAwarded = contractAwarded,
                 BodyRetrievalXp = _round.BodyRetrievalXp,
                 BodyRetrievalXpAwarded = bodyAwarded,
-                MoonMultiplier = _round.MoonMultiplier,
+                MoonMultiplier = moonMultiplier,
                 MoonRisk = _round.MoonRisk,
                 RawTotal = raw,
                 AwardedTotal = awarded,
@@ -1179,7 +1328,7 @@ namespace Y4NGZUpgrades
                 CurrencyGranted = currencyGranted
             };
 
-            // #392: each contract act's share of the scaled bucket goes to the report line
+            // Each contract act's share of the scaled bucket goes to the report line
             // Company already writes for that act; only what maps to no Company line stays on
             // this plugin's contract note. Recorded from inside the payout, which the latch
             // admits once per round, so Company's summing sink is never double-fed - and this
@@ -1192,27 +1341,60 @@ namespace Y4NGZUpgrades
             int contractDecoratedByCompany = CompanyReportXpBridge.Record(
                 ProgressionPerformanceReportUi.GetLocalPlayerIndex(),
                 companyLines,
-                out int crewWideHandedToCompany);
+                out _);
             if (contractDecoratedByCompany > 0)
                 LogDebug($"Handed {contractDecoratedByCompany} of {contractAwarded} contract XP to Company's report lines ({companyLines.Count} line(s)).");
             AddFinalizedReportSources(bodyAwarded, Mathf.Max(0, contractAwarded - contractDecoratedByCompany));
             LastRoundReportSources = _round.BuildReportSources();
-            LastRoundHiddenXp = crewWideHandedToCompany + ProgressionReportNotePlan.SumCrewWide(LastRoundReportSources);
-            LastRoundReportSequence = LastRoundBreakdown.RoundSequence;
+            // Debug-only budget check. Both report writers (standalone and Company) word
+            // their notes from these sources, so one check covers both.
+            if (Plugin.ProgressionConfig?.DebugLogging?.Value == true)
+            {
+                string overBudget = XpSourceLabel.FirstOverBudget(
+                    ProgressionReportNotePlan.DescribeSources(LastRoundReportSources));
+                if (overBudget != null)
+                    Plugin.Log?.LogWarning($"[Progression] XP label '{overBudget}' is {overBudget.Length} characters; the report budget is {XpSourceLabel.MaxChars} (#1614).");
+            }
             int localReportSlot = ProgressionPerformanceReportUi.GetLocalPlayerIndex();
-            CompanyReportXpBridge.RecordSources(localReportSlot,
-                LastRoundReportSources, awarded, LastRoundReportSequence);
-            // #458: the same presentation to the crew, so every report shows this player's own
-            // lines on this player's row. Presentation only; nothing here changes the payout.
+            CompanyReportXpBridge.RecordSources(localReportSlot, LastRoundReportSources, awarded);
+            // The same presentation to the crew, so every report shows this player's own
+            // lines on this player's row. Presentation only; nothing here changes the payout. The
+            // line amounts go along only when Company took them here: otherwise the sources above
+            // already carry that contract XP (contract.other), and a Company receiver would record
+            // it twice, once per seam.
+            IReadOnlyList<KeyValuePair<string, int>> sharedLines = contractDecoratedByCompany > 0
+                ? companyLines
+                : Array.Empty<KeyValuePair<string, int>>();
             Patches.ProgressionReportShareNetwork.PublishLocal(localReportSlot, awarded,
-                LastRoundReportSources, LastRoundReportSequence, companyLines);
+                LastRoundReportSources, sharedLines);
 
             _latch.CompleteFinalize();
             Save();
+            PublishRoundEndRank(LastRoundBreakdown);
             SyncVanillaRank();
             ProgressionRankSync.PublishLocalRank();
             LogDebug($"Round {_latch.Sequence} finalized raw={raw} awarded={awarded} old={oldXp} new={newXp} ranks={ranksGained} currency={currencyGranted}.");
             return LastRoundBreakdown;
+        }
+
+        /// <summary>
+        /// Publishes this peer's own round to Y4NGZCore's round-end card; Core clears it at
+        /// ShipLeave. Presentation only and client-local; the bridge never throws.
+        /// </summary>
+        private static void PublishRoundEndRank(RoundXpBreakdown log)
+        {
+            if (log == null)
+                return;
+
+            UITheme.RoundEndRankBridge.Publish(UITheme.RoundEndRankBridge.Describe(
+                log.AwardedTotal,
+                log.NewXp,
+                log.NewRankIndex,
+                log.RanksGained,
+                RankCatalog.GetVanillaRankIndex(log.NewXp),
+                RankCatalog.Count,
+                index => RankCatalog.GetRankByIndex(index).Name,
+                index => RankCatalog.GetRankByIndex(index).EndXp));
         }
 
         internal static void SyncVanillaRank()
@@ -1237,40 +1419,11 @@ namespace Y4NGZUpgrades
         /// <summary>
         /// Drops the report view alongside the breakdown it describes. Any path that replaces or
         /// abandons the breakdown must invalidate these too, or a report could reuse the previous
-        /// round's sources. The sequence is reset to zero as the freshness stamp.
+        /// round's sources.
         /// </summary>
         private static void ClearLastRoundReportLines()
         {
             LastRoundReportSources = Array.Empty<ProgressionReportSource>();
-            LastRoundHiddenXp = 0;
-            LastRoundReportSequence = 0;
-        }
-
-        internal static bool TryGetLastRoundReportSources(
-            out IReadOnlyList<ProgressionReportSource> sources)
-        {
-            sources = Array.Empty<ProgressionReportSource>();
-            RoundXpBreakdown breakdown = LastRoundBreakdown;
-            if (breakdown == null
-                || LastRoundReportSequence <= 0
-                || breakdown.RoundSequence != LastRoundReportSequence
-                || LastRoundReportSources == null
-                || LastRoundReportSources.Count == 0)
-            {
-                return false;
-            }
-
-            sources = LastRoundReportSources;
-            return true;
-        }
-
-        internal static string BuildPerformanceReportLine()
-        {
-            RoundXpBreakdown log = LastRoundBreakdown;
-            if (log == null)
-                return string.Empty;
-
-            return $"XP +{log.AwardedTotal}  FOUND +{log.ScrapPickupXp} | SCRAP +{log.ScrapDeliveredXp} | KILLS +{log.MonsterKillXp} | SURV +{log.SurvivalXp} | HACK +{log.MainframeHackXp} | CLUTCH +{log.ClutchXp} | BATTERY +{log.ShipBatteryXp} | BODIES +{log.BodyRetrievalXpAwarded} ({log.BodyRetrievalXp} x{log.MoonMultiplier:0.##}) | CONTRACT +{log.ContractXpAwarded} ({log.ContractXp} x{log.MoonMultiplier:0.##})";
         }
 
         private static RoundXpBreakdown BuildEmptyBreakdown()
@@ -1289,8 +1442,8 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// <paramref name="contractUnreported"/> is the contract XP no Company line carries
-        /// (#392): the crew-wide outcome award and API awards, or the whole bucket when Company
+        /// <paramref name="contractUnreported"/> is the contract XP no Company line carries:
+        /// the crew-wide outcome award and API awards, or the whole bucket when Company
         /// is not loaded. Zero writes no contract note at all.
         /// </summary>
         private static void AddFinalizedReportSources(int bodyAwarded, int contractUnreported)
@@ -1311,13 +1464,10 @@ namespace Y4NGZUpgrades
 
             if (bodyAwarded > 0 && _round.RetrievedBodyCount > 0)
             {
-                string owner = _round.RetrievedBodyCount == 1 && _round.RetrievedBodyNames.Count == 1
-                    ? _round.RetrievedBodyNames[0]
-                    : string.Empty;
                 _round.AddReportSource(
                     "body.retrieved",
                     ProgressionReportSourceKind.BodyRetrieval,
-                    owner,
+                    string.Empty,
                     _round.RetrievedBodyCount,
                     bodyAwarded);
             }
@@ -1346,7 +1496,7 @@ namespace Y4NGZUpgrades
                     if (ProgressionReportLineKeys.MapEventKindToLineKey(kind) != null) continue;
                     int amount = Math.Min(scaled[i], remaining);
                     if (amount <= 0) continue;
-                    // #1201: a crew-award outcome goes out as crew.contract.<kind>, which the
+                    // A crew-award outcome goes out as crew.contract.<kind>, which the
                     // report keeps out of its lines and its remainder.
                     _round.AddReportSource(ProgressionReportLineKeys.ContractSourceKey(kind), ProgressionReportSourceKind.Contract,
                         ProgressionReportLineKeys.OutcomeLabel(kind), 1, amount);
@@ -1354,7 +1504,7 @@ namespace Y4NGZUpgrades
                 }
                 if (remaining > 0)
                     _round.AddReportSource("contract.other", ProgressionReportSourceKind.Contract,
-                        "Other contract work", 1, remaining);
+                        "Extra contract work", 1, remaining);
             }
         }
 
@@ -1364,6 +1514,14 @@ namespace Y4NGZUpgrades
             bool extractionEnabled = Plugin.ProgressionConfig.SurvivalExtractBonusEnabled.Value;
             if (!timeEnabled && !extractionEnabled)
                 return 0;
+
+            StartOfRound startOfRound = StartOfRound.Instance;
+            SelectableLevel level = startOfRound != null ? startOfRound.currentLevel : null;
+            if (!ProgressionEconomyMath.PaysSurvivalXp(level != null, level != null && level.spawnEnemiesAndScrap))
+            {
+                LogDebug("No survival XP: this level spawns no enemies or scrap.");
+                return 0;
+            }
 
             PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController
                 ?? StartOfRound.Instance?.localPlayerController;
@@ -1467,15 +1625,15 @@ namespace Y4NGZUpgrades
                     continue;
                 }
 
-                attributedValue = AddClamped(attributedValue, Mathf.Max(0, item.scrapValue));
-                deliveredCount = AddClamped(deliveredCount, 1);
+                attributedValue = TokenGrantLedger.AddClamped(attributedValue, Mathf.Max(0, item.scrapValue));
+                deliveredCount = TokenGrantLedger.AddClamped(deliveredCount, 1);
             }
 
             int xp = Mathf.CeilToInt(
                 attributedValue * Mathf.Max(0f, Plugin.ProgressionConfig.ScrapDeliveredXpPerValue.Value));
             xp = Mathf.Max(0, xp);
 
-            // #456: one delivery line per round, stating the haul's credits. The XP is rounded
+            // One delivery line per round, stating the haul's credits. The XP is rounded
             // once over the whole attributed value, so the line carries exactly what was paid
             // and no per-item division can drift away from the bar.
             if (xp > 0 && deliveredCount > 0)
@@ -1494,7 +1652,7 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Base XP for teammates' corpses the local player carried aboard (#219), before the moon
+        /// Base XP for teammates' corpses the local player carried aboard, before the moon
         /// risk multiplier.
         ///
         /// WHEN THIS RUNS. Finalization reaches this from two triggers, and both are late enough:
@@ -1568,13 +1726,10 @@ namespace Y4NGZUpgrades
                     continue;
 
                 retrieved++;
-                // Count and name captured here rather than re-derived later so the report note
-                // can only ever describe bodies this pass actually paid for (#220). The count is
-                // kept separately because an unresolvable username still paid.
+                // Counted here rather than re-derived later so the report note can only ever
+                // describe bodies this pass actually paid for. The note never names the
+                // owner, so no username is resolved.
                 _round.RetrievedBodyCount++;
-                string ownerName = ResolveBodyOwnerName(body, ownerClientId);
-                if (!string.IsNullOrWhiteSpace(ownerName))
-                    _round.RetrievedBodyNames.Add(ownerName);
                 LogDebug($"Body retrieval credited for corpse key {key} (body id {body.bodyID}).");
             }
 
@@ -1617,48 +1772,9 @@ namespace Y4NGZUpgrades
             return true;
         }
 
-        /// <summary>
-        /// Display name for a paid corpse's owner, for the report note ("Recovered Aldo's body").
-        /// The owner id is already resolved by the payout — an unresolved owner never pays — so
-        /// this only turns it into a username, preferring the ragdoll's own back-reference.
-        /// Returns empty when no readable name exists, and the caller then omits the name rather
-        /// than printing a slot number.
-        /// </summary>
-        private static string ResolveBodyOwnerName(RagdollGrabbableObject body, ulong ownerClientId)
-        {
-            PlayerControllerB owner = body?.ragdoll != null ? body.ragdoll.playerScript : null;
-            if (owner == null)
-            {
-                PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-                if (players != null)
-                {
-                    for (int i = 0; i < players.Length; i++)
-                    {
-                        if (players[i] != null && players[i].actualClientId == ownerClientId)
-                        {
-                            owner = players[i];
-                            break;
-                        }
-                    }
-                }
-            }
-
-            string name = owner != null ? owner.playerUsername : null;
-            return string.IsNullOrWhiteSpace(name) ? string.Empty : name.Trim();
-        }
-
         private static int GetEnemyKillXp(EnemyAI enemy)
         {
-            int power = 1;
-            try
-            {
-                if (enemy.enemyType != null)
-                    power = Mathf.Max(1, Mathf.RoundToInt(enemy.enemyType.PowerLevel));
-            }
-            catch
-            {
-                power = 1;
-            }
+            int power = enemy.enemyType != null ? Mathf.Max(1, Mathf.RoundToInt(enemy.enemyType.PowerLevel)) : 1;
 
             int xp = power * Mathf.Max(1, Plugin.ProgressionConfig.MonsterKillXpPerPower.Value);
             return Mathf.Clamp(
@@ -1677,19 +1793,14 @@ namespace Y4NGZUpgrades
 
         private static float GetMoonMultiplier(string risk)
         {
-            if (string.IsNullOrWhiteSpace(risk))
-                return 1f;
-
-            risk = risk.Trim().ToUpperInvariant();
-            if (risk.StartsWith("S", StringComparison.Ordinal))
-                return Mathf.Max(0f, Plugin.ProgressionConfig.RiskMultiplierS.Value);
-            if (risk.StartsWith("A", StringComparison.Ordinal))
-                return Mathf.Max(0f, Plugin.ProgressionConfig.RiskMultiplierA.Value);
-            if (risk.StartsWith("B", StringComparison.Ordinal))
-                return Mathf.Max(0f, Plugin.ProgressionConfig.RiskMultiplierB.Value);
-            if (risk.StartsWith("D", StringComparison.Ordinal))
-                return Mathf.Max(0f, Plugin.ProgressionConfig.RiskMultiplierD.Value);
-            return Mathf.Max(0f, Plugin.ProgressionConfig.RiskMultiplierC.Value);
+            Config.ProgressionSettings config = Plugin.ProgressionConfig;
+            return ProgressionEconomyMath.RiskMultiplier(
+                ProgressionEconomyMath.ResolveRiskTier(risk),
+                config.RiskMultiplierD.Value,
+                config.RiskMultiplierC.Value,
+                config.RiskMultiplierB.Value,
+                config.RiskMultiplierA.Value,
+                config.RiskMultiplierS.Value);
         }
 
         private static bool IsEnabled()
@@ -1724,7 +1835,7 @@ namespace Y4NGZUpgrades
                 .Select(id => Convert.ToBase64String(Encoding.UTF8.GetBytes(id))));
         }
 
-        private static IEnumerable<string> DecodeExternalGrantIds(string encoded)
+        private static IEnumerable<string> DecodeExternalGrantIds(string encoded, Action onUndecodable)
         {
             if (string.IsNullOrWhiteSpace(encoded))
                 yield break;
@@ -1737,8 +1848,9 @@ namespace Y4NGZUpgrades
                 {
                     value = Encoding.UTF8.GetString(Convert.FromBase64String(values[i]));
                 }
-                catch
+                catch (FormatException)
                 {
+                    onUndecodable();
                     continue;
                 }
 
@@ -1804,12 +1916,6 @@ namespace Y4NGZUpgrades
             return null;
         }
 
-        private static int AddClamped(int left, int right)
-        {
-            long total = (long)Math.Max(0, left) + Math.Max(0, right);
-            return total >= int.MaxValue ? int.MaxValue : (int)total;
-        }
-
         private static int SumPositive(params int[] values)
         {
             long total = 0;
@@ -1843,7 +1949,7 @@ namespace Y4NGZUpgrades
             return enemy?.enemyType?.enemyName ?? enemy?.gameObject?.name ?? "enemy";
         }
 
-        private static void LogDebug(string message)
+        internal static void LogDebug(string message)
         {
             if (Plugin.ProgressionConfig?.DebugLogging?.Value == true)
                 Plugin.Log?.LogInfo("[Progression] " + message);
@@ -1884,40 +1990,39 @@ namespace Y4NGZUpgrades
             internal int SurvivalMinutesForReport = 1;
             internal int MainframeHackXp;
             internal int ClutchXp;
-            /// <summary>Ship Systems battery restores paid to the local player (#459).</summary>
+            /// <summary>Ship Systems battery restores paid to the local player.</summary>
             internal int ShipBatteryXp;
             internal int ShipBatteryRestoresPaid;
             internal readonly HashSet<string> ShipBatteryRestoreKeys = new HashSet<string>(StringComparer.Ordinal);
+            /// <summary>Contracted's contract reward XP paid to the local player; flat.</summary>
+            internal int ContractRewardXp;
             internal int ContractXp;
             /// <summary>
             /// The part of <see cref="ContractXp"/> earned by ACTS rather than by a contract
-            /// outcome; the participation half of the #457 completion gate.
+            /// outcome; the participation half of the contract completion gate.
             /// </summary>
             internal int ContractActXp;
-            /// <summary>Base body-retrieval XP, computed at finalize (#219).</summary>
+            /// <summary>Base body-retrieval XP, computed at finalize.</summary>
             internal int BodyRetrievalXp;
             internal string MoonRisk = "C";
-            internal float MoonMultiplier = 1f;
             /// <summary>The pin never took: no save key resolved when the round began.</summary>
             internal const int UnpinnedRank = -1;
             /// <summary>Rank held when the round began; the completion award's width source.</summary>
             internal int StartRankIndex = UnpinnedRank;
-            internal readonly Dictionary<ulong, ulong> FirstScrapDiscovererByKey = new Dictionary<ulong, ulong>();
             internal readonly DeliveryAttributionLedger Delivery = new DeliveryAttributionLedger();
-            internal readonly HashSet<ulong> KilledEnemies = new HashSet<ulong>();
+            internal readonly EnemyKillLedger Kills = new EnemyKillLedger();
             internal readonly HashSet<ulong> HackedMainframes = new HashSet<ulong>();
             internal readonly HashSet<ulong> FacilityEntrants = new HashSet<ulong>();
-            internal readonly Dictionary<ulong, float> LastEnemyHitByLocalPlayer = new Dictionary<ulong, float>();
             internal readonly HashSet<string> ContractXpKeys = new HashSet<string>();
 
             /// <summary>
-            /// #392: raw contract XP per published event kind, in first-award order, so finalize
+            /// Raw contract XP per published event kind, in first-award order, so finalize
             /// can divide the scaled bucket back across the kinds and hand each act's share to
             /// Company's report line for it. The scalar <see cref="ContractXp"/> stays the
             /// payout authority; this is a reporting view of the same numbers. The order list
             /// keeps the largest-remainder division deterministic. The empty key is the "no
             /// kind named" bucket (the public AwardContractXp surface): it takes its share of
-            /// the division and reaches no line. #1201: a crew award is bucketed apart from the
+            /// the division and reaches no line. A crew award is bucketed apart from the
             /// same kind's own acts, under <see cref="ProgressionReportLineKeys.ContractBucket"/>'s
             /// <c>crew.</c> key, so its share reaches the report as hidden XP.
             /// </summary>
@@ -1933,20 +2038,11 @@ namespace Y4NGZUpgrades
                 bucket = bucket == null ? string.Empty : bucket.Trim();
                 if (!ContractXpByKind.TryGetValue(bucket, out int existing))
                     ContractXpKindOrder.Add(bucket);
-                ContractXpByKind[bucket] = AddClamped(existing, amount);
+                ContractXpByKind[bucket] = TokenGrantLedger.AddClamped(existing, amount);
             }
-            /// <summary>Occurrences already PAID per count-capped contract bucket (#194).</summary>
+            /// <summary>Occurrences already PAID per count-capped contract bucket.</summary>
             internal readonly Dictionary<string, int> CappedContractCredits =
                 new Dictionary<string, int>(StringComparer.Ordinal);
-
-            /// <summary>
-            /// Usernames of the teammates whose corpses the local player brought aboard this
-            /// round, in sweep order. Computed with the body-retrieval payout so the report note
-            /// names exactly the bodies that were actually paid for (#219/#220). This can be
-            /// SHORTER than <see cref="RetrievedBodyCount"/>: an owner whose username does not
-            /// resolve still pays, so the count is tracked on its own.
-            /// </summary>
-            internal readonly List<string> RetrievedBodyNames = new List<string>();
 
             /// <summary>Corpses that actually paid the local player this round.</summary>
             internal int RetrievedBodyCount;
@@ -1957,7 +2053,7 @@ namespace Y4NGZUpgrades
                 new Dictionary<string, ReportSourceAccumulator>(StringComparer.Ordinal);
 
             /// <summary>
-            /// Folds one award into its category line (#456). A second, different subject under
+            /// Folds one award into its category line. A second, different subject under
             /// the same key clears the subject: the category kept a name only while every award
             /// in it was the same thing ("Killed 2 thumpers"), and reads generically once the
             /// round mixed them ("Killed 3 monsters"). <paramref name="value"/> accumulates the
@@ -1990,9 +2086,9 @@ namespace Y4NGZUpgrades
                     source.Subject = string.Empty;
                 }
 
-                source.Count = AddClamped(source.Count, count);
-                source.Amount = AddClamped(source.Amount, amount);
-                source.Value = AddClamped(source.Value, value);
+                source.Count = TokenGrantLedger.AddClamped(source.Count, count);
+                source.Amount = TokenGrantLedger.AddClamped(source.Amount, amount);
+                source.Value = TokenGrantLedger.AddClamped(source.Value, value);
             }
 
             internal IReadOnlyList<ProgressionReportSource> BuildReportSources()

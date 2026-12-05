@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
 using GameNetcodeStuff;
 using HarmonyLib;
 using Unity.Collections;
@@ -21,18 +20,16 @@ namespace Y4NGZUpgrades.Patches
     {
         private const string MSG_SLIDE_START = "Y4NGZ_SlideStart";
         private const string MSG_SLIDE_STOP = "Y4NGZ_SlideStop";
-        private const float STARTING_SECONDS = 0.833f;
         private const float MOVEMENT_LOOK_YAW_DEGREES_PER_SECOND = 300f;
         private const float MOVEMENT_LOOK_PITCH_DEGREES_PER_SECOND = 220f;
         private const float REMOTE_SLIDE_GROUND_RAY_START_METERS = 1.5f;
         private const float REMOTE_SLIDE_GROUND_RAY_DISTANCE_METERS = 4f;
-        private const float REMOTE_SLIDE_GROUND_CLEARANCE_METERS = 0.02f;
-        private const float REMOTE_SLIDE_NORMAL_RESPONSE = 14f;
+        // Base, UpperBodyEmotes, EmotesNoArms, HoldingItemsRightHand, HoldingItemsBothHands, SpecialAnimations.
+        private const int VANILLA_PLAYER_ANIMATOR_LAYERS = 6;
 
         private enum SlideState
         {
             None,
-            Starting,
             Sliding,
             Exiting,
         }
@@ -40,23 +37,22 @@ namespace Y4NGZUpgrades.Patches
         private struct RendererPresentationState
         {
             internal Renderer Renderer;
-            internal bool Enabled;
-            internal ShadowCastingMode ShadowMode;
-            internal int Layer;
-            internal bool Valid;
+            internal PresentationRestoreTarget<int> ShadowMode;
+            internal PresentationRestoreTarget<int> Layer;
 
             internal RendererPresentationState(Renderer renderer)
             {
                 Renderer = renderer;
-                Enabled = renderer != null && renderer.enabled;
-                ShadowMode = renderer != null ? renderer.shadowCastingMode : ShadowCastingMode.Off;
-                Layer = renderer != null && renderer.gameObject != null ? renderer.gameObject.layer : 0;
-                Valid = renderer != null;
+                ShadowMode = new PresentationRestoreTarget<int>(
+                    renderer != null ? (int)renderer.shadowCastingMode : (int)ShadowCastingMode.Off,
+                    PresentationRestoreRule.LastOutsideWrite);
+                Layer = new PresentationRestoreTarget<int>(
+                    renderer != null && renderer.gameObject != null ? renderer.gameObject.layer : 0,
+                    PresentationRestoreRule.LastOutsideWrite);
             }
         }
 
         private static float _cooldownEnd;
-        private static bool _handlersRegistered;
         private static readonly Dictionary<ulong, RemoteSlideTerrainPresentation> RemoteSlidePresentations =
             new Dictionary<ulong, RemoteSlideTerrainPresentation>();
 
@@ -73,8 +69,6 @@ namespace Y4NGZUpgrades.Patches
         private static bool _lookLimiterInitialized;
         private static float _lastLimitedBodyYaw;
         private static float _lastLimitedCameraPitch;
-        private static bool _cameraUpFieldResolved;
-        private static FieldInfo _cameraUpField;
 
         private static Transform _cameraOffsetTransform;
         private static Vector3 _cameraBaseLocalPosition;
@@ -83,10 +77,11 @@ namespace Y4NGZUpgrades.Patches
         private static bool _cameraRotationApplied;
 
         private static PlayerControllerB _armsPresentationPlayer;
-        private static bool _armsPresentationSaved;
-        private static bool _savedArmsRendererEnabled;
-        private static bool _savedLocalArmsMatchCamera;
-        private static bool _movementRenderHookSubscribed;
+        private static FirstPersonArmsOwner _armsPresentationOwner;
+        // Put back when a slide or mantle ends; the tablet hold restores nothing.
+        private static PresentationRestoreTarget<bool> _armsRendererEnabled;
+        private static PresentationRestoreTarget<bool> _localArmsMatchCamera;
+        private static bool _armsRenderHookSubscribed;
         // Vanilla gameplay-camera local position, captured at spawn BEFORE First-Person View's
         // first Tick moves the camera. FPV keeps its own copy of the same baseline; during a
         // movement session we re-anchor the camera to this so dip/roll compose from the vanilla
@@ -95,9 +90,9 @@ namespace Y4NGZUpgrades.Patches
         private static Vector3 _vanillaCameraBaseLocal;
 
         private static PlayerControllerB _presentationPlayer;
-        private static RendererPresentationState _savedPlayerModelState;
-        private static RendererPresentationState _savedPlayerModelLod1State;
-        private static RendererPresentationState _savedPlayerModelLod2State;
+        private static RendererPresentationState _playerModelPresentation;
+        private static RendererPresentationState _playerModelLod1Presentation;
+        private static RendererPresentationState _playerModelLod2Presentation;
         private static bool _presentationLayerRedirectActive;
         private static int _presentationVisibleLayer = -1;
         private static bool _presentationSaved;
@@ -112,33 +107,47 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPostfix]
         private static void PostConnectClientToPlayerObject()
         {
-            RegisterNetworkHandlers();
+            // Before First-Person View's first local LateUpdate, so its tablet steer is in place
+            // for every frame it runs. Never let an install failure touch the connect postfix.
+            try
+            {
+                SlideAnimationBridge.EnsureFirstPersonViewBodyArmSteer();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[Field Tablet] First-Person View body-arm steer install aborted: {ex.Message}");
+            }
+
+            // One-time JIT warm-up of the Escape Artist paths while the lobby loads, before the
+            // first slide. Never let a prewarm failure touch the connect postfix.
+            try
+            {
+                EscapeArtistJitPrewarm.RunOnce();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[Escape Artist] JIT prewarm aborted: {ex.Message}");
+            }
         }
 
-        // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
-        // StartOfRound.StartGame, which never runs on a client (#214).
+        // Per-round reset, dispatched by RoundLifecycle.RoundStarted.
         internal static void OnRoundStarted()
         {
-            RegisterNetworkHandlers();
             _cooldownEnd = 0f;
             _nextSlideFailureTipAt = 0f;
-            // F-ESCAPE-3: the controller resolver used to latch its first failure forever, so a
-            // bundle that was momentarily unavailable (load order, another loader claiming it)
-            // disabled the authored movement clips for the whole session. Retry once per round
-            // and let the HUD tip fire again if it is still missing.
+            // The HUD tip for a slide without its animation may fire again, and a movement pack that
+            // failed to register or preload gets a fresh attempt.
             _movementAnimationTipShown = false;
-            MovementPlayerAnimationRuntimeAssets.AllowControllerLoadRetry();
-            ForceEndLocalSlide("start-game", sendStop: false);
-            SlideAnimationBridge.EndAll("start-game");
+            MovementPlayerAnimationRuntimeAssets.RetryRegistration();
+            ForceEndLocalSlide("start-game", MovementEndPath.RoundReset, sendStop: false);
+            SlideAnimationBridge.EndAll(MovementEndPath.RoundReset);
             ClearRemoteSlideTerrainPresentations("start-game");
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
-            ForceEndLocalSlide("end-of-game", sendStop: true);
-            SlideAnimationBridge.EndAll("end-of-game");
+            ForceEndLocalSlide("end-of-game", MovementEndPath.RoundReset, sendStop: true);
+            SlideAnimationBridge.EndAll(MovementEndPath.RoundReset);
             ClearRemoteSlideTerrainPresentations("end-of-game");
         }
 
@@ -146,7 +155,7 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPostfix]
         private static void PostConnectCaptureCameraBase(PlayerControllerB __instance)
         {
-            if (!IsLocalPlayer(__instance) || __instance.gameplayCamera == null)
+            if (!LocalPlayerCheck.IsLocal(__instance) || __instance.gameplayCamera == null)
                 return;
 
             // This runs before any LateUpdate, so the camera local position is still vanilla.
@@ -154,29 +163,35 @@ namespace Y4NGZUpgrades.Patches
             _vanillaCameraBaseCaptured = true;
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(player))
                 return;
 
-            RegisterNetworkHandlers();
-            UpdateLocalSlide(__instance);
+            UpdateLocalSlide(player);
             SlideAnimationBridge.Tick();
         }
 
         // Priority -100: run after First-Person View's priority-0 LateUpdate postfix so the slide
-        // camera treatment and arms presentation are the frame's final writes (see LedgeMantlePatch).
+        // camera treatment and the first-person arms presentation (slide, mantle or tablet hold) are
+        // the frame's final writes (see LedgeMantlePatch).
         [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
         [HarmonyPostfix]
         [HarmonyPriority(-100)]
         private static void PostPlayerLateUpdate(PlayerControllerB __instance)
         {
+            // #701 S12a latency probe: first-pose lines for slide/mantle sessions and the air-jump
+            // pose tracker, for every player.
+            if (EscapeArtistLatencyProbe.Enabled)
+            {
+                SlideAnimationBridge.ProbeLateUpdate(__instance);
+                EscapeArtistLatencyProbe.LateUpdate(__instance);
+            }
+
             if (__instance == null)
                 return;
 
-            if (!IsLocalPlayer(__instance))
+            if (!LocalPlayerCheck.IsLocal(__instance))
             {
                 ApplyRemoteSlideTerrainConformance(__instance);
                 return;
@@ -189,26 +204,87 @@ namespace Y4NGZUpgrades.Patches
                 ApplyMovementLookLimit(__instance);
                 return;
             }
+
+            SetTabletArmsHold(
+                __instance,
+                FieldOperationsTabletPatch.WantsFirstPersonArmsHold(__instance),
+                "hold conditions ended");
+        }
+
+        // Vanilla sends one changed body-animator layer state per tick, and observers cross-fade into
+        // it. While the local player's slide or mantle session runs, its movement layers' states exist
+        // only in this client's movement controller, so they count as already sent: vanilla keeps
+        // sending its own layers and never one an observer cannot play. Priority.Low runs this after
+        // the interaction library's prefix, which pads the same lists; padding here as well keeps
+        // either order safe.
+        [HarmonyPatch(typeof(PlayerControllerB), "UpdatePlayerAnimationsToOtherClients")]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.Low)]
+        private static void PreUpdatePlayerAnimationsToOtherClients(
+            PlayerControllerB __instance,
+            ref List<int> ___currentAnimationStateHash,
+            ref List<int> ___previousAnimationStateHash)
+        {
+            Animator animator = __instance != null ? __instance.playerBodyAnimator : null;
+            if (animator == null)
+                return;
+
+            int layerCount = animator.layerCount;
+            PadAnimationStateHashes(ref ___currentAnimationStateHash, layerCount);
+            PadAnimationStateHashes(ref ___previousAnimationStateHash, layerCount);
+            if (!LocalPlayerCheck.IsLocal(__instance) || !SlideAnimationBridge.HasSession(__instance))
+                return;
+
+            SlideAnimationBridge.GetMovementLayers(__instance, out int fullBody, out int firstPersonArms, out int localBody);
+            MarkLayerStateSent(animator, ___previousAnimationStateHash, fullBody);
+            MarkLayerStateSent(animator, ___previousAnimationStateHash, firstPersonArms);
+            MarkLayerStateSent(animator, ___previousAnimationStateHash, localBody);
+        }
+
+        private static void PadAnimationStateHashes(ref List<int> hashes, int layerCount)
+        {
+            if (hashes == null)
+                hashes = new List<int>(layerCount);
+            while (hashes.Count < layerCount)
+                hashes.Add(0);
+        }
+
+        // The movement controller keeps vanilla's six layers first; an index below them is never a
+        // movement layer.
+        private static void MarkLayerStateSent(Animator animator, List<int> previousHashes, int layer)
+        {
+            if (layer < VANILLA_PLAYER_ANIMATOR_LAYERS || layer >= previousHashes.Count)
+                return;
+
+            previousHashes[layer] = animator.GetCurrentAnimatorStateInfo(layer).fullPathHash;
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "Crouch_performed")]
         [HarmonyPrefix]
         private static bool PreCrouchPerformed(PlayerControllerB __instance, InputAction.CallbackContext context)
         {
+            // The drone pilot owns this press (Descend). The capture prefix already refused
+            // vanilla's crouch, but HarmonyX still runs this one: no slide start or exit.
+            if (CourierDronePatch.IsLocalInputCapturedFor(__instance))
+                return false;
+
             if (!context.performed)
                 return true;
 
-            if (IsLocalPlayer(__instance) && IsLocalSlideActive())
+            if (LocalPlayerCheck.IsLocal(__instance) && IsLocalSlideActive())
             {
                 StartLocalExit("crouch-cancel");
                 return false;
             }
 
-            if (!IsLocalPlayer(__instance) || !PanicSlideUpgrade.IsUnlocked())
+            if (!LocalPlayerCheck.IsLocal(__instance) || !PanicSlideUpgrade.IsUnlocked())
                 return true;
 
             if (!CanSlide(__instance))
                 return true;
+
+            if (EscapeArtistLatencyProbe.Enabled && LocalPlayerCheck.IsLocal(__instance))
+                EscapeArtistLatencyProbe.Input(EscapeProbeKind.Slide, __instance);
 
             // F-ESCAPE-9: only swallow the crouch input when the slide actually started. Every
             // other path (cooldown, a live Interactions session, vanilla refusing the crouch)
@@ -241,19 +317,12 @@ namespace Y4NGZUpgrades.Patches
             return true;
         }
 
-        /// <summary>Returns true only when the slide actually started (F-ESCAPE-9).</summary>
-        private static bool TrySlide(PlayerControllerB player)
+        /// <summary>
+        /// Interrupts the player's active BodyWorld and DedicatedLocalViewmodel interaction
+        /// animations. Returns true when one is still active afterwards.
+        /// </summary>
+        internal static bool StopActiveInteractions(PlayerControllerB player)
         {
-            if (Time.time < _cooldownEnd)
-            {
-                NotifySlideUnavailable($"Slide recharging ({_cooldownEnd - Time.time:0.0}s).");
-                return false;
-            }
-
-            Vector3 forward = ResolveCameraForward(player);
-
-            // Escape Artist is a direct controller owner. End the API session through its own
-            // restore path before snapshotting vanilla state for the slide.
             if (LCInteractionAnimationAPI.TryGetActiveInteraction(
                     player,
                     InteractionAnimationPresentationKind.BodyWorld,
@@ -272,24 +341,63 @@ namespace Y4NGZUpgrades.Patches
                     activeViewmodelHandle,
                     InteractionAnimationStopReason.Interrupted);
             }
-            if (LCInteractionAnimationAPI.TryGetActiveInteraction(
+            return LCInteractionAnimationAPI.TryGetActiveInteraction(
                     player,
                     InteractionAnimationPresentationKind.BodyWorld,
                     out _) ||
                 LCInteractionAnimationAPI.TryGetActiveInteraction(
                     player,
                     InteractionAnimationPresentationKind.DedicatedLocalViewmodel,
-                    out _))
+                    out _);
+        }
+
+        private static Interactive.HeldItemStowHandle _fallbackSlideStow;
+        private static InteractionBodyClaimHandle _fallbackSlideBodyClaim;
+
+        private static void ReleaseFallbackSlideHold()
+        {
+            if (_fallbackSlideBodyClaim.IsValid)
             {
+                LCInteractionAnimationAPI.TryReleasePlayerBody(_fallbackSlideBodyClaim);
+                _fallbackSlideBodyClaim = InteractionBodyClaimHandle.Empty;
+            }
+            _fallbackSlideStow.Dispose();
+            _fallbackSlideStow = default;
+        }
+
+        /// <summary>Returns true only when the slide actually started (F-ESCAPE-9).</summary>
+        private static bool TrySlide(PlayerControllerB player)
+        {
+            if (Time.time < _cooldownEnd)
+            {
+                NotifySlideUnavailable($"Slide recharging ({_cooldownEnd - Time.time:0.0}s).");
                 return false;
             }
 
-            // F-ESCAPE-3: the authored clip is presentation, the impulse is gameplay. A missing or
-            // contract-rejected movement bundle used to delete the whole ability silently (no
-            // force, no stamina, no cooldown, no crouch, no message). Run the slide either way and
-            // tell the player once why it looks wrong.
+            Vector3 forward = ResolveCameraForward(player);
+
+            // End any active movement/mantle session of our own first; lower-priority held-item
+            // sessions are preempted cleanly by SlideAnimationBridge's StationOrMovement priority
+            // without tripping external-stop backoff.
+            SlideAnimationBridge.End(player, MovementEndPath.Cancelled);
+            ReleaseFallbackSlideHold();
+
+            // The authored clip is presentation, the impulse is gameplay. A slide session that does
+            // not start must not delete the ability (force, stamina, cooldown, crouch, message): run
+            // the slide either way, keep the held item stowed and claim the body until slide exit,
+            // and tell the player once why it looks wrong.
             if (!SlideAnimationBridge.Begin(player))
+            {
+                _fallbackSlideStow = Interactive.HeldItemStowService.Begin(
+                    player, "escape_artist_fallback_slide", 6f, force: true);
+                LCInteractionAnimationAPI.TryClaimPlayerBody(
+                    player,
+                    "Y4NGZUpgrades.EscapeArtistSlideFallback",
+                    InteractionAnimationPriority.StationOrMovement,
+                    out _fallbackSlideBodyClaim,
+                    out _);
                 NotifyMovementAnimationUnavailableOnce();
+            }
 
             BeginLocalAnimatedSlide(player, forward);
 
@@ -302,7 +410,7 @@ namespace Y4NGZUpgrades.Patches
             _slideForcedCrouch = player.isCrouching;
             if (!_slideForcedCrouch)
             {
-                ForceEndLocalSlide("crouch-rejected", sendStop: false);
+                ForceEndLocalSlide("crouch-rejected", MovementEndPath.Cancelled, sendStop: false);
                 return false;
             }
 
@@ -388,7 +496,7 @@ namespace Y4NGZUpgrades.Patches
             RestoreCameraOffset();
 
             _localSlidePlayer = player;
-            _localSlideState = SlideState.Starting;
+            _localSlideState = SlideState.Sliding;
             _slideDirection = direction.sqrMagnitude > 0.001f ? direction.normalized : player.transform.forward;
             _slideStartedAt = Time.time;
             _slideExitStartedAt = 0f;
@@ -409,13 +517,13 @@ namespace Y4NGZUpgrades.Patches
 
             if (player == null || player != _localSlidePlayer)
             {
-                ForceEndLocalSlide("player-changed", sendStop: true);
+                ForceEndLocalSlide("player-changed", MovementEndPath.Cancelled, sendStop: true);
                 return;
             }
 
             if (player.isPlayerDead)
             {
-                ForceEndLocalSlide("player-dead", sendStop: true);
+                ForceEndLocalSlide("player-dead", MovementEndPath.PlayerDied, sendStop: true);
                 return;
             }
 
@@ -427,16 +535,13 @@ namespace Y4NGZUpgrades.Patches
             }
 
             float elapsed = Time.time - _slideStartedAt;
-            if (_localSlideState == SlideState.Starting && elapsed >= STARTING_SECONDS)
-                _localSlideState = SlideState.Sliding;
-
             if (ShouldExitSlide(player, elapsed, out string reason))
             {
                 // Vanilla special interactions own this same Animator. Do not play our graceful
                 // exit on top of a lever/ladder/terminal animation; hand ownership back now.
                 if (string.Equals(reason, "special-interact", StringComparison.Ordinal))
                 {
-                    ForceEndLocalSlide(reason, sendStop: true);
+                    ForceEndLocalSlide(reason, MovementEndPath.SpecialInteract, sendStop: true);
                     return;
                 }
 
@@ -535,13 +640,29 @@ namespace Y4NGZUpgrades.Patches
 
             ClearSlideHorizontalMomentum(_localSlidePlayer);
 
+            if (EscapeArtistLatencyProbe.Enabled && _localSlidePlayer != null)
+                EscapeArtistLatencyProbe.Mark("exit_trigger", EscapeProbeKind.Slide, _localSlidePlayer.playerClientId, EscapeProbeRole.Owner, "reason=" + reason);
             if (_localSlidePlayer != null)
                 SlideAnimationBridge.TriggerExit(_localSlidePlayer);
+
+            PlayerControllerB player = _localSlidePlayer;
+            bool grounded = player != null && player.thisController != null && player.thisController.isGrounded;
+            if (!EscapeArtistMovementRules.SlideExitShowsBody(string.Equals(reason, "jump", StringComparison.Ordinal), grounded))
+                BeginFirstPersonMovementPresentation(player, showBody: false);
 
             if (!_stopSent && _localSlidePlayer != null)
             {
                 _stopSent = true;
                 SendSlideStop(_localSlidePlayer.playerClientId);
+            }
+        }
+
+        private static void ReleaseSlideForcedCrouch(PlayerControllerB player)
+        {
+            if (_slideForcedCrouch && player != null && player.isCrouching)
+            {
+                // If there is not enough room, vanilla intentionally leaves isCrouching true.
+                player.Crouch(crouch: false);
             }
         }
 
@@ -552,11 +673,8 @@ namespace Y4NGZUpgrades.Patches
             EndFirstPersonMovementPresentation();
 
             ClearSlideHorizontalMomentum(player);
-            if (_slideForcedCrouch && player != null && player.isCrouching)
-            {
-                // If there is not enough room, vanilla intentionally leaves isCrouching true.
-                player.Crouch(crouch: false);
-            }
+            ReleaseSlideForcedCrouch(player);
+            ReleaseFallbackSlideHold();
 
             _localSlideState = SlideState.None;
             _localSlidePlayer = null;
@@ -589,20 +707,7 @@ namespace Y4NGZUpgrades.Patches
         // pinned the slide view at the ground clamp. cameraUp only ever contains vanilla input.
         private static float ReadVanillaCameraPitch(PlayerControllerB player)
         {
-            ResolveCameraUpField();
-            if (_cameraUpField != null)
-            {
-                try
-                {
-                    if (_cameraUpField.GetValue(player) is float pitch)
-                        return NormalizeSignedAngle(pitch);
-                }
-                catch { }
-            }
-
-            return player.gameplayCamera != null
-                ? NormalizeSignedAngle(player.gameplayCamera.transform.localEulerAngles.x)
-                : 0f;
+            return NormalizeSignedAngle(player.cameraUp);
         }
 
         internal static void ApplyMovementLookLimit(PlayerControllerB player)
@@ -648,11 +753,7 @@ namespace Y4NGZUpgrades.Patches
             camera.localEulerAngles = cameraEuler;
             _lastLimitedCameraPitch = limitedPitch;
 
-            ResolveCameraUpField();
-            if (_cameraUpField != null)
-            {
-                try { _cameraUpField.SetValue(player, limitedPitch); } catch { }
-            }
+            player.cameraUp = limitedPitch;
         }
 
         internal static void EndMovementLookLimit(PlayerControllerB player)
@@ -671,17 +772,6 @@ namespace Y4NGZUpgrades.Patches
             return Mathf.DeltaAngle(0f, angle);
         }
 
-        private static void ResolveCameraUpField()
-        {
-            if (_cameraUpFieldResolved)
-                return;
-
-            _cameraUpFieldResolved = true;
-            _cameraUpField = typeof(PlayerControllerB).GetField(
-                "cameraUp",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-        }
-
         private static void ClearSlideHorizontalMomentum(PlayerControllerB player)
         {
             if (player == null)
@@ -696,14 +786,21 @@ namespace Y4NGZUpgrades.Patches
             player.externalForceAutoFade = force;
         }
 
-        private static void ForceEndLocalSlide(string reason, bool sendStop)
+        private static void ForceEndLocalSlide(string reason, MovementEndPath path, bool sendStop)
         {
             PlayerControllerB player = _localSlidePlayer;
             if (sendStop && !_stopSent && player != null)
                 SendSlideStop(player.playerClientId);
 
+            // Stand up before the session ends so the restored animator reads the released crouch
+            // state instead of the slide's crouching=true.
+            ReleaseSlideForcedCrouch(player);
+
             if (player != null)
-                SlideAnimationBridge.End(player, reason);
+            {
+                Plugin.Log?.LogDebug($"[Panic Slide] local slide force-ended: reason={reason}.");
+                SlideAnimationBridge.End(player, path);
+            }
 
             FinishLocalSlideState();
         }
@@ -863,7 +960,7 @@ namespace Y4NGZUpgrades.Patches
 
         internal static void BeginFirstPersonMovementPresentation(PlayerControllerB player, bool showBody = true)
         {
-            if (!IsLocalPlayer(player))
+            if (!LocalPlayerCheck.IsLocal(player))
                 return;
 
             if (!showBody)
@@ -886,20 +983,26 @@ namespace Y4NGZUpgrades.Patches
             EndFirstPersonMovementPresentation();
             _presentationPlayer = player;
             _presentationSaved = true;
-            _savedPlayerModelState = new RendererPresentationState(player.thisPlayerModel);
-            _savedPlayerModelLod1State = new RendererPresentationState(player.thisPlayerModelLOD1);
-            _savedPlayerModelLod2State = new RendererPresentationState(player.thisPlayerModelLOD2);
+            _playerModelPresentation = new RendererPresentationState(player.thisPlayerModel);
+            _playerModelLod1Presentation = new RendererPresentationState(player.thisPlayerModelLOD1);
+            _playerModelLod2Presentation = new RendererPresentationState(player.thisPlayerModelLOD2);
             _presentationVisibleLayer = ResolveFirstPersonVisibleLayer(player);
 
             int cameraMask = player.gameplayCamera != null ? player.gameplayCamera.cullingMask : ~0;
             _presentationLayerRedirectActive = _presentationVisibleLayer >= 0 &&
-                (RendererLayerNeedsRedirect(_savedPlayerModelState, cameraMask) ||
-                 RendererLayerNeedsRedirect(_savedPlayerModelLod1State, cameraMask) ||
-                 RendererLayerNeedsRedirect(_savedPlayerModelLod2State, cameraMask));
+                (RendererLayerNeedsRedirect(player.thisPlayerModel, cameraMask) ||
+                 RendererLayerNeedsRedirect(player.thisPlayerModelLOD1, cameraMask) ||
+                 RendererLayerNeedsRedirect(player.thisPlayerModelLOD2, cameraMask));
 
             BeginFirstPersonArmsPresentation(player);
             LogFirstPersonPresentationDiagnostics(player, cameraMask);
             ReapplyFirstPersonMovementPresentation(player);
+        }
+
+        /// <summary>True while the slide draws <paramref name="player"/>'s own body around the first-person camera.</summary>
+        internal static bool IsFirstPersonBodyPresentationActive(PlayerControllerB player)
+        {
+            return _presentationSaved && player != null && player == _presentationPlayer;
         }
 
         internal static void ReapplyFirstPersonMovementPresentation(PlayerControllerB player)
@@ -907,16 +1010,16 @@ namespace Y4NGZUpgrades.Patches
             if (!_presentationSaved || player == null || player != _presentationPlayer)
                 return;
 
-            ApplyBodyRendererPresentation(player.thisPlayerModel);
-            ApplyBodyRendererPresentation(player.thisPlayerModelLOD1);
-            ApplyBodyRendererPresentation(player.thisPlayerModelLOD2);
+            ApplyBodyRendererPresentation(ref _playerModelPresentation);
+            ApplyBodyRendererPresentation(ref _playerModelLod1Presentation);
+            ApplyBodyRendererPresentation(ref _playerModelLod2Presentation);
             ReapplyFirstPersonArmsPresentation(player);
 
             if (_presentationLayerRedirectActive)
             {
-                ApplyPresentationLayer(player.thisPlayerModel);
-                ApplyPresentationLayer(player.thisPlayerModelLOD1);
-                ApplyPresentationLayer(player.thisPlayerModelLOD2);
+                ApplyPresentationLayer(ref _playerModelPresentation);
+                ApplyPresentationLayer(ref _playerModelLod1Presentation);
+                ApplyPresentationLayer(ref _playerModelLod2Presentation);
             }
         }
 
@@ -925,42 +1028,122 @@ namespace Y4NGZUpgrades.Patches
             if (player == null)
                 return;
 
-            if (!_armsPresentationSaved || _armsPresentationPlayer != player)
+            FirstPersonArmsOwner current = _armsPresentationOwner;
+            if (current != FirstPersonArmsOwner.Movement || _armsPresentationPlayer != player)
             {
+                if (current == FirstPersonArmsOwner.Tablet)
+                    LogTabletArmsHold("end: a slide or mantle took the arms");
+                _armsPresentationOwner = FirstPersonArmsHoldRules.NextOwner(current, FirstPersonArmsRequest.MovementBegin);
                 _armsPresentationPlayer = player;
-                _armsPresentationSaved = true;
-                _savedArmsRendererEnabled = player.thisPlayerModelArms == null || player.thisPlayerModelArms.enabled;
-                _savedLocalArmsMatchCamera = player.localArmsMatchCamera;
+                _armsRendererEnabled = new PresentationRestoreTarget<bool>(
+                    player.thisPlayerModelArms == null || player.thisPlayerModelArms.enabled,
+                    PresentationRestoreRule.OutsideWriteWhileHeld);
+                _localArmsMatchCamera = new PresentationRestoreTarget<bool>(
+                    player.localArmsMatchCamera, PresentationRestoreRule.LastOutsideWrite);
             }
 
-            SubscribeMovementRenderHook();
+            SubscribeArmsRenderHook();
             ReapplyFirstPersonArmsPresentation(player);
+        }
+
+        /// <summary>
+        /// The tablet's request for the first-person arms. A hold never takes them from a slide or
+        /// mantle; a release changes nothing unless the tablet holds them, and restores nothing because
+        /// First-Person View re-derives the arms every LateUpdate and per camera. A null player releases.
+        /// </summary>
+        internal static void SetTabletArmsHold(PlayerControllerB player, bool hold, string releaseReason)
+        {
+            FirstPersonArmsOwner current = _armsPresentationOwner;
+            FirstPersonArmsOwner next = FirstPersonArmsHoldRules.NextOwner(
+                current,
+                hold && player != null ? FirstPersonArmsRequest.TabletHold : FirstPersonArmsRequest.TabletRelease);
+
+            if (next == FirstPersonArmsOwner.Tablet)
+            {
+                if (current != FirstPersonArmsOwner.Tablet || _armsPresentationPlayer != player)
+                {
+                    _armsPresentationOwner = next;
+                    _armsPresentationPlayer = player;
+                    SubscribeArmsRenderHook();
+                    LogTabletArmsHold("begin: First-Person View shows the body, idle arms held shown");
+                }
+
+                // First-Person View shifts the arms to its moved camera only on frames it shows them
+                // itself; a still-disabled renderer here means it skipped that shift. Like its own
+                // shift, this one is skipped during special-interact animations.
+                if (player.thisPlayerModelArms != null
+                    && !player.thisPlayerModelArms.enabled
+                    && !player.inSpecialInteractAnimation
+                    && player.localArmsTransform != null
+                    && player.gameplayCamera != null
+                    && player.cameraContainerTransform != null)
+                {
+                    player.localArmsTransform.position +=
+                        player.gameplayCamera.transform.position - player.cameraContainerTransform.position;
+                }
+
+                ReapplyFirstPersonArmsPresentation(player);
+                return;
+            }
+
+            if (current != FirstPersonArmsOwner.Tablet)
+                return;
+
+            UnsubscribeArmsRenderHook();
+            _armsPresentationOwner = next;
+            _armsPresentationPlayer = null;
+            LogTabletArmsHold("end: " + releaseReason);
+        }
+
+        /// <summary>
+        /// The arms owner this frame's tablet request leaves, read by First-Person View's body-arm
+        /// steer from inside First-Person View's LateUpdate, before <see cref="PostPlayerLateUpdate"/>
+        /// applies that request. Like that postfix, it makes no request without a local player or during
+        /// a local slide. With the tablet put away the hold is refused without any probe.
+        /// </summary>
+        internal static FirstPersonArmsOwner FirstPersonArmsOwnerThisFrame()
+        {
+            FirstPersonArmsOwner owner = _armsPresentationOwner;
+            PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController;
+            if (player == null || (player == _localSlidePlayer && _localSlideState != SlideState.None))
+                return owner;
+
+            return FirstPersonArmsHoldRules.NextOwner(
+                owner,
+                FieldOperationsTabletPatch.WantsFirstPersonArmsHold(player)
+                    ? FirstPersonArmsRequest.TabletHold
+                    : FirstPersonArmsRequest.TabletRelease);
+        }
+
+        private static void LogTabletArmsHold(string transition)
+        {
+            Plugin.Log?.LogDebug("[Field Tablet] first-person arms hold " + transition + ".");
         }
 
         // First-Person View disables the vanilla arms renderer for the gameplay camera from its
         // OWN beginCameraRendering pass (FirstPersonBody.ApplyForCamera), which runs after every
-        // LateUpdate — a LateUpdate-priority win is not enough. This hook subscribes at movement-
-        // presentation begin, which is always AFTER FPV's session-long subscription, so delegate
-        // order makes ours the final render-time writer for the gameplay camera.
-        private static void SubscribeMovementRenderHook()
+        // LateUpdate — a LateUpdate-priority win is not enough. This hook subscribes when a slide,
+        // mantle or tablet hold begins, which is always AFTER FPV's session-long subscription, so
+        // delegate order makes ours the final render-time writer for the gameplay camera.
+        private static void SubscribeArmsRenderHook()
         {
-            if (_movementRenderHookSubscribed)
+            if (_armsRenderHookSubscribed)
                 return;
 
-            _movementRenderHookSubscribed = true;
-            RenderPipelineManager.beginCameraRendering += OnMovementBeginCameraRendering;
+            _armsRenderHookSubscribed = true;
+            RenderPipelineManager.beginCameraRendering += OnArmsBeginCameraRendering;
         }
 
-        private static void UnsubscribeMovementRenderHook()
+        private static void UnsubscribeArmsRenderHook()
         {
-            if (!_movementRenderHookSubscribed)
+            if (!_armsRenderHookSubscribed)
                 return;
 
-            _movementRenderHookSubscribed = false;
-            RenderPipelineManager.beginCameraRendering -= OnMovementBeginCameraRendering;
+            _armsRenderHookSubscribed = false;
+            RenderPipelineManager.beginCameraRendering -= OnArmsBeginCameraRendering;
         }
 
-        private static void OnMovementBeginCameraRendering(ScriptableRenderContext context, Camera camera)
+        private static void OnArmsBeginCameraRendering(ScriptableRenderContext context, Camera camera)
         {
             PlayerControllerB player = _armsPresentationPlayer;
             if (player == null || camera == null || player.gameplayCamera != camera)
@@ -971,48 +1154,65 @@ namespace Y4NGZUpgrades.Patches
 
         internal static void ReapplyFirstPersonArmsPresentation(PlayerControllerB player)
         {
-            if (!_armsPresentationSaved || player == null || player != _armsPresentationPlayer)
+            if (_armsPresentationOwner == FirstPersonArmsOwner.None || player == null || player != _armsPresentationPlayer)
                 return;
 
             // First-Person View hides the vanilla arms from its priority-0 LateUpdate postfix
             // whenever its movement gate is idle; this reapply runs at priority -100 (after it)
             // and again from the render hook, so it is the frame's final visibility state.
+            if (_armsPresentationOwner == FirstPersonArmsOwner.Tablet)
+            {
+                // The tablet hold only shows the arms: they keep the animated tablet pose (no
+                // camera lock), and the hold never runs under the debug third-person camera.
+                if (player.thisPlayerModelArms != null)
+                    player.thisPlayerModelArms.enabled = true;
+                return;
+            }
+
             // The FP arms are a LOCAL-ONLY viewmodel glued to the gameplay camera: when the
             // debug third-person cam (the same camera moved behind the player) is active they
             // read as a phantom extra pair of arms floating over the body, so force them off
-            // there — forceRenderingOff also wins against FPV's render-time re-enable. Remote
-            // players never render this mesh either way.
+            // there — forceRenderingOff also wins against FPV's render-time re-enable — and leave
+            // `enabled` to the camera's owner. Remote players never render this mesh either way.
             if (player.thisPlayerModelArms != null)
             {
                 bool debugThirdPerson = LedgeMantlePatch.IsDebugThirdPersonCamActive();
                 player.thisPlayerModelArms.forceRenderingOff = debugThirdPerson;
-                if (!debugThirdPerson)
-                    player.thisPlayerModelArms.enabled = true;
+                // Under the debug camera its owner holds `enabled`; a dead player keeps the false vanilla's
+                // death set. Writing over either would let the end treat it as released.
+                if (debugThirdPerson || player.isPlayerDead)
+                    _armsRendererEnabled.Observe(player.thisPlayerModelArms.enabled);
+                else
+                    player.thisPlayerModelArms.enabled = _armsRendererEnabled.Apply(player.thisPlayerModelArms.enabled, true);
             }
-            player.localArmsMatchCamera = true;
+            player.localArmsMatchCamera = _localArmsMatchCamera.Apply(player.localArmsMatchCamera, true);
         }
 
+        // Ends a slide or mantle's arms presentation; a tablet hold outlives a stray end (round
+        // start, end of game) and releases itself.
         private static void EndFirstPersonArmsPresentation()
         {
-            UnsubscribeMovementRenderHook();
-            if (!_armsPresentationSaved)
+            FirstPersonArmsOwner next = FirstPersonArmsHoldRules.NextOwner(
+                _armsPresentationOwner, FirstPersonArmsRequest.MovementEnd);
+            if (next == _armsPresentationOwner)
                 return;
 
+            UnsubscribeArmsRenderHook();
             PlayerControllerB player = _armsPresentationPlayer;
             if (player != null)
             {
                 if (player.thisPlayerModelArms != null)
                 {
                     player.thisPlayerModelArms.forceRenderingOff = false;
-                    player.thisPlayerModelArms.enabled = _savedArmsRendererEnabled;
+                    player.thisPlayerModelArms.enabled = _armsRendererEnabled.End(player.thisPlayerModelArms.enabled);
                 }
-                player.localArmsMatchCamera = _savedLocalArmsMatchCamera;
+                player.localArmsMatchCamera = _localArmsMatchCamera.End(player.localArmsMatchCamera);
             }
 
             _armsPresentationPlayer = null;
-            _armsPresentationSaved = false;
-            _savedArmsRendererEnabled = false;
-            _savedLocalArmsMatchCamera = false;
+            _armsPresentationOwner = next;
+            _armsRendererEnabled = default;
+            _localArmsMatchCamera = default;
         }
 
         internal static void EndFirstPersonMovementPresentation()
@@ -1022,49 +1222,49 @@ namespace Y4NGZUpgrades.Patches
             if (!_presentationSaved)
                 return;
 
-            RestoreBodyRendererPresentation(_savedPlayerModelState);
-            RestoreBodyRendererPresentation(_savedPlayerModelLod1State);
-            RestoreBodyRendererPresentation(_savedPlayerModelLod2State);
+            RestoreBodyRendererPresentation(ref _playerModelPresentation);
+            RestoreBodyRendererPresentation(ref _playerModelLod1Presentation);
+            RestoreBodyRendererPresentation(ref _playerModelLod2Presentation);
 
             _presentationPlayer = null;
-            _savedPlayerModelState = default;
-            _savedPlayerModelLod1State = default;
-            _savedPlayerModelLod2State = default;
+            _playerModelPresentation = default;
+            _playerModelLod1Presentation = default;
+            _playerModelLod2Presentation = default;
             _presentationLayerRedirectActive = false;
             _presentationVisibleLayer = -1;
             _presentationSaved = false;
         }
 
-        private static void ApplyBodyRendererPresentation(Renderer renderer)
+        private static void ApplyBodyRendererPresentation(ref RendererPresentationState state)
         {
-            if (renderer == null)
+            if (state.Renderer == null)
                 return;
 
-            renderer.shadowCastingMode = ShadowCastingMode.On;
+            state.Renderer.shadowCastingMode = (ShadowCastingMode)state.ShadowMode.Apply(
+                (int)state.Renderer.shadowCastingMode, (int)ShadowCastingMode.On);
         }
 
-        private static void ApplyPresentationLayer(Renderer renderer)
+        private static void ApplyPresentationLayer(ref RendererPresentationState state)
         {
-            if (renderer == null || renderer.gameObject == null || _presentationVisibleLayer < 0)
+            if (state.Renderer == null || state.Renderer.gameObject == null || _presentationVisibleLayer < 0)
                 return;
 
-            renderer.gameObject.layer = _presentationVisibleLayer;
+            state.Renderer.gameObject.layer = state.Layer.Apply(state.Renderer.gameObject.layer, _presentationVisibleLayer);
         }
 
-        private static void RestoreBodyRendererPresentation(RendererPresentationState state)
+        private static void RestoreBodyRendererPresentation(ref RendererPresentationState state)
         {
-            if (!state.Valid || state.Renderer == null)
+            if (state.Renderer == null)
                 return;
 
-            state.Renderer.enabled = state.Enabled;
-            state.Renderer.shadowCastingMode = state.ShadowMode;
+            state.Renderer.shadowCastingMode = (ShadowCastingMode)state.ShadowMode.End((int)state.Renderer.shadowCastingMode);
             if (state.Renderer.gameObject != null)
-                state.Renderer.gameObject.layer = state.Layer;
+                state.Renderer.gameObject.layer = state.Layer.End(state.Renderer.gameObject.layer);
         }
 
-        private static bool RendererLayerNeedsRedirect(RendererPresentationState state, int cameraMask)
+        private static bool RendererLayerNeedsRedirect(Renderer renderer, int cameraMask)
         {
-            return state.Valid && !IsLayerRenderedByMask(state.Layer, cameraMask);
+            return renderer != null && !IsLayerRenderedByMask(renderer.gameObject.layer, cameraMask);
         }
 
         private static bool IsLayerRenderedByMask(int layer, int cameraMask)
@@ -1144,42 +1344,23 @@ namespace Y4NGZUpgrades.Patches
 
         private static bool IsLocalSlideActive()
         {
-            return _localSlideState == SlideState.Starting || _localSlideState == SlideState.Sliding;
+            return _localSlideState == SlideState.Sliding;
         }
 
-        /// <summary>
-        /// Netcode nulls the CustomMessagingManager on shutdown and builds a fresh one for the next
-        /// host/join, so this latch has to drop or the second lobby of a session never receives
-        /// remote slides.
-        /// </summary>
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
-            _handlersRegistered = false;
-            // F-ESCAPE-7: match LedgeMantlePatch.PostDisconnect. Without this every remote slide
-            // presentation kept a strong PlayerControllerB reference and its captured metarig base
-            // pose across the lobby transition, and its Restore() was never called.
+            ForceEndLocalSlide("disconnect", MovementEndPath.Disconnect, sendStop: false);
+            SlideAnimationBridge.EndAll(MovementEndPath.Disconnect);
+            // Restore every remote slide presentation, dropping its PlayerControllerB reference
+            // and captured metarig base pose before the next lobby.
             ClearRemoteSlideTerrainPresentations("disconnect");
         }
 
-        private static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            if (_handlersRegistered)
-                return;
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.CustomMessagingManager == null)
-                return;
-
-            try
-            {
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_SLIDE_START, OnReceiveSlideStart);
-                NetworkManager.Singleton.CustomMessagingManager.RegisterNamedMessageHandler(MSG_SLIDE_STOP, OnReceiveSlideStop);
-                _handlersRegistered = true;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"PanicSlidePatch: RegisterNamedMessageHandler failed: {ex.Message}");
-            }
+            CustomMessagingManager messages = network.CustomMessagingManager;
+            messages.RegisterNamedMessageHandler(MSG_SLIDE_START, OnReceiveSlideStart);
+            messages.RegisterNamedMessageHandler(MSG_SLIDE_STOP, OnReceiveSlideStop);
         }
 
         private static void SendSlideStart(ulong playerClientId)
@@ -1215,6 +1396,8 @@ namespace Y4NGZUpgrades.Patches
                 writer.WriteValueSafe(playerClientId);
                 if (clientId.HasValue)
                 {
+                    if (EscapeArtistLatencyProbe.Enabled)
+                        ProbeSlideSend(messageName, playerClientId);
                     NetworkManager.Singleton.CustomMessagingManager.SendNamedMessage(
                         messageName,
                         clientId.Value,
@@ -1223,6 +1406,8 @@ namespace Y4NGZUpgrades.Patches
                 }
                 else
                 {
+                    if (EscapeArtistLatencyProbe.Enabled)
+                        ProbeSlideSend(messageName, playerClientId);
                     NetworkManager.Singleton.CustomMessagingManager.SendNamedMessageToAll(
                         messageName,
                         writer,
@@ -1241,6 +1426,8 @@ namespace Y4NGZUpgrades.Patches
             {
                 ulong playerClientId;
                 reader.ReadValueSafe(out playerClientId);
+                if (EscapeArtistLatencyProbe.Enabled)
+                    EscapeArtistLatencyProbe.Recv(EscapeProbeKind.Slide, playerClientId, EscapeArtistLatencyProbe.RoleFor(ResolvePlayer(playerClientId)), "msg=start");
                 if (!IsAcceptedMovementSender(senderClientId, playerClientId, MSG_SLIDE_START))
                     return;
                 ApplyRemoteSlideStart(playerClientId);
@@ -1258,6 +1445,8 @@ namespace Y4NGZUpgrades.Patches
             {
                 ulong playerClientId;
                 reader.ReadValueSafe(out playerClientId);
+                if (EscapeArtistLatencyProbe.Enabled)
+                    EscapeArtistLatencyProbe.Recv(EscapeProbeKind.Slide, playerClientId, EscapeArtistLatencyProbe.RoleFor(ResolvePlayer(playerClientId)), "msg=stop");
                 if (!IsAcceptedMovementSender(senderClientId, playerClientId, MSG_SLIDE_STOP))
                     return;
                 ApplyRemoteSlideStop(playerClientId);
@@ -1300,6 +1489,8 @@ namespace Y4NGZUpgrades.Patches
                 && network.IsServer
                 && senderClientId != network.LocalClientId)
             {
+                if (EscapeArtistLatencyProbe.Enabled)
+                    EscapeArtistLatencyProbe.Mark("relay", EscapeProbeKind.Slide, playerClientId, EscapeProbeRole.Host, ProbeSlideMessageExtra(messageName));
                 SendSlideMessage(messageName, playerClientId, null);
             }
         }
@@ -1317,7 +1508,7 @@ namespace Y4NGZUpgrades.Patches
                     "terrainPresentationStarted=False reason='player_missing'.");
                 return;
             }
-            if (IsLocalPlayer(player))
+            if (LocalPlayerCheck.IsLocal(player))
             {
                 Plugin.Log?.LogDebug(
                     "[Panic Slide.remote-slide] start_gate: " +
@@ -1325,6 +1516,25 @@ namespace Y4NGZUpgrades.Patches
                     $"terrainConfigured={terrainConfigured} " +
                     "terrainPresentationStarted=False reason='local_player'.");
                 return;
+            }
+
+            // A start while this player's slide runs and has not begun its exit repeats it: the host
+            // receives the owner's start and then its own relay of it. The running slide keeps going.
+            if (!SlideAnimationBridge.SlideStartBeginsSession(player))
+            {
+                Plugin.Log?.LogDebug(
+                    "[Panic Slide.remote-slide] start_gate: " +
+                    $"playerClientId={playerClientId} reason='slide_running'.");
+                return;
+            }
+
+            // End any interaction session first, this player's exiting slide or mantle included, so
+            // the slide session can start; one that refuses to end leaves the start to fail and log.
+            if (StopActiveInteractions(player))
+            {
+                Plugin.Log?.LogDebug(
+                    "[Panic Slide.remote-slide] start_gate: " +
+                    $"playerClientId={playerClientId} reason='interaction_still_active'.");
             }
 
             bool bridgeStarted = SlideAnimationBridge.Begin(player);
@@ -1346,8 +1556,10 @@ namespace Y4NGZUpgrades.Patches
                          out RemoteSlideTerrainPresentation existing)
                      && ReferenceEquals(existing.Player, player))
             {
+                // A presentation still easing off the ground from the last slide continues from
+                // where it is.
+                reason = existing.Resume() ? "resumed" : "already_active";
                 terrainPresentationStarted = true;
-                reason = "already_active";
             }
             else
             {
@@ -1370,15 +1582,21 @@ namespace Y4NGZUpgrades.Patches
                 $"playerClientId={playerClientId} bridgeStarted={bridgeStarted} " +
                 $"terrainConfigured={terrainConfigured} " +
                 $"terrainPresentationStarted={terrainPresentationStarted} reason='{reason}'.");
+            if (EscapeArtistLatencyProbe.Enabled && bridgeStarted)
+                EscapeArtistLatencyProbe.Mark("remote_begin_done", EscapeProbeKind.Slide, playerClientId, EscapeArtistLatencyProbe.RoleFor(player));
         }
 
         private static void ApplyRemoteSlideStop(ulong playerClientId)
         {
             PlayerControllerB player = ResolvePlayer(playerClientId);
-            bool bridgeExitTriggered = player != null && !IsLocalPlayer(player);
+            bool bridgeExitTriggered = player != null && !LocalPlayerCheck.IsLocal(player);
+            if (EscapeArtistLatencyProbe.Enabled && bridgeExitTriggered)
+                EscapeArtistLatencyProbe.Mark("exit_trigger", EscapeProbeKind.Slide, playerClientId, EscapeArtistLatencyProbe.RoleFor(player), "reason=remote-stop");
             if (bridgeExitTriggered)
                 SlideAnimationBridge.TriggerExit(player);
 
+            // The body stays on the ground through the exit hold; the conformance pass releases it
+            // once the session ends.
             bool terrainPresentationActive = RemoteSlidePresentations.ContainsKey(playerClientId);
             if (!bridgeExitTriggered)
                 RemoveRemoteSlideTerrainPresentation(playerClientId, "stop_without_remote_player");
@@ -1387,7 +1605,7 @@ namespace Y4NGZUpgrades.Patches
                 "[Panic Slide.remote-slide] stop_gate: " +
                 $"playerClientId={playerClientId} bridgeExitTriggered={bridgeExitTriggered} " +
                 $"terrainPresentationActive={terrainPresentationActive} " +
-                $"reason='{(player == null ? "player_missing" : IsLocalPlayer(player) ? "local_player" : "exit_started")}'.");
+                $"reason='{(player == null ? "player_missing" : LocalPlayerCheck.IsLocal(player) ? "local_player" : "exit_started")}'.");
         }
 
         private static void ApplyRemoteSlideTerrainConformance(PlayerControllerB player)
@@ -1406,19 +1624,31 @@ namespace Y4NGZUpgrades.Patches
                 return;
             }
 
+            if (player.isPlayerDead)
+            {
+                RemoveRemoteSlideTerrainPresentation(playerClientId, "player_dead");
+                return;
+            }
+
             if (!(Plugin.RemoteSlideTerrainConformance?.Value ?? true))
             {
                 RemoveRemoteSlideTerrainPresentation(playerClientId, "config_disabled");
                 return;
             }
 
-            if (!SlideAnimationBridge.IsActive(player))
+            if (!presentation.IsReady)
             {
-                RemoveRemoteSlideTerrainPresentation(playerClientId, "bridge_inactive");
+                RemoveRemoteSlideTerrainPresentation(playerClientId, "presentation_root_missing");
                 return;
             }
 
-            presentation.Apply();
+            // Once the slide session ends, or a mantle replaces it, the body eases off the ground
+            // instead of snapping back.
+            if (!SlideAnimationBridge.IsSlideActive(player))
+                presentation.BeginRelease();
+
+            if (!presentation.Apply())
+                RemoveRemoteSlideTerrainPresentation(playerClientId, "released");
         }
 
         private static bool RemoveRemoteSlideTerrainPresentation(
@@ -1450,18 +1680,30 @@ namespace Y4NGZUpgrades.Patches
             }
 
             RemoteSlidePresentations.Clear();
+            EscapeArtistBodyMetarig.Clear();
             Plugin.Log?.LogDebug(
                 "[Panic Slide.remote-slide] terrain_clear_gate: " +
                 $"restored={restored} reason='{reason}'.");
         }
 
+        // Lays an observed slide body on the ground under it: each frame, from the metarig's base pose,
+        // tilts it to the ground under the hips and feet and eases it down onto that ground, never
+        // letting the hips sink below the player's root. When the slide ends, the tilt and offset ease
+        // back to rest over REMOTE_SLIDE_PIN_RELEASE_SECONDS.
         private sealed class RemoteSlideTerrainPresentation
         {
             private readonly Transform _presentationRoot;
+            private readonly Transform _hips;
+            private readonly Transform _footL;
+            private readonly Transform _footR;
             private readonly Vector3 _baseLocalPosition;
             private readonly Quaternion _baseLocalRotation;
-            private Vector3 _smoothedGroundNormal = Vector3.up;
-            private bool _groundNormalInitialized;
+            private Vector3 _smoothedUp = Vector3.up;
+            private float _offset;
+            private bool _releasing;
+            private float _releaseStartedAt;
+            private float _releaseFromOffset;
+            private Vector3 _releaseFromUp;
             private string _lastGateResult;
 
             internal PlayerControllerB Player { get; }
@@ -1470,72 +1712,104 @@ namespace Y4NGZUpgrades.Patches
             internal RemoteSlideTerrainPresentation(PlayerControllerB player)
             {
                 Player = player;
-                _presentationRoot = ResolveBodyMetarig(player);
+                _presentationRoot = EscapeArtistBodyMetarig.Resolve(player);
                 if (_presentationRoot != null)
                 {
                     _baseLocalPosition = _presentationRoot.localPosition;
                     _baseLocalRotation = _presentationRoot.localRotation;
+                    _hips = _presentationRoot.Find("spine");
+                    _footL = LedgeMantlePatch.FindDeep(_hips, "foot.L");
+                    _footR = LedgeMantlePatch.FindDeep(_hips, "foot.R");
                 }
             }
 
-            internal void Apply()
+            /// <summary>Stops a running release so the slide continues from the current offset and tilt.</summary>
+            internal bool Resume()
             {
-                if (!IsReady)
-                {
-                    LogGate("presentation_root_missing");
-                    return;
-                }
+                bool wasReleasing = _releasing;
+                _releasing = false;
+                return wasReleasing;
+            }
 
+            internal void BeginRelease()
+            {
+                if (_releasing)
+                    return;
+
+                _releasing = true;
+                _releaseStartedAt = Time.time;
+                _releaseFromOffset = _offset;
+                _releaseFromUp = _smoothedUp;
+            }
+
+            /// <summary>Poses the body for this frame; false once a release has finished.</summary>
+            internal bool Apply()
+            {
                 _presentationRoot.localPosition = _baseLocalPosition;
                 _presentationRoot.localRotation = _baseLocalRotation;
 
                 Vector3 baseWorldPosition = _presentationRoot.position;
                 Quaternion baseWorldRotation = _presentationRoot.rotation;
+                float rootY = Player.transform.position.y;
+
+                if (_releasing)
+                {
+                    float weight = EscapeArtistMovementRules.ReleaseWeight(
+                        Time.time - _releaseStartedAt,
+                        PanicSlideUpgrade.REMOTE_SLIDE_PIN_RELEASE_SECONDS);
+                    _smoothedUp = Vector3.Slerp(Vector3.up, _releaseFromUp, weight);
+                    _presentationRoot.rotation = Quaternion.FromToRotation(Vector3.up, _smoothedUp) * baseWorldRotation;
+                    _offset = EscapeArtistMovementRules.HipFloor(_releaseFromOffset * weight, rootY, HipsY());
+                    _presentationRoot.position = new Vector3(baseWorldPosition.x, baseWorldPosition.y + _offset, baseWorldPosition.z);
+                    LogGate("releasing");
+                    return weight > 0f;
+                }
+
                 int mask = StartOfRound.Instance != null
                     ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
                     : ~0;
-                Vector3 rayOrigin =
-                    baseWorldPosition + Vector3.up * REMOTE_SLIDE_GROUND_RAY_START_METERS;
-                if (!Physics.Raycast(
-                        rayOrigin,
-                        Vector3.down,
-                        out RaycastHit groundHit,
-                        REMOTE_SLIDE_GROUND_RAY_DISTANCE_METERS,
-                        mask,
-                        QueryTriggerInteraction.Ignore))
+                bool groundHit = Physics.Raycast(
+                    baseWorldPosition + Vector3.up * REMOTE_SLIDE_GROUND_RAY_START_METERS,
+                    Vector3.down,
+                    out RaycastHit hipGround,
+                    REMOTE_SLIDE_GROUND_RAY_DISTANCE_METERS,
+                    mask,
+                    QueryTriggerInteraction.Ignore);
+                Vector3 targetUp = Vector3.up;
+                if (groundHit)
                 {
-                    LogGate("ground_miss");
-                    return;
+                    bool footHit = false;
+                    RaycastHit footGround = default;
+                    if (_footL != null && _footR != null)
+                    {
+                        Vector3 feet = (_footL.position + _footR.position) * 0.5f;
+                        footHit = Physics.Raycast(
+                            new Vector3(feet.x, baseWorldPosition.y + REMOTE_SLIDE_GROUND_RAY_START_METERS, feet.z),
+                            Vector3.down,
+                            out footGround,
+                            REMOTE_SLIDE_GROUND_RAY_DISTANCE_METERS,
+                            mask,
+                            QueryTriggerInteraction.Ignore);
+                    }
+
+                    System.Numerics.Vector3 up = EscapeArtistMovementRules.TiltUp(
+                        ToNumerics(hipGround.point), ToNumerics(hipGround.normal), footHit, ToNumerics(footGround.point));
+                    targetUp = new Vector3(up.X, up.Y, up.Z);
                 }
 
-                Vector3 sampledNormal = groundHit.normal.sqrMagnitude > 0.0001f
-                    ? groundHit.normal.normalized
-                    : Vector3.up;
-                if (!_groundNormalInitialized)
-                {
-                    _smoothedGroundNormal = sampledNormal;
-                    _groundNormalInitialized = true;
-                }
+                _smoothedUp = Vector3.Slerp(
+                    _smoothedUp, targetUp, EscapeArtistMovementRules.SmoothingBlend(Time.deltaTime)).normalized;
+                _presentationRoot.rotation = Quaternion.FromToRotation(Vector3.up, _smoothedUp) * baseWorldRotation;
+
+                float target = EscapeArtistMovementRules.PinTarget(groundHit, rootY, hipGround.point.y, baseWorldPosition.y);
+                _offset = EscapeArtistMovementRules.PinOffset(_offset, target, rootY, HipsY(), Time.deltaTime);
+                _presentationRoot.position = new Vector3(baseWorldPosition.x, baseWorldPosition.y + _offset, baseWorldPosition.z);
+
+                if (groundHit)
+                    LogGate("applied", hipGround.point.y, _offset, _smoothedUp);
                 else
-                {
-                    float blend = 1f - Mathf.Exp(-REMOTE_SLIDE_NORMAL_RESPONSE * Time.deltaTime);
-                    _smoothedGroundNormal =
-                        Vector3.Slerp(_smoothedGroundNormal, sampledNormal, blend).normalized;
-                }
-
-                _presentationRoot.rotation =
-                    Quaternion.FromToRotation(Vector3.up, _smoothedGroundNormal)
-                    * baseWorldRotation;
-                _presentationRoot.position = new Vector3(
-                    baseWorldPosition.x,
-                    groundHit.point.y + REMOTE_SLIDE_GROUND_CLEARANCE_METERS,
-                    baseWorldPosition.z);
-
-                LogGate(
-                    "applied",
-                    groundHit.point.y,
-                    _presentationRoot.position.y - baseWorldPosition.y,
-                    _smoothedGroundNormal);
+                    LogGate("ground_miss");
+                return true;
             }
 
             internal void Restore()
@@ -1545,6 +1819,18 @@ namespace Y4NGZUpgrades.Patches
 
                 _presentationRoot.localPosition = _baseLocalPosition;
                 _presentationRoot.localRotation = _baseLocalRotation;
+            }
+
+            // The hips' world height with the metarig still at its base height; without the bone
+            // the hip floor never binds.
+            private float HipsY()
+            {
+                return _hips != null ? _hips.position.y : float.PositiveInfinity;
+            }
+
+            private static System.Numerics.Vector3 ToNumerics(Vector3 value)
+            {
+                return new System.Numerics.Vector3(value.x, value.y, value.z);
             }
 
             private void LogGate(
@@ -1564,27 +1850,6 @@ namespace Y4NGZUpgrades.Patches
                     $"presentationDeltaY={presentationDeltaY:0.######} " +
                     $"groundNormal=({groundNormal.x:0.######},{groundNormal.y:0.######},{groundNormal.z:0.######}).");
             }
-
-            private static Transform ResolveBodyMetarig(PlayerControllerB player)
-            {
-                if (player == null)
-                    return null;
-
-                foreach (Transform transform in player.GetComponentsInChildren<Transform>(true))
-                {
-                    if (string.Equals(transform.name, "metarig", StringComparison.Ordinal)
-                        && transform.parent != null
-                        && string.Equals(
-                            transform.parent.name,
-                            "ScavengerModel",
-                            StringComparison.Ordinal))
-                    {
-                        return transform;
-                    }
-                }
-
-                return null;
-            }
         }
 
         private static PlayerControllerB ResolvePlayer(ulong playerClientId)
@@ -1603,13 +1868,21 @@ namespace Y4NGZUpgrades.Patches
             return null;
         }
 
-        private static bool IsLocalPlayer(PlayerControllerB player)
+        // #701 S12a latency probe helpers; called only while EscapeArtistLatencyProbe.Enabled.
+        private static void ProbeSlideSend(string messageName, ulong playerClientId)
         {
-            if (player == null)
-                return false;
+            PlayerControllerB player = ResolvePlayer(playerClientId);
+            EscapeArtistLatencyProbe.Mark(
+                "send",
+                EscapeProbeKind.Slide,
+                playerClientId,
+                player != null ? EscapeArtistLatencyProbe.RoleFor(player) : EscapeProbeRole.Owner,
+                ProbeSlideMessageExtra(messageName));
+        }
 
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
+        private static string ProbeSlideMessageExtra(string messageName)
+        {
+            return messageName == MSG_SLIDE_STOP ? "msg=stop" : "msg=start";
         }
     }
 }

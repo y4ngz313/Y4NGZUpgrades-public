@@ -54,7 +54,6 @@ namespace Y4NGZUpgrades
             new Row("ShadowRaidDrillCompleted", ActScaling.Headline, 15),
             new Row("PestControlCompleted", ActScaling.Headline, 25),
             new Row("WasteDisposalCompleted", ActScaling.Headline, 25),
-            new Row("DefuseCorrectCode", ActScaling.Headline, 10),
             new Row("LguDataRecovered", ActScaling.Headline, LguFlatDefault("LguDataRecovered")),
             new Row("LguNestDestroyed", ActScaling.Headline, LguFlatDefault("LguNestDestroyed")),
             new Row("LguScavengerRecovered", ActScaling.Headline, LguFlatDefault("LguScavengerRecovered")),
@@ -99,17 +98,25 @@ namespace Y4NGZUpgrades
         ///
         /// A named act kind does - every one of them is published against a player who did
         /// something, scaled or not. The two outcome kinds do not: they are the very award being
-        /// gated. Neither does the unnamed bucket behind the public
+        /// gated. Neither does a crew-wide award (<paramref name="crewWide"/>): it is handed to
+        /// every player in the round, ship-sitters included, so it says nothing about what this
+        /// player did. Neither does the unnamed bucket behind the public
         /// <c>ProgressionApi.AwardContractXp</c> surface, which names no event and could be
         /// granted by any mod for any reason, including to a player who never left the ship; it
         /// keeps its XP and its place in the report reconciliation, it just proves nothing about
-        /// participation.
+        /// participation. Nor do Contracted's side objectives (<see cref="SideObjectiveXpPolicy"/>):
+        /// they are not contract work, and a completion pays every player, ship-sitters included.
+        /// Nor does Contracted's contract reward XP (<see cref="ContractRewardXpPolicy"/>), with or
+        /// without its crew flag: the reward pays every player, ship-sitters included.
         /// </summary>
-        internal static bool CountsAsParticipation(string eventKind)
+        internal static bool CountsAsParticipation(string eventKind, bool crewWide)
         {
-            return !string.IsNullOrWhiteSpace(eventKind)
+            return !crewWide
+                   && !string.IsNullOrWhiteSpace(eventKind)
                    && !string.Equals(eventKind, "ContractCompleted", StringComparison.Ordinal)
-                   && !string.Equals(eventKind, "ContractFailed", StringComparison.Ordinal);
+                   && !string.Equals(eventKind, "ContractFailed", StringComparison.Ordinal)
+                   && !SideObjectiveXpPolicy.IsSideObjectiveKind(eventKind)
+                   && !ContractRewardXpPolicy.IsKind(eventKind);
         }
 
         private static int LguFlatDefault(string kind)

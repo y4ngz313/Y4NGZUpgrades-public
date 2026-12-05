@@ -6,14 +6,14 @@ using TMPro;
 using UnityEngine;
 using UnityEngine.Networking;
 using UnityEngine.UI;
+using Y4NGZUpgrades.UITheme;
 
 namespace Y4NGZUpgrades
 {
     internal static class ProgressionXpBarUi
     {
-        private const string MarksCounterName = "Y4NGZ_TokensGrantedCounter";
-        private const string MarksStripName = "Y4NGZ_TokensGrantedExtension";
-        private const string LegacyMarksStripName = "Y4NGZ_MarksGrantedStrip";
+        private const string MarksCounterName = TokenStripText.CounterName;
+        private const string MarksStripName = TokenStripText.StripName;
         private const string MarksSoundFileName = "juniorsoundays-ui-sound-67-527859.mp3";
         private const float MarksStripHeight = 52f;
         private const float MarksStripVerticalGap = 10f;
@@ -29,6 +29,12 @@ namespace Y4NGZUpgrades
         private static AudioSource _ownedLevellingAudio;
         private static AudioSource _ownedUiAudio;
         private static readonly Vector3[] TokenStripWorldCorners = new Vector3[4];
+
+        // A HUD theme restyles the token strip through this slot (#1523); unbound, it draws the
+        // stock look. The bound strip is kept so only its own destroy unbinds it.
+        private static readonly OptionalHudSurfaceSlot TokenStripSlot =
+            OptionalHudSurfaces.CreateSlot(OptionalHudSurfaces.TokenStrip);
+        private static Transform _boundTokenStrip;
 
         private static MonoBehaviour _coroutineHost;
         private static AudioClip _marksGrantedClip;
@@ -89,7 +95,15 @@ namespace Y4NGZUpgrades
                     new[] { typeof(HUDManager) },
                     null);
                 if (method == null)
+                {
+                    ProgressionPatches.WarnOptionalMissing(
+                        "Progression",
+                        "ContractPerformanceReportUi.ShouldHoldXpPresentation(HUDManager)",
+                        OptionalPluginCapabilities.ContractedGuid,
+                        "Contracted",
+                        "the XP/token presentation uses the standalone level box and does not wait for the Company performance report");
                     return;
+                }
 
                 ShouldDeferPresentation = hud =>
                 {
@@ -97,16 +111,29 @@ namespace Y4NGZUpgrades
                     {
                         return method.Invoke(null, new object[] { hud }) is bool hold && hold;
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        WarnReportHoldFailed(ex);
                         return false;
                     }
                 };
                 Plugin.Log?.LogInfo("[Progression] XP/token presentation gated behind the Company performance report.");
             }
-            catch
+            catch (Exception ex)
             {
+                WarnReportHoldFailed(ex);
             }
+        }
+
+        private static void WarnReportHoldFailed(Exception ex)
+        {
+            ProgressionPatches.WarnOptionalThrew(
+                "Progression",
+                "Company performance-report hold",
+                ex,
+                OptionalPluginCapabilities.ContractedGuid,
+                "Contracted",
+                "the XP/token presentation does not wait for the report");
         }
 
         internal static bool IsPresentationActive => _animationCoroutine != null;
@@ -244,15 +271,7 @@ namespace Y4NGZUpgrades
                 bool parked = false;
                 while (Time.realtimeSinceStartup - deferStart < DeferPresentationFailsafeSeconds)
                 {
-                    bool hold;
-                    try
-                    {
-                        hold = ShouldDeferPresentation(hud);
-                    }
-                    catch
-                    {
-                        hold = false;
-                    }
+                    bool hold = ShouldDeferPresentation(hud);
 
                     if (!hold)
                         break;
@@ -666,6 +685,8 @@ namespace Y4NGZUpgrades
             TextMeshProUGUI counter = hud.playerLevelXPCounter;
             if (counter != null)
                 counter.text = $"<color=#ffff00>{xp} XP</color>";
+
+            RoundEndRankBridge.PublishLevel(rankIndex, RankCatalog.Count, xp, rank.StartXp, rank.EndXp);
         }
 
         private static void OnAnimatedRankUp(
@@ -708,6 +729,7 @@ namespace Y4NGZUpgrades
             if (existing != null)
             {
                 UpdateMarksStripLayout(existing.transform.parent, levelUpBox);
+                BindTokenStrip(existing.transform.parent);
                 return existing;
             }
 
@@ -746,7 +768,18 @@ namespace Y4NGZUpgrades
             text.color = new Color(1f, 0.86f, 0.24f, 1f);
             text.characterSpacing = 0f;
             strip.SetActive(false);
+            BindTokenStrip(strip.transform);
             return text;
+        }
+
+        // Binds after the counter exists, so the theme finds every strip part on attach.
+        private static void BindTokenStrip(Transform strip)
+        {
+            if (strip == null || strip.name != MarksStripName)
+                return;
+
+            TokenStripSlot.Bind(strip);
+            _boundTokenStrip = strip;
         }
 
         private static GameObject EnsureMarksStrip(RectTransform levelUpBox)
@@ -821,6 +854,9 @@ namespace Y4NGZUpgrades
 
             rect.localScale = Vector3.one;
             rect.localRotation = Quaternion.identity;
+
+            // After the stock writes, so the theme re-reads them as the new stock values.
+            TokenStripSlot.Refresh();
         }
 
         private static bool HasCanvasRoomBelow(RectTransform levelUpBox)
@@ -875,26 +911,13 @@ namespace Y4NGZUpgrades
 
         private static RectTransform FindVanillaLevelUpBox(HUDManager hud)
         {
-            GameObject levelUpBox = GameObject.Find("/Systems/UI/Canvas/EndgameStats/LevelUp/LevelUpBox");
-            if (levelUpBox != null && levelUpBox.TryGetComponent(out RectTransform directRect))
-                return directRect;
+            // The level-up animator sits on the LevelUp object, whose child is the box; a child
+            // lookup finds it while it is inactive.
+            Animator levelUp = hud != null ? hud.playerLevelBoxAnimator : null;
+            if (levelUp != null && levelUp.transform.Find("LevelUpBox") is RectTransform box)
+                return box;
 
-            RectTransform fieldRoot = FindCommonRankPanelRoot(hud);
-            if (fieldRoot != null)
-                return fieldRoot;
-
-            GameObject[] all = Resources.FindObjectsOfTypeAll<GameObject>();
-            for (int i = 0; i < all.Length; i++)
-            {
-                GameObject obj = all[i];
-                if (obj == null || obj.name != "LevelUpBox")
-                    continue;
-
-                if (obj.TryGetComponent(out RectTransform rect))
-                    return rect;
-            }
-
-            return null;
+            return FindCommonRankPanelRoot(hud);
         }
 
         private static RectTransform FindCommonRankPanelRoot(HUDManager hud)
@@ -1010,7 +1033,9 @@ namespace Y4NGZUpgrades
         private static void HideMarksCounter(HUDManager hud)
         {
             SetMarksCounter(FindMarksCounter(hud), 0, visible: false);
-            SetAllTokenStripsActive(hud, false);
+            Transform strip = LiveBoundTokenStrip();
+            if (strip != null)
+                strip.gameObject.SetActive(false);
         }
 
         private static void SetMarksCounter(TextMeshProUGUI counter, int marks, bool visible)
@@ -1031,47 +1056,35 @@ namespace Y4NGZUpgrades
             if (marks <= 0)
                 return;
 
-            counter.text = marks == 1
-                ? "<color=#ffff00>1 TOKEN GRANTED</color>"
-                : $"<color=#ffff00>{marks} TOKENS GRANTED</color>";
+            // Y4NGZUI VisorFrameRoundEndPage.Tokens reads this text; check U1-TK1 pins it.
+            counter.text = TokenStripText.Counter(marks);
         }
 
+        // Upgrades builds one token strip and keeps it bound; a bound strip under any other
+        // parent than the level box is stale and goes.
         private static void RemoveMisplacedTokenStrips(Transform expectedParent)
         {
-            if (expectedParent == null)
+            Transform bound = LiveBoundTokenStrip();
+            if (expectedParent == null || bound == null || bound.parent == expectedParent)
                 return;
 
-            RectTransform[] transforms = Resources.FindObjectsOfTypeAll<RectTransform>();
-            for (int i = 0; i < transforms.Length; i++)
-            {
-                Transform transform = transforms[i];
-                if (!IsTokenStripName(transform.name))
-                    continue;
-
-                if (transform.parent == expectedParent)
-                    continue;
-
-                transform.gameObject.SetActive(false);
-                UnityEngine.Object.Destroy(transform.gameObject);
-            }
+            // The theme restores the stock strip before it goes.
+            TokenStripSlot.Unbind();
+            _boundTokenStrip = null;
+            bound.gameObject.SetActive(false);
+            UnityEngine.Object.Destroy(bound.gameObject);
         }
 
-        private static void SetAllTokenStripsActive(HUDManager hud, bool active)
+        // The bound strip, or null once its HUD died: that binding is dropped.
+        private static Transform LiveBoundTokenStrip()
         {
-            RectTransform[] transforms = Resources.FindObjectsOfTypeAll<RectTransform>();
-            for (int i = 0; i < transforms.Length; i++)
+            if (_boundTokenStrip == null && !ReferenceEquals(_boundTokenStrip, null))
             {
-                Transform transform = transforms[i];
-                if (IsTokenStripName(transform.name))
-                    transform.gameObject.SetActive(active);
+                TokenStripSlot.Unbind();
+                _boundTokenStrip = null;
             }
-        }
 
-        private static bool IsTokenStripName(string name)
-        {
-            return string.Equals(name, MarksStripName, StringComparison.Ordinal)
-                || string.Equals(name, LegacyMarksStripName, StringComparison.Ordinal)
-                || string.Equals(name, "Y4NGZ_MarksGrantedExtension", StringComparison.Ordinal);
+            return _boundTokenStrip;
         }
 
         private static void EnsureMarksSoundLoading()

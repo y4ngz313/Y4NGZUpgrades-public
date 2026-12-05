@@ -13,352 +13,308 @@ namespace Y4NGZUpgrades.Patches
 {
     internal static partial class FieldTabletScreenRuntime
     {
+        private static FieldTabletOpsInputs _opsInputs;
+        private static FieldTabletFacilityInputs _facilityInputs;
+        private static FieldTabletCameraEntry[] _cameraEntries = Array.Empty<FieldTabletCameraEntry>();
+        private static readonly Dictionary<int, string> CameraLabels = new Dictionary<int, string>();
+        private static readonly List<string> FormattedStashCodes = new List<string>();
+        private static readonly FieldTabletScrapSet<GrabbableObject> SweptScrap = new FieldTabletScrapSet<GrabbableObject>(64);
+
         private static void HandleMainframeInputs(PlayerControllerB player, bool up, bool down, bool activate, bool back, Action fireTabletActionGesture)
         {
-            BuildMainframeRows(player);
-            int count = MainframeRows.Count;
-            if (count > 0)
-            {
-                _mainframeSelection = Mathf.Clamp(_mainframeSelection, 0, count - 1);
-                if (up)
-                {
-                    _mainframeSelection = (_mainframeSelection - 1 + count) % count;
-                    FieldTabletAudio.PlayMovement();
-                }
-                if (down)
-                {
-                    _mainframeSelection = (_mainframeSelection + 1) % count;
-                    FieldTabletAudio.PlayMovement();
-                }
-            }
-            else
-            {
-                _mainframeSelection = 0;
-            }
-
             if (back)
             {
-                if (_uplinkChannelActive)
+                if (_mode == TabletScreenMode.Crew)
                 {
-                    _uplinkChannelActive = false;
-                    _uplinkProgress = 0f;
-                    _mainframeStatus = "UPLINK ABORTED";
-                    FieldTabletAudio.PlayBack();
+                    _mode = TabletScreenMode.Ops;
+                    ResetListSelection();
                 }
-                else if (_mainframeView != MainframeView.Root)
+                else if (_mode == TabletScreenMode.Facility && _uplinkChannelActive)
+                    AbortUplink();
+                else if (_mode == TabletScreenMode.Facility && _mainframeView != MainframeView.Root)
                 {
                     _mainframeView = MainframeView.Root;
-                    _mainframeSelection = 0;
-                    _mainframeWindowStart = 0;
-                    _nextMainframeRowsRefreshAt = 0f;
-                    fireTabletActionGesture?.Invoke();
-                    FieldTabletAudio.PlayBack();
+                    ResetListSelection();
                 }
+                else
+                    return;
+                fireTabletActionGesture?.Invoke();
+                FieldTabletAudio.PlayBack();
                 return;
             }
 
-            if (!activate || count == 0 || _mainframeSelection >= count)
-                return;
-
-            BuildMainframeRows(player, force: true);
-            count = MainframeRows.Count;
-            if (count == 0 || _mainframeSelection >= count)
-                return;
-
-            MainframeRow row = MainframeRows[_mainframeSelection];
-            if (!row.Enabled)
+            int count = _mode == TabletScreenMode.Crew ? CrewRows.Count : MainframeRows.Count;
+            if (up || down)
             {
-                _mainframeStatus = row.Detail;
-                FieldTabletAudio.PlaySelect();
+                _mainframeSelection = FieldTabletListWindow.Wrap(_mainframeSelection, down ? 1 : -1, count);
+                _nextDynamicTextRefreshAt = 0f;
+                FieldTabletAudio.PlayMovement();
+            }
+            if (!activate)
+                return;
+
+            // Re-observe before an action; the cached rows still drive ordinary input frames.
+            RefreshListRows(player);
+            if (_mode == TabletScreenMode.Crew)
+            {
+                LocateSelectedCrew(player, fireTabletActionGesture);
                 return;
             }
-
-            ActivateMainframeRow(player, row, fireTabletActionGesture);
+            if (_mainframeSelection >= MainframeRows.Count)
+                return;
+            FieldTabletRowSpec row = MainframeRows[_mainframeSelection];
+            if (!row.Enabled)
+                return;
+            ActivateMainframeRow(row, fireTabletActionGesture);
         }
 
-        // F-TABLET-4: no cooldown mirror is set here. The request is only a request; the mirrors
-        // are set in OnMainframeActionResult from the host's reply, so a refused press does not
-        // lock this client's row out for a cooldown the host never started.
-        private static void ActivateMainframeRow(PlayerControllerB player, MainframeRow row, Action fireTabletActionGesture)
+        private static void ResetListSelection()
         {
-            if (row.Action == FieldTabletMainframeAction.EstablishUplink)
-                FieldTabletAudio.PlayHack();
-            else
-                FieldTabletAudio.PlaySelect();
+            _mainframeSelection = 0;
+            _mainframeWindowStart = 0;
+            _nextDynamicTextRefreshAt = 0f;
+        }
 
+        private static void AbortUplink()
+        {
+            _uplinkChannelActive = false;
+            _uplinkProgress = 0f;
+            _nextDynamicTextRefreshAt = 0f;
+        }
+
+        // Requests do not change cooldown mirrors. Only OnMainframeActionResult does that.
+        private static void ActivateMainframeRow(in FieldTabletRowSpec row, Action fireTabletActionGesture)
+        {
             switch (row.Action)
             {
-                case FieldTabletMainframeAction.EstablishUplink:
-                    if (_uplinkChannelActive)
-                        return;
+                case FieldTabletRowAction.ScrapCheck:
+                    RefreshScrapCheck();
+                    break;
+                case FieldTabletRowAction.OpenCrew:
+                    _mode = TabletScreenMode.Crew;
+                    ResetListSelection();
+                    break;
+                case FieldTabletRowAction.EstablishUplink:
                     _uplinkChannelActive = true;
                     _uplinkProgress = 0f;
-                    _mainframeStatus = "UPLINKING";
-                    fireTabletActionGesture?.Invoke();
+                    FieldTabletAudio.PlayHack();
                     break;
-                case FieldTabletMainframeAction.OpenStashCodes:
+                case FieldTabletRowAction.OpenStashCodes:
                     _mainframeView = MainframeView.StashCodes;
-                    _mainframeSelection = 0;
-                    _mainframeWindowStart = 0;
-                    _nextMainframeRowsRefreshAt = 0f;
-                    fireTabletActionGesture?.Invoke();
+                    ResetListSelection();
                     break;
-                case FieldTabletMainframeAction.ScrapCheck:
-                    RefreshScrapCheck();
-                    _mainframeStatus = _scrapCheckResult;
-                    fireTabletActionGesture?.Invoke();
-                    break;
-                case FieldTabletMainframeAction.OpenCameras:
+                case FieldTabletRowAction.OpenCameras:
                     _mainframeView = MainframeView.Cameras;
-                    _mainframeSelection = 0;
-                    _mainframeWindowStart = 0;
-                    _nextMainframeRowsRefreshAt = 0f;
-                    fireTabletActionGesture?.Invoke();
+                    ResetListSelection();
                     break;
-                case FieldTabletMainframeAction.DisableCamera:
-                    FieldTabletMainframeNet.RequestCameraDisable(row.CameraId);
-                    _mainframeStatus = FieldTabletLayout.ShutdownSentPrefix + FieldTabletLayout.FitChars(row.Label,
-                        FieldTabletLayout.MaxChars(FieldTabletLayout.MainframeStatus) - FieldTabletLayout.ShutdownSentPrefix.Length);
-                    fireTabletActionGesture?.Invoke();
+                case FieldTabletRowAction.DisableCamera:
+                    FieldTabletMainframeNet.RequestCameraDisable(row.Payload);
                     break;
-                case FieldTabletMainframeAction.AlarmToggle:
+                case FieldTabletRowAction.AlarmToggle:
                     FieldTabletMainframeNet.RequestAlarm(CompanyIsAlarmOn() ? FieldTabletMainframeNet.AlarmOpOff : FieldTabletMainframeNet.AlarmOpOn);
-                    _mainframeStatus = "ALARM TOGGLE SENT";
-                    fireTabletActionGesture?.Invoke();
                     break;
-                case FieldTabletMainframeAction.AlarmSilence:
+                case FieldTabletRowAction.AlarmSilence:
                     FieldTabletMainframeNet.RequestAlarm(FieldTabletMainframeNet.AlarmOpSilence);
-                    _mainframeStatus = "SILENCE SENT";
-                    fireTabletActionGesture?.Invoke();
                     break;
-                case FieldTabletMainframeAction.Lockdown:
+                case FieldTabletRowAction.Lockdown:
                     FieldTabletMainframeNet.RequestLockdown(!CompanyIsLockdownActive());
-                    _mainframeStatus = "LOCKDOWN REQUEST SENT";
-                    fireTabletActionGesture?.Invoke();
                     break;
-                case FieldTabletMainframeAction.DisableTraps:
-                    FieldTabletMainframeNet.RequestTrapsDisable();
-                    _mainframeStatus = "TRAP SHUTDOWN SENT";
-                    fireTabletActionGesture?.Invoke();
-                    break;
+                default:
+                    return;
             }
+            _nextDynamicTextRefreshAt = 0f;
+            if (row.Action != FieldTabletRowAction.EstablishUplink)
+                FieldTabletAudio.PlaySelect();
+            fireTabletActionGesture?.Invoke();
         }
 
-        // Row tier gates live in FieldTabletMainframeRowPlan.RequiredTier.
-        private static int GetFieldOperationsTier()
+        private static void RefreshListRows(PlayerControllerB player)
         {
-            return FieldOperationsUpgrade.GetTier();
+            switch (_mode)
+            {
+                case TabletScreenMode.Ops: RefreshOpsRows(); break;
+                case TabletScreenMode.Crew: RefreshCrewRows(player); break;
+                case TabletScreenMode.Facility: RefreshFacilityRows(player); break;
+            }
+            int count = _mode == TabletScreenMode.Crew ? CrewRows.Count : MainframeRows.Count;
+            _mainframeSelection = count > 0 ? Mathf.Clamp(_mainframeSelection, 0, count - 1) : 0;
+            _mainframeWindowStart = FieldTabletListWindow.Resolve(_mainframeWindowStart, _mainframeSelection, count, FieldTabletLayout.VisibleRows);
         }
 
-        // Row rebuilds are throttled like the rest of the tablet text refreshes;
-        // activations force a rebuild so Enter always acts on fresh data.
-        private static void BuildMainframeRows(PlayerControllerB player, bool force = false)
+        private static void RefreshOpsRows()
         {
-            float time = Time.unscaledTime;
-            if (!force && MainframeRows.Count > 0 && time < _nextMainframeRowsRefreshAt)
-                return;
-            _nextMainframeRowsRefreshAt = time + TabletDynamicTextRefreshInterval;
+            _opsInputs.CrewAlive = 0;
+            _opsInputs.CrewTotal = 0;
+            PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
+            if (players != null)
+            {
+                for (int i = 0; i < players.Length; i++)
+                {
+                    PlayerControllerB member = players[i];
+                    if (member == null || (!member.isPlayerControlled && !member.isPlayerDead))
+                        continue;
+                    _opsInputs.CrewTotal++;
+                    if (member.isPlayerControlled && !member.isPlayerDead)
+                        _opsInputs.CrewAlive++;
+                }
+            }
+            _opsInputs.ThreatsInside = 0;
+            List<EnemyAI> enemies = RoundManager.Instance?.SpawnedEnemies;
+            if (enemies != null)
+            {
+                for (int i = 0; i < enemies.Count; i++)
+                {
+                    EnemyAI enemy = enemies[i];
+                    if (enemy != null && !enemy.isEnemyDead && !enemy.isOutside)
+                        _opsInputs.ThreatsInside++;
+                }
+            }
+            TimeOfDay day = TimeOfDay.Instance;
+            _opsInputs.QuotaKnown = day != null;
+            _opsInputs.QuotaFulfilled = day != null ? day.quotaFulfilled : 0;
+            _opsInputs.ProfitQuota = day != null ? day.profitQuota : 0;
+            _opsInputs.ShipScrapValue = SumShipScrapValue();
+            FieldTabletOpsPlan.Build(_opsInputs, MainframeRows);
+        }
 
-            MainframeRows.Clear();
-            RefreshActivateKeyText();
-            bool cctv = IsCompanyPresent();
+        private static FieldTabletUplinkPhase UplinkPhase => _uplinkEstablished
+            ? FieldTabletUplinkPhase.Linked : _uplinkChannelActive ? FieldTabletUplinkPhase.Linking : FieldTabletUplinkPhase.None;
 
-            // The stash and camera views only exist with LethalCCTV; without it they fall back
-            // to the root list rather than showing a dead row.
-            if (_mainframeView != MainframeView.Root && !cctv)
+        private static void RefreshFacilityRows(PlayerControllerB player)
+        {
+            _facilityInputs = new FieldTabletFacilityInputs
+            {
+                Tier = FieldOperationsUpgrade.GetTier(),
+                InFacility = player != null && !player.isPlayerDead && player.isInsideFactory,
+                Uplink = UplinkPhase,
+                UplinkProgress = _uplinkProgress,
+                UplinkSecondsLeft = FieldTabletFacilityPlan.UplinkSeconds * (1f - _uplinkProgress),
+                AlarmCooldownSeconds = _alarmReadyAt - Time.unscaledTime,
+                LockdownCooldownSeconds = _lockdownReadyAt - Time.unscaledTime
+            };
+            if (_facilityInputs.Uplink != FieldTabletUplinkPhase.Linked)
             {
                 _mainframeView = MainframeView.Root;
-                _mainframeSelection = 0;
-                _mainframeWindowStart = 0;
-            }
-            if (_mainframeView == MainframeView.StashCodes)
-            {
-                BuildStashCodeRows();
+                FieldTabletFacilityPlan.BuildRoot(_facilityInputs, MainframeRows);
                 return;
             }
+
+            // These optional-provider reads are reached only on the gated FACILITY tab.
+            IReadOnlyList<int> codes = OptionalCctvBridge.GetStashCodes();
+            _facilityInputs.StashCodeCount = codes?.Count ?? 0;
+            IReadOnlyList<int> ids = OptionalCctvBridge.GetCameraIds();
+            int cameraCount = ids?.Count ?? 0;
+            if (_cameraEntries.Length < cameraCount)
+                Array.Resize(ref _cameraEntries, cameraCount);
+            for (int i = 0; i < cameraCount; i++)
+            {
+                int id = ids[i];
+                bool offline = CompanyIsCameraDisabled(id);
+                if (!CameraLabels.TryGetValue(id, out string label))
+                {
+                    label = CompanyGetCameraLabel(id);
+                    CameraLabels.Add(id, label);
+                }
+                _cameraEntries[i] = new FieldTabletCameraEntry { Id = id, Label = label, Offline = offline };
+                if (!offline)
+                    _facilityInputs.CamerasOnline++;
+            }
+            _facilityInputs.AlarmOn = CompanyIsAlarmOn();
+            _facilityInputs.MainframeHacked = CompanyIsMainframeHacked();
+            _facilityInputs.SecurityAlarmActive = CompanyIsSecurityAlarmActive();
+            _facilityInputs.LockdownActive = CompanyIsLockdownActive();
+
             if (_mainframeView == MainframeView.Cameras)
+                FieldTabletFacilityPlan.BuildCameras(_cameraEntries, cameraCount, _cameraDisableReadyAt - Time.unscaledTime, MainframeRows);
+            else if (_mainframeView == MainframeView.StashCodes)
             {
-                BuildCameraRows(time);
-                return;
-            }
-
-            FieldTabletMainframeRootInputs inputs = new FieldTabletMainframeRootInputs
-            {
-                CctvPresent = cctv,
-                Tier = GetFieldOperationsTier(),
-                InFacility = player != null && player.isInsideFactory && !player.isPlayerDead,
-                UplinkEstablished = _uplinkEstablished,
-                UplinkChannelActive = _uplinkChannelActive,
-                UplinkProgress = _uplinkProgress,
-                UplinkReadyDetail = _uplinkReadyDetail,
-                ScrapCheckResult = _scrapCheckResult,
-                AlarmCooldownSeconds = _alarmReadyAt - time,
-                LockdownCooldownSeconds = _lockdownReadyAt - time,
-                TrapsCooldownSeconds = _trapsReadyAt - time
-            };
-            if (cctv)
-            {
-                inputs.AlarmOn = CompanyIsAlarmOn();
-                inputs.MainframeHacked = CompanyIsMainframeHacked();
-                inputs.SecurityAlarmActive = CompanyIsSecurityAlarmActive();
-                inputs.LockdownActive = CompanyIsLockdownActive();
-            }
-
-            FieldTabletMainframeRowPlan.BuildRoot(inputs, MainframeRootSpecs);
-            for (int i = 0; i < MainframeRootSpecs.Count; i++)
-            {
-                FieldTabletMainframeRowSpec spec = MainframeRootSpecs[i];
-                MainframeRows.Add(new MainframeRow
+                FormattedStashCodes.Clear();
+                for (int i = 0; i < _facilityInputs.StashCodeCount; i++)
                 {
-                    Label = spec.Label,
-                    Detail = spec.Detail,
-                    Enabled = spec.Enabled,
-                    Action = spec.Action
-                });
+                    int code = codes[i];
+                    if (!StashCodeLabels.TryGetValue(code, out string formatted))
+                    {
+                        formatted = OptionalCctvBridge.FormatStashCode(code);
+                        StashCodeLabels.Add(code, formatted);
+                    }
+                    FormattedStashCodes.Add(formatted);
+                }
+                FieldTabletFacilityPlan.BuildStashCodes(FormattedStashCodes, MainframeRows);
             }
+            else
+                FieldTabletFacilityPlan.BuildRoot(_facilityInputs, MainframeRows);
         }
 
-        // Only reached with LethalCCTV present; BuildMainframeRows returns to the root first.
-        private static void BuildStashCodeRows()
-        {
-            if (!_uplinkEstablished)
-            {
-                MainframeRows.Add(new MainframeRow
-                {
-                    Label = "STASH CODES",
-                    Detail = "NO UPLINK",
-                    Enabled = false,
-                    Action = FieldTabletMainframeAction.None
-                });
-                return;
-            }
-
-            int added = AppendStashCodeRows();
-            if (added == 0)
-            {
-                MainframeRows.Add(new MainframeRow
-                {
-                    Label = "NO CODES ON FILE",
-                    Detail = string.Empty,
-                    Enabled = false,
-                    Action = FieldTabletMainframeAction.None
-                });
-            }
-        }
-
-        // Only reached with LethalCCTV present; BuildMainframeRows returns to the root first.
-        private static void BuildCameraRows(float now)
-        {
-            if (!_uplinkEstablished)
-            {
-                MainframeRows.Add(new MainframeRow
-                {
-                    Label = "CAMERAS",
-                    Detail = "NO UPLINK",
-                    Enabled = false,
-                    Action = FieldTabletMainframeAction.None
-                });
-                return;
-            }
-
-            MainframeCameraIdBuffer.Clear();
-            CompanyCollectCameraIds(MainframeCameraIdBuffer);
-            if (MainframeCameraIdBuffer.Count == 0)
-            {
-                MainframeRows.Add(new MainframeRow
-                {
-                    Label = "NO CAMERAS FOUND",
-                    Detail = string.Empty,
-                    Enabled = false,
-                    Action = FieldTabletMainframeAction.None
-                });
-                return;
-            }
-
-            bool coolingDown = now < _cameraDisableReadyAt;
-            for (int i = 0; i < MainframeCameraIdBuffer.Count; i++)
-            {
-                int id = MainframeCameraIdBuffer[i];
-                bool disabled = CompanyIsCameraDisabled(id);
-                MainframeRows.Add(new MainframeRow
-                {
-                    Label = ResolveCameraRowLabel(id),
-                    Detail = disabled ? "OFFLINE"
-                        : coolingDown ? FieldTabletMainframeRowPlan.FormatCooldown(_cameraDisableReadyAt - now)
-                        : _cameraOffDetail,
-                    Enabled = !disabled && !coolingDown,
-                    Action = FieldTabletMainframeAction.DisableCamera,
-                    CameraId = id
-                });
-            }
-        }
-
-        private static string ResolveCameraRowLabel(int cameraId)
-        {
-            string source = CompanyGetCameraLabel(cameraId);
-            if (CameraRowLabels.TryGetValue(cameraId, out KeyValuePair<string, string> cached)
-                && string.Equals(cached.Key, source, StringComparison.Ordinal))
-                return cached.Value;
-
-            string label = string.IsNullOrWhiteSpace(source) ? "CAM_" + cameraId : source;
-            string display = FieldTabletLayout.FitChars(label.ToUpperInvariant(), FieldTabletLayout.MaxChars(FieldTabletLayout.RowLabel));
-            CameraRowLabels[cameraId] = new KeyValuePair<string, string>(source, display);
-            return display;
-        }
-
-        // Rebind-aware "[<activate>]" details for the uplink and camera rows. EffectivePath is a
-        // stored string, so the per-refresh compare allocates nothing; the details are rebuilt
-        // only when the binding changes.
-        private static void RefreshActivateKeyText()
-        {
-            InputAction activate = Gui.Plugin.Keybinds?.TabletActivate;
-            string path = Gui.UpgradeInput.EffectivePath(activate);
-            if (_activateBindingPath != null && string.Equals(path, _activateBindingPath, StringComparison.Ordinal))
-                return;
-
-            _activateBindingPath = path;
-            string label = Gui.UpgradeInput.DisplayLabel(activate, "ENTER");
-            _uplinkReadyDetail = "[" + label + "] " + UplinkSeconds.ToString("0") + "S";
-            _cameraOffDetail = "[" + label + "] OFF";
-        }
-
-        // Mirrors the ship terminal scan sweep (GrabbableObject + isScrap); display-only, so a local
-        // read is fine.
-        // F-TABLET-17: the total is interior scrap that is not in the ship. "Interior" is the
-        // nearest-AI-node test (FacilityPositionQuery): an item counts when its nearest AI node is
-        // an inside node. The vanilla isInFactory flag is not used - it defaults to true on the
-        // prefab and is only rewritten at an EntranceTeleport, so surface scrap reported it too.
-        // A level without interior nodes (the Company moon) has no interior and reads "$0/0".
+        // The only object sweep: OPS entry and an explicit SCRAP CHECK press. Ship and interior
+        // values share the same pass; missing interior nodes must not suppress the ship total.
+        // The swept scrap set stays live after the sweep, so the OPS tick follows items carried on and
+        // off the ship and scrap that spawns later (SumShipScrapValue, OnGrabbableStarted) without another scene search.
         private static void RefreshScrapCheck()
         {
-            int total = 0;
-            int count = 0;
+            _opsInputs.ScrapSwept = false;
+            _opsInputs.ScrapValue = 0;
+            _opsInputs.ScrapCount = 0;
+            _opsInputs.ShipScrapValue = 0;
+            SweptScrap.BeginSweep();
             try
             {
-                if (FacilityPositionQuery.CaptureNodes())
+                bool hasInterior = FacilityPositionQuery.CaptureNodes();
+                GrabbableObject[] items = UnityEngine.Object.FindObjectsByType<GrabbableObject>(FindObjectsSortMode.None);
+                for (int i = 0; i < items.Length; i++)
                 {
-                    GrabbableObject[] items = UnityEngine.Object.FindObjectsByType<GrabbableObject>(FindObjectsSortMode.None);
-                    for (int i = 0; i < items.Length; i++)
+                    GrabbableObject item = items[i];
+                    if (item == null || !item.gameObject.activeInHierarchy || item.itemProperties == null || !item.itemProperties.isScrap
+                        || TokenCoins.TokenCoin.Is(item))
+                        continue;
+                    SweptScrap.Add(item);
+                    if (item.isInShipRoom)
                     {
-                        GrabbableObject item = items[i];
-                        if (item == null || item.itemProperties == null || !item.itemProperties.isScrap)
-                            continue;
-                        if (item.isInShipRoom || item.isInElevator)
-                            continue;
-                        if (!FacilityPositionQuery.IsInsideFactoryCaptured(item.transform.position))
-                            continue;
-                        total += item.scrapValue;
-                        count++;
+                        _opsInputs.ShipScrapValue += item.scrapValue;
+                        continue;
                     }
+                    if (item.isInElevator || !hasInterior || !FacilityPositionQuery.IsInsideFactoryCaptured(item.transform.position))
+                        continue;
+                    _opsInputs.ScrapValue += item.scrapValue;
+                    _opsInputs.ScrapCount++;
                 }
-                _scrapCheckResult = "$" + total + "/" + count;
+                _opsInputs.ScrapSwept = true;
             }
             catch (Exception ex)
             {
+                SweptScrap.Clear();
                 Plugin.Log?.LogDebug("[Field Tablet] scrap check failed: " + ex.Message);
-                _scrapCheckResult = "SWEEP FAILED";
             }
         }
+
+        // Ship total over the live scrap set, same predicate as the sweep's ship branch. Items the
+        // sweep found and items that appeared later (OnGrabbableStarted) are both in the set;
+        // destroyed objects (Unity-null) are pruned, no scene search runs.
+        private static int SumShipScrapValue() => SweptScrap.Sum(ShipScrapValueOf, ScrapIsDestroyed);
+
+        private static readonly Func<GrabbableObject, int> ShipScrapValueOf = ShipScrapValue;
+        private static readonly Func<GrabbableObject, bool> ScrapIsDestroyed = IsScrapDestroyed;
+
+        private static int ShipScrapValue(GrabbableObject item)
+        {
+            if (!item.gameObject.activeInHierarchy || item.itemProperties == null || !item.itemProperties.isScrap)
+                return 0;
+            return item.isInShipRoom ? item.scrapValue : 0;
+        }
+
+        private static bool IsScrapDestroyed(GrabbableObject item) => item == null;
+
+        // GrabbableObject.Start postfix target (FieldTabletScrapStartPatch). Ignored until a sweep
+        // has made the set live and again after any clear, so no object is held across rounds.
+        internal static void OnGrabbableStarted(GrabbableObject item)
+        {
+            if (!SweptScrap.Live || item == null || item.itemProperties == null || !item.itemProperties.isScrap
+                || TokenCoins.TokenCoin.Is(item))
+                return;
+            SweptScrap.Add(item);
+        }
+
+        // Drops the held references wherever the sweep state resets (tablet open, round end, disconnect, destroy).
+        private static void ClearSweptScrapItems() => SweptScrap.Clear();
 
         // - Company reads (kept in non-inlined methods behind the presence gate so the
         //   Y4NGZCompany type references only JIT behind IsCompanyPresent()) -
@@ -367,36 +323,6 @@ namespace Y4NGZUpgrades.Patches
         // below still JIT only behind it, which is the whole point of the non-inlined wrappers.
         private static bool IsCompanyPresent() => FieldTabletCooldowns.IsCompanyPresent();
 
-        private static int AppendStashCodeRows()
-        {
-            IReadOnlyList<int> codes = OptionalCctvBridge.GetStashCodes();
-            if (codes == null)
-                return 0;
-            for (int i = 0; i < codes.Count; i++)
-            {
-                int code = codes[i];
-                if (!StashCodeLabels.TryGetValue(code, out string label))
-                {
-                    label = "CODE " + OptionalCctvBridge.FormatStashCode(code);
-                    StashCodeLabels[code] = label;
-                }
-                MainframeRows.Add(new MainframeRow
-                {
-                    Label = label,
-                    Detail = string.Empty,
-                    Enabled = false,
-                    Action = FieldTabletMainframeAction.None
-                });
-            }
-            return codes.Count;
-        }
-
-        private static void CompanyCollectCameraIds(List<int> output)
-        {
-            IReadOnlyList<int> ids = OptionalCctvBridge.GetCameraIds();
-            for (int i = 0; i < ids.Count; i++)
-                output.Add(ids[i]);
-        }
 
         private static string CompanyGetCameraLabel(int cameraId)
         {
@@ -428,31 +354,31 @@ namespace Y4NGZUpgrades.Patches
             return IsCompanyPresent() && OptionalCctvBridge.IsMainframeHacked;
         }
 
-        private static void StopHack(string reason)
-        {
-            // F-TABLET-18: `reason` used to be accepted and thrown away by every one of the seven
-            // call sites. Logging it is what makes a splice that ends early diagnosable at all.
-            if (_hackHoldActive)
-                Plugin.Log?.LogDebug("[Field Tablet] splice stopped: " + reason);
-            _hackHoldActive = false;
-            _hackTarget = default;
-            _hackProgress = 0f;
-            _hackSolvedAt = 0f;
-            _hackResult = string.Empty;
-            _hackResultFailed = false;
-            _hackStatusDetail = string.Empty;
-            if (_mode == TabletScreenMode.Hack)
-                _mode = TabletScreenMode.Scan;
-        }
-
         private static void UpdateBootState()
         {
             if (_mode != TabletScreenMode.Boot)
                 return;
 
             float elapsed = Time.unscaledTime - _openedAt;
-            if (elapsed >= BootSeconds + BootTransitionSeconds)
-                _mode = TabletScreenMode.Scan;
+            if (elapsed >= BootSeconds + BootTransitionSeconds
+                && FieldTabletLayout.TryGetTab(ViewForMode(LandingMode), out FieldTabletTab landing))
+                EnterTab(landing);
+        }
+    }
+
+    // #806: scrap that appears after the OPS sweep (round-start scrap, a later spawn) joins the
+    // tablet's live scrap set. GrabbableObject.Start runs on every peer when the item's
+    // NetworkObject spawns there, so a client receives it too. Vanilla scrap subclasses reach
+    // GrabbableObject.Start through base.Start(); CaveDwellerPhysicsProp (Maneater, not scrap) does
+    // not; a modded scrap override that skips base.Start() counts only from the next sweep.
+    [HarmonyLib.HarmonyPatch]
+    internal static class FieldTabletScrapStartPatch
+    {
+        [HarmonyLib.HarmonyPatch(typeof(GrabbableObject), "Start")]
+        [HarmonyLib.HarmonyPostfix]
+        private static void PostGrabbableStart(GrabbableObject __instance)
+        {
+            FieldTabletScreenRuntime.OnGrabbableStarted(__instance);
         }
     }
 }

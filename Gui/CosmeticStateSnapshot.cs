@@ -99,6 +99,20 @@ internal sealed class CosmeticStateSnapshot
     }
 }
 
+[Serializable]
+internal class PlayerLevelData
+{
+    public List<string> suits     = new();
+    public List<string> cosmetics = new();
+    // This entitlement migration runs once per resolved save identity. It is deliberately
+    // separate from the cosmetic list: a later external MoreCompany selection is equipment
+    // truth, not a new free entitlement.
+    public bool cosmeticInitialImportCompleted;
+    // Emotes are NOT tracked here - TooManyEmotes ships its own shop, save
+    // path (TooManyEmotes.UnlockedEmotes), and sync RPCs. The PLAYER LEVEL
+    // emote section calls SessionManager.UnlockEmoteLocal directly.
+}
+
 /// <summary>
 /// Pure one-time entitlement migration. It deliberately never consumes a provider's transient
 /// empty selection. MoreCompany can populate the catalog before asynchronously applying an
@@ -114,6 +128,15 @@ internal static class CosmeticInitialImportPolicy
         bool hasRecognizedWornId)
     {
         return providerAndSaveReady && !alreadyImported && hasRecognizedWornId;
+    }
+
+    /// <summary>
+    /// The level record a save keeps after its crew was fired: no suits, no cosmetics, and the
+    /// initial import already done, so cosmetics still worn are not handed back as owned.
+    /// </summary>
+    internal static PlayerLevelData FiredCrewResetRecord()
+    {
+        return new PlayerLevelData { cosmeticInitialImportCompleted = true };
     }
 
     internal static bool HasRecognizedWornId(

@@ -24,7 +24,8 @@ namespace Y4NGZUpgrades.Patches
 
         private static readonly HashSet<ulong> ReceivedEventIds = new HashSet<ulong>();
         private static readonly CctvStatisticsEpochGuard Epoch = new CctvStatisticsEpochGuard();
-        private static NetworkManager _registeredNetworkManager;
+        private static readonly NamedMessageLatch Latch = new NamedMessageLatch();
+        private static NetworkManager _callbackManager;
         private static ulong _nextEventId;
         private static ulong _nextEpoch;
         private static bool _epochRequestPending;
@@ -36,10 +37,10 @@ namespace Y4NGZUpgrades.Patches
             CustomMessagingManager messaging = network?.CustomMessagingManager;
             if (network == null || messaging == null || !network.IsListening)
                 return;
-            if (ReferenceEquals(_registeredNetworkManager, network))
+            if (!Latch.TryArm(messaging, network.ShutdownInProgress))
                 return;
 
-            Unregister();
+            DetachClientConnected();
             try
             {
                 messaging.RegisterNamedMessageHandler(EventMessage, OnEvent);
@@ -47,12 +48,13 @@ namespace Y4NGZUpgrades.Patches
                 if (network.IsServer)
                     messaging.RegisterNamedMessageHandler(EpochRequestMessage, OnEpochRequest);
                 network.OnClientConnectedCallback += OnClientConnected;
-                _registeredNetworkManager = network;
+                _callbackManager = network;
             }
             catch (Exception ex)
             {
                 Plugin.Log?.LogWarning("[EmployeeFile] CCTV event handler registration failed: " + ex.Message);
-                Unregister();
+                Latch.Disarm();
+                DetachClientConnected();
             }
         }
 
@@ -113,7 +115,8 @@ namespace Y4NGZUpgrades.Patches
             _epochRequestPending = false;
             _hostEpochStartedForRound = false;
             Epoch.ResetSession();
-            Unregister();
+            Latch.Disarm();
+            DetachClientConnected();
         }
 
         /// <summary>
@@ -142,9 +145,7 @@ namespace Y4NGZUpgrades.Patches
             EnsureRegistered();
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
             ResetSession();
         }
@@ -384,27 +385,11 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static void Unregister()
+        private static void DetachClientConnected()
         {
-            NetworkManager network = _registeredNetworkManager;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (messaging != null)
-            {
-                try
-                {
-                    messaging.UnregisterNamedMessageHandler(EventMessage);
-                    messaging.UnregisterNamedMessageHandler(EpochMessage);
-                    if (network.IsServer)
-                        messaging.UnregisterNamedMessageHandler(EpochRequestMessage);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogDebug("[EmployeeFile] CCTV event handler unregister failed: " + ex.Message);
-                }
-            }
-            if (network != null)
-                network.OnClientConnectedCallback -= OnClientConnected;
-            _registeredNetworkManager = null;
+            if (_callbackManager != null)
+                _callbackManager.OnClientConnectedCallback -= OnClientConnected;
+            _callbackManager = null;
         }
     }
 }

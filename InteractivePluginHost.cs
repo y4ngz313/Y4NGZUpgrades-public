@@ -1,4 +1,3 @@
-using BepInEx.Configuration;
 using BepInEx.Logging;
 using UnityEngine;
 using Y4NGZUpgrades.Interactive.Feedback;
@@ -16,28 +15,6 @@ namespace Y4NGZUpgrades.Interactive
 
         public static ManualLogSource Log { get; private set; }
 
-        public static ConfigEntry<bool> CombatFeedbackEnabled;
-        public static ConfigEntry<bool> CombatFeedbackHitMarkerEnabled;
-        public static ConfigEntry<bool> CombatFeedbackHitSoundEnabled;
-        public static ConfigEntry<bool> CombatFeedbackEnemyFlashEnabled;
-        public static ConfigEntry<bool> CombatFeedbackEnemyImpactLightEnabled;
-        // 'Weapon Crosshair Enabled' and 'Weapon Fire Pulse Enabled' moved to BetterArmory with
-        // the crosshair (#266), under the same section and key names.
-        // 'Enemy Impact VFX Enabled' was removed with EnemyHitFlash's particle burst (#125, 2026-08-03).
-        // The position-accurate creature impact in WeaponImpactEffects replaces it.
-        public static ConfigEntry<bool> CombatFeedbackEnemyImpactSoundEnabled;
-
-        // The whole 'Crosshair' section moved to BetterArmory with the crosshair (#266).
-
-
-        public static ConfigEntry<bool> WorldFeedbackEnabled;
-        // 'Interaction Reticle Enabled' stays BetterArmory-owned: its provider supplies the value
-        // to Y4NGZUI, while the retained local renderer reads it on standalone installs.
-        public static ConfigEntry<bool> WorldFeedbackScrapPickupEnabled;
-        public static ConfigEntry<bool> WorldFeedbackHighValueGlintEnabled;
-        public static ConfigEntry<bool> WorldFeedbackNearMissWhooshEnabled;
-        public static ConfigEntry<bool> WorldFeedbackScanEnhancementsEnabled;
-
         private static bool _initialized;
 
         internal static void Initialize(ManualLogSource log, MonoBehaviour coroutineHost)
@@ -48,6 +25,12 @@ namespace Y4NGZUpgrades.Interactive
             _initialized = true;
             Log = log;
             UiTheme.Initialize();
+            OptionalHudSurfaces.Info = message => Log?.LogInfo(message);
+            OptionalHudSurfaces.Warn = message => Log?.LogWarning(message);
+            RoundEndRankBridge.Info = message => Log?.LogInfo(message);
+            RoundEndRankBridge.Warn = message => Log?.LogWarning(message);
+            QuotaStatusBridge.Info = message => Log?.LogInfo(message);
+            QuotaStatusBridge.Warn = message => Log?.LogWarning(message);
             GameplayUiVisibility.Initialize();
             Y4ngzPromptOverlay.Initialize();
             GameplayHudMotion.Initialize();
@@ -78,6 +61,9 @@ namespace Y4NGZUpgrades.Interactive
             UiTheme.ProtectedSlotResolver = null;
             GameplayHudMotion.Shutdown();
             GameplayUiVisibility.Shutdown();
+            OptionalHudSurfaces.Shutdown();
+            RoundEndRankBridge.Shutdown();
+            QuotaStatusBridge.Shutdown();
             UiTheme.Shutdown();
             _initialized = false;
         }

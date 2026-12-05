@@ -23,6 +23,9 @@ namespace Y4NGZUpgrades
         /// </summary>
         internal const string CrewFanOutMarker = ".crew.";
 
+        // The fan-out player segment is ".crew.{player}"; this is what is left once the digits go.
+        private const string CrewSegment = ".crew";
+
         /// <summary>
         /// True when <paramref name="creditedClientId"/> was credited INDIVIDUALLY by this event.
         ///
@@ -64,6 +67,30 @@ namespace Y4NGZUpgrades
         {
             return !string.IsNullOrEmpty(eventId)
                 && eventId.IndexOf(CrewFanOutMarker, StringComparison.Ordinal) >= 0;
+        }
+
+        /// <summary>
+        /// The occurrence key of a per-player copy: <paramref name="eventId"/> without its trailing
+        /// player segment (<c>.{player}</c> or <c>.crew.{player}</c>), so the attributed copy and
+        /// every fan-out copy of one occurrence share a key. The round id inside the event id holds
+        /// dots, so only the end is touched. An id without a numeric tail, or with nothing before
+        /// it, is returned unchanged.
+        /// </summary>
+        internal static string WithoutPlayerTail(string eventId)
+        {
+            if (string.IsNullOrEmpty(eventId))
+                return eventId;
+
+            int digits = eventId.Length;
+            while (digits > 0 && eventId[digits - 1] >= '0' && eventId[digits - 1] <= '9')
+                digits--;
+            if (digits == eventId.Length || digits < 2 || eventId[digits - 1] != '.')
+                return eventId;
+
+            string occurrence = eventId.Substring(0, digits - 1);
+            if (occurrence.EndsWith(CrewSegment, StringComparison.Ordinal))
+                occurrence = occurrence.Substring(0, occurrence.Length - CrewSegment.Length);
+            return occurrence.Length > 0 ? occurrence : eventId;
         }
     }
 }

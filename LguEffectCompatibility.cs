@@ -1,7 +1,6 @@
 using System;
 using System.Reflection;
 using HarmonyLib;
-using Y4NGZUpgrades.Patches;
 
 namespace Y4NGZUpgrades
 {
@@ -12,30 +11,14 @@ namespace Y4NGZUpgrades
     /// of question: "what value does the game actually use for X right now, given that LGU may have
     /// rewritten the instruction that reads it".
     ///
-    /// Why reflection and not a namespace match: LGU applies almost every player effect as a
-    /// transpiler that wraps a vanilla READ (<c>ldfld movementSpeed</c> becomes
-    /// <c>ldfld movementSpeed; call RunningShoes.GetAdditionalMovementSpeed</c>). Those rewrites are
-    /// invisible from the outside - no field changes, no patch of ours is consulted - so the only
-    /// way to agree with the game about a quantity is to call the same helper LGU injected. The two
-    /// exceptions, where LGU writes a field absolutely, are Sick Beats (<c>movementSpeed</c>) and
-    /// Back Muscles (<c>carryWeight</c>), and those are handled by composing values rather than by
-    /// calling anything.
-    ///
-    /// Degradation is deliberate and per-member. When a helper cannot be bound or throws, each
-    /// accessor falls back to the value that cannot destroy an effect that is still live in the
-    /// game: the health ceiling reports failure so the caller stops clamping at all, and the health
-    /// regeneration floor stands the local tick down rather than risk healing twice.
+    /// LGU owns its damage-ceiling rewrite and explosion-death mitigation. The reflection
+    /// reads here keep shield/revive ceilings and the Nine Lives save aligned with those
+    /// effects without requiring the optional provider or altering its patches.
     /// </summary>
     internal static class LguEffectCompatibility
     {
         internal const string StimpackTypeName =
             "MoreShipUpgrades.UpgradeComponents.TierUpgrades.AttributeUpgrades.Stimpack";
-        private const string MedicalNanobotsTypeName =
-            "MoreShipUpgrades.UpgradeComponents.TierUpgrades.Player.MedicalNanobots";
-        private const string BiggerLungsTypeName =
-            "MoreShipUpgrades.UpgradeComponents.TierUpgrades.BiggerLungs";
-        private const string BackMusclesTypeName =
-            "MoreShipUpgrades.UpgradeComponents.TierUpgrades.AttributeUpgrades.BackMuscles";
         private const string BaseUpgradeTypeName =
             "MoreShipUpgrades.Misc.Upgrades.BaseUpgrade";
         private const string PlayerPatcherTypeName =
@@ -54,9 +37,6 @@ namespace Y4NGZUpgrades
         private static Func<object> _storeInstance;
 
         private static Func<int, int> _stimpackCeiling;
-        private static Func<int, int> _healthRegenFloor;
-        private static Func<float, float> _effectiveSprintTime;
-        private static Func<float, float> _reducedItemWeight;
         private static Func<string, bool> _upgradeActive;
         private static Func<string, int> _upgradeLevel;
         private static FieldInfo _stimpackInstance;
@@ -117,7 +97,7 @@ namespace Y4NGZUpgrades
                 _storeInstance = BindInstanceGetter(provider, LguStoreTypeName);
             }
 
-            return IsAlive(_upgradeBusInstance) && IsAlive(_storeInstance);
+            return IsAlive(_upgradeBusInstance, UpgradeBusTypeName) && IsAlive(_storeInstance, LguStoreTypeName);
         }
 
         private static Func<object> BindInstanceGetter(Assembly provider, string typeName)
@@ -144,7 +124,7 @@ namespace Y4NGZUpgrades
             return null;
         }
 
-        private static bool IsAlive(Func<object> instance)
+        private static bool IsAlive(Func<object> instance, string typeName)
         {
             if (instance == null)
                 return false;
@@ -152,8 +132,17 @@ namespace Y4NGZUpgrades
             {
                 return instance() is UnityEngine.Object live && live != null;
             }
-            catch (Exception)
+            catch (Exception error)
             {
+                if (LogGate.Once("Y4NGZUpgrades.LguCompat.alive:" + typeName, LogScope.Session))
+                {
+                    Plugin.Log?.LogWarning(
+                        "[Y4NGZUpgrades.LguCompat] Reading " + typeName + ".Instance threw " + error.GetType().Name + ": "
+                        + error.Message + "; composition with Late Game Upgrades stands down while it is not integrated "
+                        + "into the player menu; check the Late Game Upgrades version.");
+                    Plugin.Log?.LogDebug("[Y4NGZUpgrades.LguCompat] " + typeName + ".Instance read exception: " + error);
+                }
+
                 return false;
             }
         }
@@ -163,9 +152,26 @@ namespace Y4NGZUpgrades
             if (_providerAssembly != null)
                 return _providerAssembly;
             if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(
-                    OptionalPluginCapabilities.LateGameUpgradesGuid, out var plugin)
-                || plugin.Instance == null)
+                    OptionalPluginCapabilities.LateGameUpgradesGuid, out var plugin))
                 return null;
+            if (plugin.Instance == null)
+            {
+                if (ReferenceEquals(plugin.Instance, null))
+                {
+                    if (LogGate.Once("Y4NGZUpgrades.LguCompat.instance", LogScope.Session))
+                        Plugin.Log?.LogWarning(
+                            "[Y4NGZUpgrades.LguCompat] Late Game Upgrades is installed but has no plugin instance (it did not start); "
+                            + "composition with it stands down; check the BepInEx log for a Late Game Upgrades error.");
+                }
+                else if (LogGate.Once("Y4NGZUpgrades.LguCompat.instanceDestroyed", LogScope.Session))
+                {
+                    Plugin.Log?.LogDebug(
+                        "[Y4NGZUpgrades.LguCompat] Late Game Upgrades' plugin object reads as destroyed (BepInEx HideManagerGameObject = false); "
+                        + "composition with it stands down.");
+                }
+
+                return null;
+            }
 
             _providerAssembly = plugin.Instance.GetType().Assembly;
             return _providerAssembly;
@@ -183,9 +189,6 @@ namespace Y4NGZUpgrades
             _resolved = true;
 
             _stimpackCeiling = Bind<Func<int, int>>(StimpackTypeName, "CheckForAdditionalHealth");
-            _healthRegenFloor = Bind<Func<int, int>>(MedicalNanobotsTypeName, "GetIncreasedHealthRegeneration");
-            _effectiveSprintTime = Bind<Func<float, float>>(BiggerLungsTypeName, "GetAdditionalStaminaTime");
-            _reducedItemWeight = Bind<Func<float, float>>(BackMusclesTypeName, "DecreasePossibleWeight");
             _upgradeActive = Bind<Func<string, bool>>(BaseUpgradeTypeName, "GetActiveUpgrade");
             _upgradeLevel = Bind<Func<string, int>>(BaseUpgradeTypeName, "GetUpgradeLevel");
             Type stimpack = _providerAssembly.GetType(StimpackTypeName, false);
@@ -231,26 +234,19 @@ namespace Y4NGZUpgrades
         /// Health ceiling the game's own damage path enforces, given this mod's
         /// <paramref name="nativeMax"/>.
         ///
-        /// LGU transpiles <c>PlayerControllerB.DamagePlayer</c> so vanilla's literal 100 becomes
-        /// <c>Stimpack.CheckForAdditionalHealth(100)</c>, and it also adds flat health to the player
-        /// on purchase and restores it through its own <c>ReviveDeadPlayers</c> transpiler. Our
-        /// per-frame clamp therefore has to know about that ceiling or it deletes the Stimpack
-        /// health within one frame of it being granted.
-        ///
-        /// Whether the two rewrites actually composed is not guessed from plugin presence:
-        /// <see cref="NineLivesPatch.PreserveHealthCap"/> reads it straight off the instruction
-        /// stream it rewrites.
+        /// LGU owns the <c>DamagePlayer</c> ceiling and its purchase/revive health grants.
+        /// Shield and revive consumers read the same helper once the local rank is synchronized.
         /// </summary>
         /// <returns>
-        /// False when the ceiling cannot be established. The caller must then not clamp at all:
-        /// the live ceiling is higher than anything we can prove, and clamping to our own value
-        /// would destroy health the game considers legitimate.
+        /// False when the live ceiling cannot be established; callers use their native maximum.
         /// </returns>
         internal static bool TryComposeMaxHealth(int nativeMax, out int composed)
         {
             composed = nativeMax;
-            if (!NineLivesPatch.LguHealthCapComposed)
+            if (!Present)
                 return true;
+            // LGU's own DamagePlayer patch owns its ceiling; no native transpiler gate is needed.
+            // Live readiness and the synchronized local rank determine when that ceiling is safe to read.
             if (!CanReadLive())
                 return false;
 
@@ -270,8 +266,8 @@ namespace Y4NGZUpgrades
             {
                 _stimpackCeiling = null;
                 Plugin.Log?.LogWarning(
-                    "LGU compatibility: the Stimpack health ceiling threw, so the Resilience health "
-                    + "clamp stands down for this session: " + error.Message);
+                    "LGU compatibility: the Stimpack health ceiling threw, so ceiling composition "
+                    + "stands down for this session: " + error.Message);
                 return false;
             }
 
@@ -294,102 +290,6 @@ namespace Y4NGZUpgrades
             bool published = levels.TryGetValue(player.playerSteamId, out int publishedLevel);
             return LguEffectComposition.IsHealthRankSynchronized(
                 _upgradeActive("Stimpack"), _upgradeLevel("Stimpack"), published, publishedLevel);
-        }
-
-        /// <summary>
-        /// Health at or above which vanilla's own 1 HP/s regeneration has stopped, so Resilience's
-        /// bonus regeneration may take over without healing twice in the same band.
-        ///
-        /// LGU's Medical Nanobots replaces vanilla's literal cap in <c>LateUpdate</c> with
-        /// <c>GetIncreasedHealthRegeneration(20)</c>, raising it. When the helper is unavailable the
-        /// floor is reported as unreachable, which stands our tick down entirely - losing a small
-        /// regeneration benefit is recoverable, healing at double the advertised rate is not.
-        /// </summary>
-        internal static int ComposeHealthRegenFloor(int vanillaFloor)
-        {
-            bool readable = CanReadLive();
-            int? lguFloor = null;
-            if (readable)
-            {
-                EnsureResolved();
-                Func<int, int> floor = _healthRegenFloor;
-                if (floor != null)
-                {
-                    try
-                    {
-                        lguFloor = floor(vanillaFloor);
-                    }
-                    catch (Exception error)
-                    {
-                        _healthRegenFloor = null;
-                        Plugin.Log?.LogWarning(
-                            "LGU compatibility: the Medical Nanobots regeneration cap threw, so Resilience's "
-                            + "bonus regeneration stands down for this session: " + error.Message);
-                    }
-                }
-            }
-
-            return LguEffectComposition.HealthRegenFloor(vanillaFloor, Present, readable, lguFloor);
-        }
-
-        /// <summary>
-        /// Sprint time as the game's stamina denominator evaluates it. LGU's Bigger Lungs rewrites
-        /// every <c>sprintTime</c> read inside <c>PlayerControllerB.LateUpdate</c>, so the field
-        /// value alone understates the denominator and overstates our regeneration compensation.
-        /// </summary>
-        internal static float ComposeEffectiveSprintTime(float sprintTime)
-        {
-            if (!CanReadLive())
-                return sprintTime;
-
-            EnsureResolved();
-            Func<float, float> effective = _effectiveSprintTime;
-            if (effective == null)
-                return sprintTime;
-
-            try
-            {
-                float value = effective(sprintTime);
-                return value < sprintTime ? sprintTime : value;
-            }
-            catch (Exception error)
-            {
-                _effectiveSprintTime = null;
-                Plugin.Log?.LogWarning(
-                    "LGU compatibility: the Bigger Lungs stamina time helper threw: " + error.Message);
-                return sprintTime;
-            }
-        }
-
-        /// <summary>
-        /// One item's carry-weight contribution after LGU's Back Muscles has had its say. Its
-        /// reduce-weight mode both rewrites vanilla's incremental weight arithmetic and writes
-        /// <c>carryWeight</c> absolutely on purchase, and Transporter recomputes the whole figure
-        /// from scratch every frame - so Transporter has to apply the same per-item reduction or its
-        /// recomputation silently deletes the Back Muscles benefit. In the other two modes the
-        /// helper is a pass-through and this composes to the unchanged value.
-        /// </summary>
-        internal static float ComposeItemWeightPenalty(float penalty)
-        {
-            if (!CanReadLive())
-                return penalty;
-
-            EnsureResolved();
-            Func<float, float> reduced = _reducedItemWeight;
-            if (reduced == null)
-                return penalty;
-
-            try
-            {
-                return LguEffectComposition.ComposeWeightPenalty(penalty, reduced(penalty));
-            }
-            catch (Exception error)
-            {
-                _reducedItemWeight = null;
-                Plugin.Log?.LogWarning(
-                    "LGU compatibility: the Back Muscles weight helper threw: " + error.Message);
-                return penalty;
-            }
         }
 
         /// <summary>

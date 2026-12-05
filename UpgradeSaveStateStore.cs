@@ -32,6 +32,12 @@ namespace Y4NGZUpgrades
         internal readonly Dictionary<string, int> UniqueLevels =
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// Highest LGU-rank auto-unlock threshold awarded per class, in skill-tree class order.
+        /// A threshold stays unclaimed until a registered native perk can receive its rank.
+        /// </summary>
+        internal readonly int[] LguPerkUnlockThresholds = new int[4];
+
         internal Dictionary<string, int> RanksFor(UpgradeRankRecord record)
         {
             return record == UpgradeRankRecord.UniqueOnly ? UniqueLevels : Levels;
@@ -74,8 +80,8 @@ namespace Y4NGZUpgrades
 
         /// <summary>
         /// One save's line in upgrade_levels.txt:
-        /// <c>key|levels|importedLegacy|importedLgu|uniqueLevels</c>. The fifth field is new in
-        /// #435; a line written before it still decodes, with an empty unique record.
+        /// <c>key|levels|importedLegacy|importedLgu|uniqueLevels|lguPerkUnlocks</c>.
+        /// Older lines without the sixth field start with no auto-unlock grants.
         /// </summary>
         internal string Encode(string saveKey)
         {
@@ -94,33 +100,87 @@ namespace Y4NGZUpgrades
 
             builder.Append('|');
             AppendRanks(builder, UniqueLevels);
+            builder.Append('|');
+            for (int i = 0; i < LguPerkUnlockThresholds.Length; i++)
+            {
+                if (i != 0)
+                    builder.Append(',');
+                builder.Append(LguPerkUnlockThresholds[i]);
+            }
             return builder.ToString();
         }
 
+        /// <summary>
+        /// Decodes every line of the save file in order. A blank line is skipped silently; the
+        /// unreadable lines and entries are counted and reported once, to <paramref name="logError"/>,
+        /// after the last line was handed out. What is kept or skipped does not depend on the report.
+        /// </summary>
+        internal static IEnumerable<KeyValuePair<string, UpgradeSaveState>> DecodeFile(
+            string path,
+            IReadOnlyList<string> lines,
+            Func<string, bool> isBridgedUpgrade,
+            Action<string> logError)
+        {
+            int unreadable = 0;
+            int firstLine = 0;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                bool decodable = TryDecode(lines[i], isBridgedUpgrade, out string saveKey, out UpgradeSaveState state, out int bad);
+                if (bad > 0)
+                {
+                    if (unreadable == 0)
+                        firstLine = i + 1;
+                    unreadable += bad;
+                }
+
+                if (decodable)
+                    yield return new KeyValuePair<string, UpgradeSaveState>(saveKey, state);
+            }
+
+            if (unreadable > 0)
+            {
+                logError?.Invoke(
+                    $"[Y4NGZUpgrades.UpgradeSave] {unreadable} unreadable entries in '{path}', first on line {firstLine}; "
+                    + "those entries are skipped and the rest of the file loads, so the affected ranks are not restored; "
+                    + "check the file for hand edits or restore a copy.");
+            }
+        }
+
+        /// <summary>
+        /// Decodes one line. <paramref name="unreadable"/> counts the line itself (when it is not
+        /// blank but not decodable) or the entries skipped inside a decoded line.
+        /// </summary>
         internal static bool TryDecode(
             string line,
             Func<string, bool> isBridgedUpgrade,
             out string saveKey,
-            out UpgradeSaveState state)
+            out UpgradeSaveState state,
+            out int unreadable)
         {
             saveKey = null;
             state = null;
+            unreadable = 0;
             if (string.IsNullOrWhiteSpace(line))
                 return false;
 
             string[] parts = line.Split('|');
-            if (parts.Length < 2)
-                return false;
-
             string key = parts[0].Trim();
-            if (string.IsNullOrWhiteSpace(key))
+            if (parts.Length < 2 || string.IsNullOrWhiteSpace(key))
+            {
+                unreadable = 1;
                 return false;
+            }
 
             var decoded = new UpgradeSaveState();
-            ParseRanks(parts[1], decoded.Levels);
-            decoded.ImportedLegacyLevels = parts.Length >= 3
-                && bool.TryParse(parts[2], out bool imported)
-                && imported;
+            unreadable += ParseRanks(parts[1], decoded.Levels);
+            if (parts.Length >= 3)
+            {
+                if (bool.TryParse(parts[2], out bool imported))
+                    decoded.ImportedLegacyLevels = imported;
+                else if (!string.IsNullOrWhiteSpace(parts[2]))
+                    unreadable++;
+            }
+
             if (parts.Length >= 4)
             {
                 foreach (string id in parts[3].Split(';'))
@@ -131,7 +191,25 @@ namespace Y4NGZUpgrades
             }
 
             if (parts.Length >= 5)
-                ParseRanks(parts[4], decoded.UniqueLevels);
+                unreadable += ParseRanks(parts[4], decoded.UniqueLevels);
+            if (parts.Length >= 6)
+            {
+                string[] thresholds = parts[5].Split(',');
+                if (thresholds.Length == decoded.LguPerkUnlockThresholds.Length)
+                {
+                    for (int i = 0; i < thresholds.Length; i++)
+                    {
+                        if (!int.TryParse(thresholds[i], out int awarded))
+                            unreadable++;
+                        else if (awarded > 0)
+                            decoded.LguPerkUnlockThresholds[i] = awarded;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(parts[5]))
+                {
+                    unreadable++;
+                }
+            }
 
             saveKey = key;
             state = decoded;
@@ -152,12 +230,14 @@ namespace Y4NGZUpgrades
             }
         }
 
-        private static void ParseRanks(string encoded, Dictionary<string, int> ranks)
+        /// <summary>Returns how many non-blank entries were skipped as unreadable.</summary>
+        private static int ParseRanks(string encoded, Dictionary<string, int> ranks)
         {
             ranks.Clear();
             if (string.IsNullOrWhiteSpace(encoded))
-                return;
+                return 0;
 
+            int unreadable = 0;
             string[] entries = encoded.Split(';');
             for (int i = 0; i < entries.Length; i++)
             {
@@ -167,15 +247,25 @@ namespace Y4NGZUpgrades
 
                 int separator = entry.IndexOf('=');
                 if (separator <= 0 || separator >= entry.Length - 1)
+                {
+                    unreadable++;
                     continue;
+                }
 
                 string id = Y4NGZUpgradeDefinition.NormalizeId(entry.Substring(0, separator));
                 if (string.IsNullOrWhiteSpace(id))
+                {
+                    unreadable++;
                     continue;
+                }
 
                 if (int.TryParse(entry.Substring(separator + 1), out int level) && level > 0)
                     ranks[id] = level;
+                else
+                    unreadable++;
             }
+
+            return unreadable;
         }
     }
 

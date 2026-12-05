@@ -11,50 +11,11 @@ using UnityEngine.InputSystem;
 using UnityEngine.UI;
 using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Upgrades;
-using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Y4NGZUpgrades.Patches
 {
     internal static partial class CourierDronePatch
     {
-        private static IEnumerator TryPickUpScrapAtPoint(CourierCommand command, Vector3 routePoint, int version)
-        {
-            if (_droneVisual == null || IsCargoWeightFull())
-                yield break;
-
-            List<Vector3> searchPositions = new List<Vector3>();
-            AddRoutePoint(searchPositions, routePoint);
-            if (searchPositions.Count == 0)
-                searchPositions = FindMainEntranceSearchPositions(command);
-            float radiusSqr = CourierDroneUpgrade.PICKUP_RADIUS * CourierDroneUpgrade.PICKUP_RADIUS;
-
-            for (int i = 0; i < PlannedItems.Count; i++)
-            {
-                if (version != _routeVersion || _mode == DroneMode.FlyingToPlayer)
-                    yield break;
-                if (IsCargoWeightFull())
-                    yield break;
-
-                CourierItemMove move = PlannedItems[i];
-                if (IsAlreadyCarried(move.NetworkObjectId))
-                    continue;
-                if (move.PickupIsInFactory != _droneIsInside)
-                    continue;
-
-                GrabbableObject item = ResolveItem(move.NetworkObjectId);
-                if (!IsCourierEligibleEntranceScrap(item, searchPositions, radiusSqr))
-                    continue;
-                if (WouldExceedCargoWeight(item, GetCarriedCargoWeightPounds()))
-                {
-                    PlannedItems.RemoveAt(i);
-                    i--;
-                    continue;
-                }
-
-                yield return MagnetPickUpScrap(move, move.PickupIsInFactory, item, version);
-            }
-        }
-
         private static IEnumerator MagnetPickUpScrap(CourierItemMove itemMove, bool pickupWasInside, GrabbableObject item, int version)
         {
             if (_droneVisual == null || item == null || version != _routeVersion)
@@ -68,6 +29,14 @@ namespace Y4NGZUpgrades.Patches
             yield return MoveDroneVisualPosition(_droneVisual.transform.position, lowerPosition, 0.35f, version);
             if (_lastRouteMoveBlocked)
             {
+                // #782 A2: the ground follows the visual to where the clutter move stopped it, so the
+                // next move (a fetch's path flight, follow) starts there instead of snapping it back.
+                if (_droneVisual != null && version == _routeVersion && _droneGroundPosition != Vector3.zero)
+                {
+                    Vector3 stopped = _droneVisual.transform.position;
+                    _droneGroundPosition = ResampleMoveGroundPoint(new Vector3(stopped.x, _droneGroundPosition.y, stopped.z), _droneGroundPosition);
+                }
+
                 _magnetPickupActive = false;
                 yield break;
             }
@@ -165,9 +134,13 @@ namespace Y4NGZUpgrades.Patches
                 float t = Mathf.SmoothStep(0f, 1f, elapsed / Mathf.Max(duration, 0.01f));
                 Vector3 next = Vector3.Lerp(start, end, t);
                 Vector3 nextGround = ResampleGroundPoint(new Vector3(next.x, _droneGroundPosition.y, next.z), _droneGroundPosition);
+                float sweptY = next.y;
                 if (TryResolveClutterMove(previous, next, nextGround, out Vector3 adjustedPosition, out bool blocked))
                 {
-                    next = adjustedPosition;
+                    // Same vertical handling as follow and routes: the rise is swept against geometry
+                    // (ClampClutterVerticalMove), and CapClutterHeightStep keeps a climbing frame within
+                    // VisibleStepMaxMeters, rising at the previous XZ until it is at the height its advance was swept at.
+                    next = CapClutterHeightStep(ClampClutterVerticalMove(previous, sweptY, adjustedPosition), sweptY, previous);
                     _lastRouteMoveBlocked = blocked;
                 }
 
@@ -189,11 +162,19 @@ namespace Y4NGZUpgrades.Patches
                 Vector3 finalGround = ResampleGroundPoint(new Vector3(final.x, _droneGroundPosition.y, final.z), _droneGroundPosition);
                 if (TryResolveClutterMove(previous, final, finalGround, out Vector3 adjustedPosition, out bool blocked))
                 {
-                    final = adjustedPosition;
+                    // The closing step's clutter climb is swept and capped as each lerp step's is. The swept
+                    // height is read from the local copy: the Harmony analyzer flags member reads of this class's
+                    // parameters (Harmony003).
+                    float sweptY = final.y;
+                    final = CapClutterHeightStep(ClampClutterVerticalMove(previous, sweptY, adjustedPosition), sweptY, previous);
                     _lastRouteMoveBlocked = blocked;
                 }
 
-                _droneVisual.transform.position = final;
+                // The closing placement is a root write like any other, so it runs only when it moves the root at most
+                // VisibleStepMaxMeters from where the last lerp step left it; otherwise the root stays there.
+                Vector3 currentPosition = _droneVisual.transform.position;
+                if ((final - currentPosition).sqrMagnitude <= DroneMovementRules.VisibleStepMaxMeters * DroneMovementRules.VisibleStepMaxMeters)
+                    _droneVisual.transform.position = final;
                 UpdateCarriedItemTransforms();
             }
         }
@@ -371,11 +352,30 @@ namespace Y4NGZUpgrades.Patches
 
         private static bool IsPointerFetchEligible(GrabbableObject item)
         {
+            return IsPointerScrapCandidate(item)
+                && !WouldExceedCargoWeight(item, GetCarriedCargoWeightPounds());
+        }
+
+        // #701 S9: scrap the pointer classifies as Scrap; whether it fits decides FETCH or TOO HEAVY.
+        private static bool IsPointerScrapCandidate(GrabbableObject item)
+        {
             return IsCourierEligibleItem(item)
-                && item.isInFactory == _droneIsInside
                 && !IsAlreadyCarried(item.NetworkObjectId)
-                && !IsAlreadyPlanned(item.NetworkObjectId)
-                && !WouldExceedCargoWeight(item, GetReservedCargoWeightPounds());
+                && ItemCountsAsInside(item) == _droneIsInside;
+        }
+
+        /// <summary>
+        /// The side the courier counts the item on (<see cref="DroneRules.ItemCountsAsInside"/>). Each
+        /// fact is read only when the one before it holds, so an item that is no ammo box reads its flag
+        /// and only an ammo box reads the per-level node cache and its position. Callers test it after
+        /// their cheaper clauses: with Better Armory installed it looks up a component on the item.
+        /// </summary>
+        private static bool ItemCountsAsInside(GrabbableObject item)
+        {
+            bool armoryAmmo = ArmoryBridge.IsAmmoPickup(item);
+            bool bothNodeSets = armoryAmmo && FacilityPositionQuery.CaptureNodesOnBothSides();
+            return DroneRules.ItemCountsAsInside(item.isInFactory, armoryAmmo, bothNodeSets,
+                bothNodeSets && FacilityPositionQuery.IsInsideFactoryCaptured(item.transform.position));
         }
 
         private static bool IsCourierEligibleItem(GrabbableObject item)
@@ -387,14 +387,13 @@ namespace Y4NGZUpgrades.Patches
                 && !item.isPocketed
                 && !item.isHeldByEnemy
                 && !item.isInShipRoom
-                && item.grabbable;
+                && item.grabbable
+                && !TokenCoins.TokenCoin.Is(item);
         }
 
-        private static bool IsCourierEligibleEntranceScrap(GrabbableObject item, List<Vector3> searchPositions, float radiusSqr)
-        {
-            return IsCourierEligibleItem(item)
-                && DistanceToClosestPointSqr(item.transform.position, searchPositions) <= radiusSqr;
-        }
+        // The controller of the visual _carryAnchorCache belongs to (CarryLiftOffset); refreshed with the anchor,
+        // which ClearDroneRendererCache nulls on every visual change.
+        private static SteampunkDroneController _carryControllerCache;
 
 #pragma warning disable Harmony003
         private static Vector3 GetCarryWorldPosition(Vector3 carryOffset)
@@ -409,14 +408,18 @@ namespace Y4NGZUpgrades.Patches
             if (_carryAnchorCacheRoot != _droneVisual || _carryAnchorCache == null)
             {
                 _carryAnchorCacheRoot = _droneVisual;
-                _carryAnchorCache = CourierDroneRuntimeAssets.FindCarryAnchor(_droneVisual);
+                _carryAnchorCache = CourierDroneRuntimeAssets.FindCarryAnchor(_droneVisual, out _carryControllerCache);
             }
 
             Transform carryAnchor = _carryAnchorCache;
             if (carryAnchor != null)
             {
                 Vector3 anchorOffset = new Vector3(carryOffset.x, carryOffset.y + CARRY_DANGLE_HEIGHT, carryOffset.z);
+                // The anchor is authored on the root; the Animator lifts BodyContainer ~1.1 m in flight, so add that lift.
+                SteampunkDroneController controller = _carryControllerCache;
+                Vector3 bodyLift = controller != null ? controller.CarryLiftOffset : Vector3.zero;
                 return carryAnchor.position
+                    + bodyLift
                     + drone.right * anchorOffset.x
                     + drone.forward * anchorOffset.z
                     + Vector3.up * anchorOffset.y;
@@ -510,17 +513,6 @@ namespace Y4NGZUpgrades.Patches
             for (int i = 0; i < CarriedItems.Count; i++)
             {
                 if (CarriedItems[i].Move.NetworkObjectId == networkObjectId)
-                    return true;
-            }
-
-            return false;
-        }
-
-        private static bool IsAlreadyPlanned(ulong networkObjectId)
-        {
-            for (int i = 0; i < PlannedItems.Count; i++)
-            {
-                if (PlannedItems[i].NetworkObjectId == networkObjectId)
                     return true;
             }
 

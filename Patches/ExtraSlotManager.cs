@@ -9,7 +9,7 @@ using Y4NGZUpgrades.Upgrades;
 namespace Y4NGZUpgrades.Patches
 {
     /// <summary>
-    /// Native Deeper Pockets inventory and HUD coordinator. Every peer owns the same seven
+    /// Native Tool Belt inventory and HUD coordinator. Every peer owns the same seven
     /// physical positions; only the authoritative local player applies tier-based capacity.
     /// </summary>
     internal static class ExtraSlotManager
@@ -76,9 +76,9 @@ namespace Y4NGZUpgrades.Patches
 
             _externalInventoryOwnerWarningLogged = true;
             Plugin.Log?.LogWarning(
-                "HotbarPlus detected: Y4NGZUpgrades remains active, while native Deeper Pockets " +
+                "HotbarPlus detected: Y4NGZUpgrades remains active, while native Tool Belt " +
                 "inventory expansion, HUD slots, scroll RPC replacement, and number-key handling " +
-                "are disabled. Saved Deeper Pockets levels remain dormant until HotbarPlus is absent.");
+                "are disabled. Saved Tool Belt levels remain dormant until HotbarPlus is absent.");
         }
 
         internal static void SetScrollCompatibilityResult(bool valid, string reason = null)
@@ -87,7 +87,7 @@ namespace Y4NGZUpgrades.Patches
             if (valid)
             {
                 Plugin.Log?.LogInfo(
-                    "Native Deeper Pockets enabled: v81 slot RPC contract validated (2/2 scroll calls replaced).");
+                    "Native Tool Belt enabled: v81 slot RPC contract validated (2/2 scroll calls replaced).");
                 return;
             }
 
@@ -96,7 +96,7 @@ namespace Y4NGZUpgrades.Patches
 
             _compatibilityErrorLogged = true;
             Plugin.Log?.LogError(
-                "Native Deeper Pockets disabled for compatibility. Inventories will remain at four slots. " +
+                "Native Tool Belt disabled for compatibility. Inventories will remain at four slots. " +
                 (string.IsNullOrWhiteSpace(reason) ? "The v81 slot-switch contract did not validate." : reason));
         }
 
@@ -174,7 +174,7 @@ namespace Y4NGZUpgrades.Patches
             if (hud.itemSlotIconFrames.Length < VanillaSlotCount
                 || hud.itemSlotIcons.Length < VanillaSlotCount)
             {
-                Plugin.Log?.LogError("Native Deeper Pockets could not allocate HUD slots: vanilla templates were unavailable.");
+                Plugin.Log?.LogError("Native Tool Belt could not allocate HUD slots: vanilla templates were unavailable.");
                 return;
             }
 
@@ -196,7 +196,7 @@ namespace Y4NGZUpgrades.Patches
             Image templateIcon = icons[VanillaSlotCount - 1] ?? icons[0];
             if (templateFrame == null || templateIcon == null)
             {
-                Plugin.Log?.LogError("Native Deeper Pockets could not allocate HUD slots: a vanilla template was null.");
+                Plugin.Log?.LogError("Native Tool Belt could not allocate HUD slots: a vanilla template was null.");
                 return;
             }
 
@@ -210,7 +210,7 @@ namespace Y4NGZUpgrades.Patches
                 if (icon == null)
                 {
                     UnityEngine.Object.Destroy(frame.gameObject);
-                    Plugin.Log?.LogError("Native Deeper Pockets could not allocate HUD slots: a cloned icon was missing.");
+                    Plugin.Log?.LogError("Native Tool Belt could not allocate HUD slots: a cloned icon was missing.");
                     return;
                 }
 
@@ -479,7 +479,7 @@ namespace Y4NGZUpgrades.Patches
                 || player.inSpecialInteractAnimation
                 || player.throwingObject
                 || player.isTypingChat
-                || (player.twoHanded && !ExtraSlotUpgrade.CanCarryTwoTwoHandedItems())
+                || (player.twoHanded && !ScannerTransporterPatch.CanSwitchWhileTwoHanded(player))
                 || player.activatingItem)
             {
                 return false;
@@ -504,6 +504,12 @@ namespace Y4NGZUpgrades.Patches
         {
             try
             {
+                // Nothing is equipped while the tablet is out, and the drone pilot captures every
+                // gameplay key. Gated here, on the key path only: the capacity fallback in
+                // RefreshLocalHudAndSelection also goes through CanSwitchSlotsNow and must not be.
+                if (CourierDronePatch.IsLocalInputCaptured || FieldOperationsTabletPatch.IsTabletActive)
+                    return;
+
                 IngameKeybinds keybinds = Gui.Plugin.Keybinds;
                 int slot = ResolveActionSlot(keybinds, context.action);
                 if (slot < 0)
@@ -515,7 +521,7 @@ namespace Y4NGZUpgrades.Patches
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogError($"Native Deeper Pockets number-key selection failed: {e}");
+                Plugin.Log?.LogError($"Native Tool Belt number-key selection failed: {e}");
             }
         }
 

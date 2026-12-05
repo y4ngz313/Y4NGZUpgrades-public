@@ -9,10 +9,8 @@ using Y4NGZUpgrades.Config;
 namespace Y4NGZUpgrades.Upgrades
 {
     /// <summary>
-    /// Binds prices inside each upgrade's class-first sections in Y4NGZUpgrades.cfg. The stable
-    /// internal id is used only to import the former monolithic keys; players now edit one plainly
-    /// named integer
-    /// for each purchase step instead of a global id table and comma-separated tier lists.
+    /// Binds prices inside each upgrade's class-first sections in Y4NGZUpgrades.cfg: players edit
+    /// one plainly named integer for each purchase step.
     /// </summary>
     internal readonly struct EffectiveUpgradePrices
     {
@@ -28,6 +26,13 @@ namespace Y4NGZUpgrades.Upgrades
 
     internal sealed class PerUpgradeConfig
     {
+        private const string SkillTreeSection = "Skill Tree";
+        internal const string LobbyNote = " In a lobby the host's value counts.";
+
+        // One warning per distinct (key, value) per process: every catalog pass re-reads the keys.
+        private static readonly TreeSettingValues TreeValues =
+            new TreeSettingValues(message => Plugin.Log?.LogWarning(message));
+
         private readonly List<AuditRow> _audit = new List<AuditRow>();
 
         /// <summary>
@@ -41,7 +46,7 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// Binds `General - Enabled` inside the upgrade's section (#417). It is bound for every
+        /// Binds `General - Enabled` inside the upgrade's section. It is bound for every
         /// shipped catalog row, including ones an absent optional provider hides, so the key is
         /// always present to edit. The one exception is a Late Game Upgrades row with that mod
         /// absent: see <see cref="Y4NGZUpgradeCatalog"/>. The switch is local config only; it is
@@ -58,10 +63,71 @@ namespace Y4NGZUpgrades.Upgrades
                 "General",
                 "Enabled",
                 true,
-                $"Set to false to remove {catalogEntry.ConfigName} from the skill tree and the "
+                $"Set to false to remove {catalogEntry.DisplayName} from the skill tree and the "
                 + "player menu and switch its effects off. Levels already bought stay in the save "
                 + "and return when it is enabled again; nothing is refunded. Local setting only.");
             return enabled.Value;
+        }
+
+        /// <summary>
+        /// Binds `Skill Tree - Tree` and `Skill Tree - Requires` inside the upgrade's section.
+        /// Plain strings on purpose: an AcceptableValueList would clamp a bad value to the
+        /// list's first item, not to the shipped default. <see cref="TreeSettingValues"/> turns the
+        /// values into settings: a bad value falls back to the shipped default with one warning per
+        /// distinct value. In a lobby the host's settings are used instead, in memory only; nothing
+        /// here is ever assigned.
+        /// </summary>
+        internal void ResolveTreeSettings(
+            UpgradeCatalogTable.Entry catalogEntry,
+            out UpgradeTree tree,
+            out string[] requires)
+        {
+            if (catalogEntry == null)
+                throw new ArgumentNullException(nameof(catalogEntry));
+
+            Y4NGZConfigScope config = Y4NGZConfigFiles.Upgrade(catalogEntry);
+            // An imported row sits on the UPGRADES page in the separate layout. There it has no
+            // rank gate, but its Tree still orders the page and names the class its ranks count
+            // toward for perk unlocks; only Requires does nothing there.
+            string treeImportedNote = catalogEntry.IsImported
+                ? " Its ranks count toward this class for [LGU] General - Perk Unlock Every N LGU Ranks "
+                  + "(GENERAL: no class). With the separate LGU layout this upgrade is on the UPGRADES "
+                  + "page, which has no rank gates; there this setting only decides where it is listed "
+                  + "and which class its ranks count toward."
+                : string.Empty;
+            string requiresImportedNote = catalogEntry.IsImported
+                ? " With the separate LGU layout this upgrade is on the UPGRADES page, and this setting "
+                  + "is ignored there."
+                : string.Empty;
+
+            string treeDefault = UpgradeTreeRules.FormatTree(catalogEntry.DefaultTree);
+            ConfigEntry<string> treeEntry = Y4NGZConfigFiles.BindMigrated(
+                config,
+                SkillTreeSection,
+                "Tree",
+                treeDefault,
+                $"Skill tree for {catalogEntry.DisplayName} (id {catalogEntry.Id}): ENFORCER, GHOST, "
+                + "TECHNICIAN, FOREMAN or GENERAL (no tree: no rank gate, no requirements). Its tier "
+                + "comes from Prices - Unlock Cost (1 to 4+)."
+                + LobbyNote
+                + treeImportedNote);
+            tree = TreeValues.ResolveTree(
+                treeEntry.Definition.Section, treeEntry.Definition.Key, treeEntry.Value, catalogEntry.DefaultTree);
+
+            string requiresDefault = UpgradeTreeRules.FormatRequires(catalogEntry.DefaultRequires);
+            ConfigEntry<string> requiresEntry = Y4NGZConfigFiles.BindMigrated(
+                config,
+                SkillTreeSection,
+                "Requires",
+                requiresDefault,
+                $"Upgrade ids that must be owned (rank 1 or more) before {catalogEntry.DisplayName} can "
+                + "be bought, separated by commas; empty for none. Only upgrades in the same tree "
+                + "count; others are ignored with a log line."
+                + LobbyNote
+                + requiresImportedNote);
+            requires = TreeValues.ResolveRequires(
+                requiresEntry.Definition.Section, requiresEntry.Definition.Key, requiresEntry.Value,
+                catalogEntry.DefaultRequires);
         }
 
         internal EffectiveUpgradePrices Resolve(UpgradeCatalogTable.Entry catalogEntry, bool active)
@@ -70,6 +136,7 @@ namespace Y4NGZUpgrades.Upgrades
                 throw new ArgumentNullException(nameof(catalogEntry));
 
             Y4NGZConfigScope config = Y4NGZConfigFiles.Upgrade(catalogEntry);
+            int priceDefaultsStamp = Y4NGZConfigFiles.UpgradePriceDefaultsStampFor(catalogEntry.Id);
             bool unlockAlreadyDefined = Y4NGZConfigFiles.TargetAlreadyDefines(
                 config, "Prices", "Unlock Cost");
             ConfigEntry<int> unlock = Y4NGZConfigFiles.BindMigrated(
@@ -78,16 +145,15 @@ namespace Y4NGZUpgrades.Upgrades
                 "Unlock Cost",
                 Math.Max(0, catalogEntry.UnlockPrice),
                 new ConfigDescription(
-                    $"Tokens required to unlock {catalogEntry.ConfigName} at level 1."
+                    $"Tokens required to unlock {catalogEntry.DisplayName} at level 1."
                     + VariantPricingNote(catalogEntry)
-                    + ProviderOnlyUnlockNote(catalogEntry),
-                    new AcceptableValueRange<int>(0, 999)),
-                new LegacyConfigKey("30 - Upgrade Prices", catalogEntry.Id + ".Unlock"));
-            if (!unlockAlreadyDefined)
-                unlock.Value = ResolveLegacyUnlock(catalogEntry, unlock.Value);
+                    + ProviderOnlyUnlockNote(catalogEntry)
+                    + LobbyNote,
+                    new AcceptableValueRange<int>(0, 999)));
+            if (unlockAlreadyDefined)
+                MigrateRetieredDefault(unlock, catalogEntry, 0, Math.Max(0, catalogEntry.UnlockPrice), priceDefaultsStamp);
 
             int[] authoredTiers = catalogEntry.TierPrices ?? Array.Empty<int>();
-            int[] legacyTiers = ReadLegacyTiers(catalogEntry, authoredTiers);
             var resolvedTiers = new int[authoredTiers.Length];
             for (int index = 0; index < authoredTiers.Length; index++)
             {
@@ -99,11 +165,12 @@ namespace Y4NGZUpgrades.Upgrades
                     key,
                     Math.Max(0, authoredTiers[index]),
                     new ConfigDescription(
-                        $"Tokens required to purchase {catalogEntry.ConfigName} level {index + 2}."
-                        + VariantPricingNote(catalogEntry),
+                        $"Tokens required to purchase {catalogEntry.DisplayName} level {index + 2}."
+                        + VariantPricingNote(catalogEntry)
+                        + LobbyNote,
                         new AcceptableValueRange<int>(0, 999)));
-                if (!targetAlreadyDefined && legacyTiers != null)
-                    tier.Value = legacyTiers[index];
+                if (targetAlreadyDefined)
+                    MigrateRetieredDefault(tier, catalogEntry, index + 1, Math.Max(0, authoredTiers[index]), priceDefaultsStamp);
                 resolvedTiers[index] = Math.Max(0, tier.Value);
             }
 
@@ -120,7 +187,32 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// The native rows that keep a reduced unique-only variant in LGU-preferred mode (#435)
+        /// Moves a price key that still holds its row's former tier default onto the row's
+        /// current default, once per profile. BindMigrated hands an existing key back untouched, so without
+        /// this a re-tiered row would keep charging the prices of the tier it moved from.
+        /// </summary>
+        /// <param name="priceIndex">0 for `Unlock Cost`, N - 1 for `Level N Cost`.</param>
+        private static void MigrateRetieredDefault(
+            ConfigEntry<int> price,
+            UpgradeCatalogTable.Entry catalogEntry,
+            int priceIndex,
+            int newDefault,
+            int stamp)
+        {
+            if (!UpgradePriceDefaultsMigration.TryMigrate(
+                    stamp, catalogEntry.Id, priceIndex, price.Value, newDefault, out int migrated))
+            {
+                return;
+            }
+
+            Plugin.Log?.LogInfo(
+                $"[Config] Migrated [{price.Definition.Section}] {price.Definition.Key}: {price.Value} -> {migrated} "
+                + $"({catalogEntry.ConfigName} moved to tier {catalogEntry.DefaultCost}; the old tier's default price no longer applies).");
+            price.Value = migrated;
+        }
+
+        /// <summary>
+        /// The native rows that keep a reduced unique-only variant in LGU-preferred mode
         /// still price that variant from these keys, so the player's own numbers decide what a
         /// residual milestone costs.
         /// </summary>
@@ -134,15 +226,13 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// Field Mechanic's level 1 is not sold without its hacking providers (#441), so its unlock
-        /// price goes unused there. The key keeps its name so the value is ready when one returns.
+        /// Field Mechanic always sells rank I. Without Ship Systems, rank II is not sold, but its
+        /// configured price is retained for when the provider is installed.
         /// </summary>
         private static string ProviderOnlyUnlockNote(UpgradeCatalogTable.Entry catalogEntry)
         {
             return string.Equals(catalogEntry.Id, NativeUpgradeFamilies.FieldMechanicId, StringComparison.Ordinal)
-                ? " Unused without Y4NGZ Ship Systems or LethalCCTV: level 1 is not sold then, "
-                  + "door and turret hacking cost the Level 2 and Level 3 prices, and in LguPreferred "
-                  + "mode the single turret rank costs Level 2 plus Level 3."
+                ? " Rank I is always sold. Without Y4NGZ Ship Systems, rank II (battery repair) is not sold."
                 : string.Empty;
         }
 
@@ -163,7 +253,8 @@ namespace Y4NGZUpgrades.Upgrades
                 builder.Append(row.Id)
                     .Append(" | ").Append(row.DisplayName)
                     .Append(" | unlock=").Append(row.Prices.UnlockPrice)
-                    .Append(" | tiers=").Append(UpgradePriceMigration.Format(row.Prices.TierPrices))
+                    .Append(" | tiers=").Append(string.Join(",", row.Prices.TierPrices.Select(
+                        price => price.ToString(CultureInfo.InvariantCulture))))
                     .Append(" | total=").Append(total)
                     .AppendLine();
             }
@@ -197,84 +288,6 @@ namespace Y4NGZUpgrades.Upgrades
             }
 
             return builder.ToString();
-        }
-
-        private static int ResolveLegacyUnlock(UpgradeCatalogTable.Entry entry, int storedValue)
-        {
-            UpgradePriceMigration.LegacyPrices legacy = UpgradePriceMigration.Find(entry.Id);
-            if (legacy == null)
-                return storedValue;
-
-            return UpgradePriceMigration.ResolveValue(
-                IsLegacySchemaBelowCurrent(entry.HasOptionalProviderRequirement),
-                storedValue,
-                legacy.UnlockPrices,
-                entry.UnlockPrice,
-                out _);
-        }
-
-        private static int[] ReadLegacyTiers(
-            UpgradeCatalogTable.Entry entry,
-            int[] authoredTiers)
-        {
-            int expectedCount = authoredTiers?.Length ?? 0;
-            if (!Y4NGZConfigFiles.TryGetLegacy(
-                    "30 - Upgrade Prices",
-                    entry.Id + ".Tiers",
-                    out string stored))
-            {
-                return null;
-            }
-
-            UpgradePriceMigration.LegacyPrices legacy = UpgradePriceMigration.Find(entry.Id);
-            if (legacy != null)
-            {
-                stored = UpgradePriceMigration.ResolveValue(
-                    IsLegacySchemaBelowCurrent(entry.HasOptionalProviderRequirement),
-                    stored,
-                    legacy.TierLists,
-                    UpgradePriceMigration.Format(authoredTiers),
-                    out _);
-            }
-
-            if (expectedCount == 0)
-                return string.IsNullOrWhiteSpace(stored) ? Array.Empty<int>() : null;
-
-            string[] parts = stored.Split(',');
-            if (parts.Length != expectedCount)
-            {
-                Plugin.Log?.LogWarning(
-                    $"[Config] Ignored invalid legacy price list for {entry.Id}; expected {expectedCount} value(s).");
-                return null;
-            }
-
-            var values = new int[expectedCount];
-            for (int i = 0; i < parts.Length; i++)
-            {
-                if (!int.TryParse(
-                        parts[i].Trim(),
-                        NumberStyles.Integer,
-                        CultureInfo.InvariantCulture,
-                        out values[i])
-                    || values[i] < 0)
-                {
-                    Plugin.Log?.LogWarning($"[Config] Ignored invalid legacy price list for {entry.Id}.");
-                    return null;
-                }
-            }
-
-            return values;
-        }
-
-        private static bool IsLegacySchemaBelowCurrent(bool optionalProviderPrice)
-        {
-            string key = optionalProviderPrice ? "SchemaVersion.Company" : "SchemaVersion";
-            // F-INFRA-14: TryGet assigns default(T) before it looks the key up, so passing the seed
-            // straight in as the out parameter silently overwrote it with 0 on every miss. Seed the
-            // pre-stamp schema version explicitly instead.
-            if (!Y4NGZConfigFiles.TryGetLegacy("30 - Upgrade Prices", key, out int stored))
-                stored = UpgradePriceMigration.LegacySchemaVersion;
-            return stored < UpgradePriceMigration.CurrentSchemaVersion;
         }
 
         private readonly struct AuditRow

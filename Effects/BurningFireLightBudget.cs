@@ -52,11 +52,7 @@ namespace Y4NGZUpgrades.Effects
                     Lights.RemoveAt(i);
             }
 
-            int cap = Plugin.BurningMaxSimultaneousLights != null
-                ? Mathf.Max(0, Plugin.BurningMaxSimultaneousLights.Value)
-                : DefaultCap;
-
-            if (Lights.Count <= cap)
+            if (Lights.Count <= DefaultCap)
             {
                 for (int i = 0; i < Lights.Count; i++)
                     Lights[i].enabled = true;
@@ -70,7 +66,7 @@ namespace Y4NGZUpgrades.Effects
 
             // Repeated min-scan rather than a sort: the cap is single digits, and List.Sort with a
             // comparison delegate allocates on every pass.
-            for (int slot = 0; slot < cap; slot++)
+            for (int slot = 0; slot < DefaultCap; slot++)
             {
                 int nearest = -1;
                 float nearestDistance = float.MaxValue;

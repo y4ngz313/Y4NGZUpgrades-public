@@ -108,10 +108,22 @@ internal static class CosmeticStateService
             // the initial entitlement migration pending until a recognized worn id appears.
             return knownIds.Count > 0;
         }
-        catch
+        catch (InvalidOperationException)
         {
-            // Providers can rebuild these static collections while joining. Retry on the next
-            // menu update; this method must never leave a partial snapshot behind.
+            // Providers rebuild these static collections while joining; enumerating one mid-rebuild
+            // throws this. Retry on the next menu update; this method must never leave a partial
+            // snapshot behind.
+            return false;
+        }
+        catch (Exception ex)
+        {
+            if (LogGate.Once("Y4NGZUpgrades.Cosmetics.registryRead", LogScope.Session))
+            {
+                Plugin.CustomLogger?.LogWarning("[Y4NGZUpgrades.Cosmetics] MoreCompany's cosmetic registry could not be read ("
+                    + Y4NGZUpgrades.UITheme.OptionalHudSurfaces.Describe(ex) + "); the cosmetic rows stay unavailable and retry; check the MoreCompany version.");
+                Plugin.CustomLogger?.LogDebug(ex.ToString());
+            }
+
             return false;
         }
     }
@@ -136,6 +148,15 @@ internal static class CosmeticStateService
             const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
             registryField = registryType?.GetField("cosmeticInstances", flags);
             selectedField = registryType?.GetField("locallySelectedCosmetics", flags);
+            if (registryType == null)
+                WarnMissing("MoreCompany.Cosmetics.CosmeticRegistry");
+            else
+            {
+                if (registryField == null)
+                    WarnMissing("CosmeticRegistry.cosmeticInstances");
+                if (selectedField == null)
+                    WarnMissing("CosmeticRegistry.locallySelectedCosmetics");
+            }
         }
         return registryField != null && selectedField != null;
     }
@@ -156,14 +177,14 @@ internal static class CosmeticStateService
 
     private static PlayerControllerB ResolveLocalPlayer()
     {
-        try
-        {
-            return GameNetworkManager.Instance?.localPlayerController
-                   ?? StartOfRound.Instance?.localPlayerController;
-        }
-        catch
-        {
-            return null;
-        }
+        return GameNetworkManager.Instance?.localPlayerController
+               ?? StartOfRound.Instance?.localPlayerController;
+    }
+
+    private static void WarnMissing(string member)
+    {
+        if (LogGate.Once("Y4NGZUpgrades.Cosmetics.missing:" + member, LogScope.Session))
+            Plugin.CustomLogger?.LogWarning("[Y4NGZUpgrades.Cosmetics] MoreCompany has no " + member
+                + "; cosmetic ownership cannot be read, so the cosmetic rows stay unavailable; check the MoreCompany version.");
     }
 }

@@ -5,33 +5,21 @@ using UnityEngine;
 
 namespace Y4NGZUpgrades.Effects
 {
-    internal enum UpgradeOutlineChannel
-    {
-        Danger = 0,
-        Friendly = 1,
-        Utility = 2
-    }
-
     internal enum UpgradeOutlineSource
     {
         Ping = 0,
-        // WP12 dead-code sweep: SquadSight = 1 is retired. SquadSightPatch outlines through
-        // BuddySystem; no caller ever passed SquadSight. The remaining values keep their
-        // numbers so an in-flight request dictionary key never shifts meaning.
+        // SquadSight = 1 is retired: SquadSightPatch outlines through BuddySystem. The remaining
+        // values keep their numbers so an in-flight request dictionary key never shifts meaning.
         Generic = 2,
         SixthSense = 3,
-        BuddySystem = 4
+        BuddySystem = 4,
+        Locate = 5
     }
 
     internal static class OutlineEffectBridge
     {
-        private static readonly Color DangerColor = new Color(1f, 0.18f, 0.12f, 1f);
-        private static readonly Color FriendlyColor = new Color(0.2f, 1f, 0.45f, 1f);
-        private static readonly Color UtilityColor = new Color(0.25f, 0.85f, 1f, 1f);
-
         private static Camera _camera;
         private static OutlineEffect _effect;
-        private static float _nextMissingShaderLogAt;
 
         internal static bool Show(GameObject targetRoot, UpgradeOutlineChannel channel, float duration)
         {
@@ -47,10 +35,26 @@ namespace Y4NGZUpgrades.Effects
             if (targetRoot == null || duration <= 0f)
                 return false;
 
+            // An inactive root gets no driver: a component whose GameObject never became active
+            // gets no OnDestroy, so nothing would release the shared outlines its renderers joined.
+            if (!targetRoot.activeInHierarchy)
+                return false;
+
             if (!EnsureEffect())
                 return false;
 
             Y4NGZOutlineTarget driver = targetRoot.GetComponent<Y4NGZOutlineTarget>();
+            if (driver != null && driver.IsRemoving)
+            {
+                // Its fade already ended and Destroy(this) is pending this frame; finish the
+                // removal now so this request pops in from zero. Outlines no other driver holds go
+                // with DestroyImmediate too: OnDestroy's deferred Destroy would leave them on the
+                // renderers this frame, and the new driver would adopt the doomed components.
+                driver.ReleaseOutlinesNow();
+                UnityEngine.Object.DestroyImmediate(driver);
+                driver = null;
+            }
+
             if (driver == null)
                 driver = targetRoot.AddComponent<Y4NGZOutlineTarget>();
 
@@ -78,18 +82,6 @@ namespace Y4NGZUpgrades.Effects
             if (camera == null)
                 return false;
 
-            Shader outline = OutlineRuntimeAssets.LoadShader("OutlineShader");
-            Shader buffer = OutlineRuntimeAssets.LoadShader("OutlineBufferShader");
-            Shader overlay = OutlineRuntimeAssets.LoadShader("Y4NGZOutlineOverlayShader");
-            if (outline == null || buffer == null || overlay == null)
-            {
-                if (Time.unscaledTime >= _nextMissingShaderLogAt)
-                {
-                    _nextMissingShaderLogAt = Time.unscaledTime + 10f;
-                    Plugin.Log?.LogWarning("OutlineEffectBridge: outline shaders are unavailable; Ping/Squad Sight outlines may be invisible.");
-                }
-            }
-
             if (_effect != null && _camera == camera)
                 return true;
 
@@ -98,7 +90,6 @@ namespace Y4NGZUpgrades.Effects
             if (_effect == null)
                 _effect = camera.gameObject.AddComponent<OutlineEffect>();
 
-            ConfigureEffect(_effect, camera);
             return true;
         }
 
@@ -112,27 +103,6 @@ namespace Y4NGZUpgrades.Effects
                 return player.gameplayCamera;
 
             return Camera.main;
-        }
-
-        private static void ConfigureEffect(OutlineEffect effect, Camera camera)
-        {
-            if (effect == null)
-                return;
-
-            effect.sourceCamera = camera;
-            effect.lineThickness = 0.85f;
-            effect.lineIntensity = 1.35f;
-            effect.fillAmount = 0f;
-            effect.lineColor0 = DangerColor;
-            effect.lineColor1 = FriendlyColor;
-            effect.lineColor2 = UtilityColor;
-            effect.additiveRendering = true;
-            effect.backfaceCulling = false;
-            effect.useFillColor = false;
-            effect.cornerOutlines = true;
-            effect.addLinesBetweenColors = false;
-            effect.autoEnableOutlines = false;
-            effect.UpdateMaterialsPublicProperties();
         }
 
         private sealed class Y4NGZOutlineTarget : MonoBehaviour
@@ -159,6 +129,12 @@ namespace Y4NGZUpgrades.Effects
                 "minimap"
             };
 
+            // Nested targets (a Sixth Sense root with a ping root under it) track the same renderers,
+            // so one Outline can have several drivers; it shows the strongest live one
+            // (docs/OUTLINE_HALO.md section 3).
+            private static readonly Dictionary<cakeslice.Outline, SharedOutline> SharedOutlines =
+                new Dictionary<cakeslice.Outline, SharedOutline>();
+
             private readonly List<OutlineRecord> _records = new List<OutlineRecord>();
             private readonly List<Renderer> _rendererScanBuffer = new List<Renderer>();
             private readonly List<SkinnedMeshRenderer> _skinnedScanBuffer = new List<SkinnedMeshRenderer>();
@@ -174,8 +150,15 @@ namespace Y4NGZUpgrades.Effects
             private readonly HashSet<Renderer> _activeLodRenderers = new HashSet<Renderer>();
             private readonly HashSet<Renderer> _scratchLodManagedRenderers = new HashSet<Renderer>();
             private readonly HashSet<Renderer> _scratchActiveLodRenderers = new HashSet<Renderer>();
-            private int _channel;
-            private int _lastAppliedChannel = int.MinValue;
+            private int _slot;
+            private int _lastAppliedSlot = int.MinValue;
+            private float _lastAppliedOpacity = -1f;
+            private float _opacity;
+            private float _shownAt;
+            private float _holdUntil;
+            private bool _shown;
+            private bool _removing;
+            internal bool IsRemoving => _removing;
             private int _lastActiveCount;
             private float _nextRendererRefreshAt;
             private bool _targetReferencesResolved;
@@ -196,14 +179,24 @@ namespace Y4NGZUpgrades.Effects
 
             internal bool Show(UpgradeOutlineSource source, int channel, float duration)
             {
-                // F-GHOST-5: Sixth Sense re-Shows every in-range occluded target every 0.25s, and an
-                // unconditional forceFullScan here made each of those refreshes run
-                // RefreshGameplayCullingMask + RefreshActiveLodRendererSets (a GetComponentsInChildren
-                // <LODGroup> plus per-LOD screen-height maths) + RefreshPlayerBodyRendererFilter + a
-                // GetComponentsInChildren<Renderer> walk, and reset _nextRendererRefreshAt so the
-                // 0.5s internal throttle was permanently defeated. The hierarchy only needs a fresh
-                // scan when this source is new or its channel moved; a plain extension of ExpiresAt
-                // can ride the throttled RefreshRendererCacheIfDue path like every Update tick does.
+                if (_removing)
+                    return false;
+
+                // A target visible from nothing pops in from zero, and one still fading resumes from
+                // its current level, so a new request never makes it jump (docs/OUTLINE_HALO.md section 3).
+                float now = Time.time;
+                if (_requests.Count <= 0)
+                {
+                    _shownAt = _shown
+                        ? now - OutlineHaloStyle.InversePopIn(OutlineHaloStyle.Opacity(now, _shownAt, _holdUntil))
+                        : now;
+                    _shown = true;
+                }
+
+                // Sixth Sense re-Shows every in-range occluded target every 0.25 s. The full hierarchy
+                // scan (culling mask, LOD sets, player body filter, renderer walk) runs only when this
+                // source is new or its channel moved; a plain extension of ExpiresAt rides the 0.5 s
+                // throttled RefreshRendererCacheIfDue path like every Update tick.
                 OutlineRequest existing;
                 bool newSource = !_requests.TryGetValue(source, out existing);
                 bool channelChanged = newSource || existing.Channel != channel;
@@ -211,8 +204,11 @@ namespace Y4NGZUpgrades.Effects
                 _requests[source] = new OutlineRequest
                 {
                     Channel = channel,
-                    ExpiresAt = Time.time + duration
+                    ExpiresAt = now + duration
                 };
+
+                // A refresh only moves the hold end; it never restarts the pop-in.
+                UpdateHold(now);
 
                 if (channelChanged)
                 {
@@ -225,37 +221,46 @@ namespace Y4NGZUpgrades.Effects
                 }
 
                 ResolveActiveChannel();
-                return ApplyChannel() > 0;
+                int activeCount = ApplyChannel();
+                ApplyOpacity(OutlineHaloStyle.Opacity(now, _shownAt, _holdUntil));
+                return activeCount > 0;
             }
 
             internal void Clear(UpgradeOutlineSource source)
             {
+                bool removed;
                 if (source == UpgradeOutlineSource.Generic)
                 {
-                    Destroy(this);
-                    return;
+                    removed = _requests.Count > 0;
+                    _requests.Clear();
                 }
-
-                bool removed = _requests.Remove(source);
-                if (_requests.Count <= 0)
+                else
                 {
-                    Destroy(this);
-                    return;
+                    removed = _requests.Remove(source);
                 }
 
-                if (removed)
-                    _outlineStateDirty = true;
-                ResolveActiveChannel();
+                if (!removed)
+                    return;
+
+                // Clearing the last request ends the hold now and the target fades out; Update
+                // removes it when the fade is over. With requests left it stays held.
+                float now = Time.time;
+                UpdateHold(now);
+                _outlineStateDirty = true;
+                if (_requests.Count > 0)
+                    ResolveActiveChannel();
                 ApplyChannel();
+                ApplyOpacity(OutlineHaloStyle.Opacity(now, _shownAt, _holdUntil));
             }
 
             private void Update()
             {
+                float now = Time.time;
                 bool removed = false;
                 _expiredSources.Clear();
                 foreach (KeyValuePair<UpgradeOutlineSource, OutlineRequest> pair in _requests)
                 {
-                    if (Time.time < pair.Value.ExpiresAt)
+                    if (now < pair.Value.ExpiresAt)
                         continue;
 
                     _expiredSources.Add(pair.Key);
@@ -270,16 +275,21 @@ namespace Y4NGZUpgrades.Effects
                     removed = true;
                 }
 
-                if (_requests.Count <= 0)
+                // With no request left the target fades from where its hold ended, then goes.
+                // Expiry never moves the hold end: the last request to expire held the latest end.
+                if (_requests.Count <= 0 && OutlineHaloStyle.FadeFinished(now, _holdUntil))
                 {
-                    Destroy(this);
+                    Remove();
                     return;
                 }
 
                 RefreshRendererCacheIfDue();
-                if (removed)
+
+                // A fading target keeps the colour of its last request.
+                if (removed && _requests.Count > 0)
                     ResolveActiveChannel();
                 ApplyChannel();
+                ApplyOpacity(OutlineHaloStyle.Opacity(now, _shownAt, _holdUntil));
             }
 
             private void ResolveTargetReferences()
@@ -621,32 +631,34 @@ namespace Y4NGZUpgrades.Effects
                     return false;
 
                 cakeslice.Outline outline = renderer.GetComponent<cakeslice.Outline>();
-                bool created = outline == null;
-                bool previousEnabled = false;
-                int previousColor = 0;
-                bool previousErase = false;
-
+                SharedOutline share;
                 if (outline == null)
                 {
                     outline = renderer.gameObject.AddComponent<cakeslice.Outline>();
+                    share = new SharedOutline { Created = true };
+                    SharedOutlines[outline] = share;
                 }
-                else
+                else if (!SharedOutlines.TryGetValue(outline, out share))
                 {
-                    previousEnabled = outline.enabled;
-                    previousColor = outline.color;
-                    previousErase = outline.eraseRenderer;
+                    // No driver holds it: adopt it, and the last driver to end leaves it as found.
+                    share = new SharedOutline
+                    {
+                        PreviousEnabled = outline.enabled,
+                        PreviousColor = outline.color,
+                        PreviousOpacity = outline.opacity
+                    };
+                    SharedOutlines[outline] = share;
                 }
 
+                share.Drivers.Add(new SharedOutlineDriver { Driver = this });
                 _records.Add(new OutlineRecord
                 {
                     Renderer = renderer,
                     Outline = outline,
-                    Created = created,
-                    PreviousEnabled = previousEnabled,
-                    PreviousColor = previousColor,
-                    PreviousEraseRenderer = previousErase
+                    Share = share
                 });
                 _trackedRenderers.Add(renderer);
+                _lastAppliedOpacity = -1f;
                 return true;
             }
 
@@ -832,10 +844,11 @@ namespace Y4NGZUpgrades.Effects
                     bestChannel = pair.Value.Channel;
                 }
 
-                if (_channel == bestChannel)
+                int slot = OutlineHaloStyle.SlotFor((UpgradeOutlineChannel)bestChannel, IsScrapTarget());
+                if (_slot == slot)
                     return false;
 
-                _channel = bestChannel;
+                _slot = slot;
                 _outlineStateDirty = true;
                 return true;
             }
@@ -851,50 +864,192 @@ namespace Y4NGZUpgrades.Effects
 
             private int ApplyChannel()
             {
-                if (!_outlineStateDirty && _lastAppliedChannel == _channel)
+                if (!_outlineStateDirty && _lastAppliedSlot == _slot)
                     return _lastActiveCount;
 
                 int activeCount = 0;
-                for (int i = 0; i < _records.Count; i++)
-                {
-                    cakeslice.Outline outline = _records[i].Outline;
-                    if (outline == null)
-                        continue;
-
-                    bool active = RendererBelongsToTarget(_records[i].Renderer);
-                    if (outline.color != _channel)
-                        outline.color = _channel;
-                    if (outline.eraseRenderer)
-                        outline.eraseRenderer = false;
-                    if (outline.enabled != active)
-                        outline.enabled = active;
-                    if (active)
-                        activeCount++;
-                }
-
-                _lastAppliedChannel = _channel;
-                _lastActiveCount = activeCount;
-                _outlineStateDirty = false;
-                return activeCount;
-            }
-
-            private void OnDestroy()
-            {
                 for (int i = 0; i < _records.Count; i++)
                 {
                     OutlineRecord record = _records[i];
                     if (record.Outline == null)
                         continue;
 
-                    if (record.Created)
+                    bool active = RendererBelongsToTarget(record.Renderer);
+                    SetShareActive(record.Share, active);
+                    ApplyShared(record.Outline, record.Share);
+                    if (active)
+                        activeCount++;
+                }
+
+                _lastAppliedSlot = _slot;
+                _lastActiveCount = activeCount;
+                _outlineStateDirty = false;
+                return activeCount;
+            }
+
+            private void ApplyOpacity(float opacity)
+            {
+                if (opacity == _lastAppliedOpacity)
+                    return;
+
+                _opacity = opacity;
+                for (int i = 0; i < _records.Count; i++)
+                {
+                    OutlineRecord record = _records[i];
+                    if (record.Outline != null)
+                        ApplyShared(record.Outline, record.Share);
+                }
+
+                _lastAppliedOpacity = opacity;
+            }
+
+            private void SetShareActive(SharedOutline share, bool active)
+            {
+                List<SharedOutlineDriver> drivers = share.Drivers;
+                for (int i = 0; i < drivers.Count; i++)
+                {
+                    SharedOutlineDriver entry = drivers[i];
+                    if (!ReferenceEquals(entry.Driver, this))
+                        continue;
+
+                    if (entry.Active != active)
                     {
-                        Destroy(record.Outline);
+                        entry.Active = active;
+                        drivers[i] = entry;
+                    }
+
+                    return;
+                }
+            }
+
+            private void LeaveShare(SharedOutline share)
+            {
+                List<SharedOutlineDriver> drivers = share.Drivers;
+                for (int i = drivers.Count - 1; i >= 0; i--)
+                {
+                    if (ReferenceEquals(drivers[i].Driver, this))
+                        drivers.RemoveAt(i);
+                }
+            }
+
+            // An Outline shows its strongest active driver: the highest envelope opacity and that
+            // driver's colour slot (OutlineHaloStyle.KeepStrongest). It is drawn while any driver
+            // keeps its renderer active, and recomputed whenever a driver's value changes or ends.
+            private static void ApplyShared(cakeslice.Outline outline, SharedOutline share)
+            {
+                bool enabled = false;
+                float opacity = 0f;
+                int slot = OutlineHaloStyle.NoSlot;
+                List<SharedOutlineDriver> drivers = share.Drivers;
+                for (int i = 0; i < drivers.Count; i++)
+                {
+                    SharedOutlineDriver entry = drivers[i];
+                    if (!entry.Active)
+                        continue;
+
+                    enabled = true;
+                    OutlineHaloStyle.KeepStrongest(entry.Driver._opacity, entry.Driver._slot, ref opacity, ref slot);
+                }
+
+                if (slot != OutlineHaloStyle.NoSlot && outline.color != slot)
+                    outline.color = slot;
+                if (outline.opacity != opacity)
+                    outline.opacity = opacity;
+                if (outline.enabled != enabled)
+                    outline.enabled = enabled;
+            }
+
+            // The hold ends at the latest end of the live requests. With none left it ends now, or
+            // where it already ended, and the fade runs from there.
+            private void UpdateHold(float now)
+            {
+                if (_requests.Count <= 0)
+                {
+                    if (_holdUntil > now)
+                        _holdUntil = now;
+                    return;
+                }
+
+                float latest = float.MinValue;
+                foreach (KeyValuePair<UpgradeOutlineSource, OutlineRequest> pair in _requests)
+                {
+                    if (pair.Value.ExpiresAt > latest)
+                        latest = pair.Value.ExpiresAt;
+                }
+
+                _holdUntil = latest;
+            }
+
+            private bool IsScrapTarget()
+            {
+                ResolveTargetReferences();
+                return _targetItem != null
+                    && _targetItem.itemProperties != null
+                    && _targetItem.itemProperties.isScrap;
+            }
+
+            // Disable and destroy remove the outline at once, with no fade.
+            private void OnDisable()
+            {
+                Remove();
+            }
+
+            private void Remove()
+            {
+                if (_removing)
+                    return;
+
+                _removing = true;
+                Destroy(this);
+            }
+
+            // Show's fade-end path replaces this driver in the same frame, so outlines no other
+            // driver holds must be gone before the replacement scans the renderers.
+            internal void ReleaseOutlinesNow()
+            {
+                ReleaseOutlines(immediate: true);
+            }
+
+            // Deferred Destroy: OnDestroy may run during scene teardown, where DestroyImmediate is unsafe.
+            private void OnDestroy()
+            {
+                ReleaseOutlines(immediate: false);
+            }
+
+            // An Outline another driver still tracks returns to that driver's value; the last driver
+            // destroys an Outline a driver created and leaves an adopted one as it found it.
+            private void ReleaseOutlines(bool immediate)
+            {
+                for (int i = 0; i < _records.Count; i++)
+                {
+                    OutlineRecord record = _records[i];
+                    SharedOutline share = record.Share;
+                    cakeslice.Outline outline = record.Outline;
+                    LeaveShare(share);
+                    if (share.Drivers.Count > 0)
+                    {
+                        if (outline != null)
+                            ApplyShared(outline, share);
+                        continue;
+                    }
+
+                    // Keyed by instance id, so this also drops the entry of an Outline already destroyed.
+                    SharedOutlines.Remove(outline);
+                    if (outline == null)
+                        continue;
+
+                    if (share.Created)
+                    {
+                        if (immediate)
+                            DestroyImmediate(outline);
+                        else
+                            Destroy(outline);
                     }
                     else
                     {
-                        record.Outline.color = record.PreviousColor;
-                        record.Outline.eraseRenderer = record.PreviousEraseRenderer;
-                        record.Outline.enabled = record.PreviousEnabled;
+                        outline.color = share.PreviousColor;
+                        outline.opacity = share.PreviousOpacity;
+                        outline.enabled = share.PreviousEnabled;
                     }
                 }
 
@@ -924,10 +1079,24 @@ namespace Y4NGZUpgrades.Effects
         {
             internal Renderer Renderer;
             internal cakeslice.Outline Outline;
+            internal SharedOutline Share;
+        }
+
+        // One Outline the bridge drives and every driver that tracks it. Created marks one a driver
+        // added; an adopted one keeps the state it was found in.
+        private sealed class SharedOutline
+        {
+            internal readonly List<SharedOutlineDriver> Drivers = new List<SharedOutlineDriver>(2);
             internal bool Created;
             internal bool PreviousEnabled;
             internal int PreviousColor;
-            internal bool PreviousEraseRenderer;
+            internal float PreviousOpacity;
+        }
+
+        private struct SharedOutlineDriver
+        {
+            internal Y4NGZOutlineTarget Driver;
+            internal bool Active;
         }
     }
 }

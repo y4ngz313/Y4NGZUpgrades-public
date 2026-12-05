@@ -12,37 +12,36 @@ namespace Y4NGZUpgrades.Gui;
 /// </summary>
 internal static class AbilityInspectorStatus
 {
+    /// <summary>The live readout gameplay owns now; refreshed in place while the inspector is open.</summary>
     internal static string Describe(string upgradeId)
     {
         if (string.IsNullOrWhiteSpace(upgradeId))
             return null;
 
-        string id = upgradeId.Trim();
-        string live;
-        switch (id.ToLowerInvariant())
+        switch (upgradeId.Trim().ToLowerInvariant())
         {
             case "adrenaline_rush":
-                live = DescribeNineLives();
-                break;
+                return DescribeNineLives();
             case "lone_wolf":
-                live = DescribeLoneWolf();
-                break;
+                return DescribeLoneWolf();
             case "buddy_system":
-                live = DescribeBuddySystem();
-                break;
+                return DescribeBuddySystem();
             case "shadow_step":
-                live = DescribeShadowStep();
-                break;
+                return DescribeShadowStep();
             default:
-                live = null;
-                break;
+                return null;
         }
+    }
 
-        string dormant = DescribeDormantOwnership(id);
-        if (string.IsNullOrEmpty(dormant))
-            return live;
-
-        return string.IsNullOrEmpty(live) ? dormant : live + "\n" + dormant;
+    /// <summary>
+    /// The <c>Dormant: ...</c> sentence for this file, or null. The inspector draws it as a
+    /// footnote under the description rather than with the live readout.
+    /// </summary>
+    internal static string DescribeDormant(string upgradeId)
+    {
+        if (string.IsNullOrWhiteSpace(upgradeId))
+            return null;
+        return DescribeDormantOwnership(upgradeId.Trim());
     }
 
     /// <summary>
@@ -121,42 +120,11 @@ internal static class AbilityInspectorStatus
         if (Y4NGZUpgradeManager.GetExactLevel("lone_wolf") <= 0)
             return null;
         if (LoneWolfUpgrade.LoneWolfActive)
-            return "Lone Wolf active";
-
-        PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-        if (!IsLoneWolfEligible(local))
+            return LoneWolfUpgrade.HomewardBoostActive ? "Lone Wolf active, homeward speed" : "Lone Wolf active";
+        if (!LoneWolfUpgrade.Eligible)
             return "Lone Wolf inactive";
 
-        return HasLoneWolfCrewNearby(local) ? "Crew nearby" : "Isolation arming";
-    }
-
-    private static bool IsLoneWolfEligible(PlayerControllerB player)
-    {
-        return player != null && player.isPlayerControlled && !player.isPlayerDead &&
-               !player.isInHangarShipRoom && StartOfRound.Instance != null &&
-               !StartOfRound.Instance.inShipPhase;
-    }
-
-    private static bool HasLoneWolfCrewNearby(PlayerControllerB local)
-    {
-        PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-        if (players == null)
-            return false;
-
-        const float activationDistance = IsolationState.ActivationDistance;
-        for (int i = 0; i < players.Length; i++)
-        {
-            PlayerControllerB teammate = players[i];
-            if (teammate == null || teammate == local || teammate.isPlayerDead ||
-                !teammate.isPlayerControlled || teammate.isInsideFactory != local.isInsideFactory)
-            {
-                continue;
-            }
-            if (Vector3.Distance(local.transform.position, teammate.transform.position) < activationDistance)
-                return true;
-        }
-
-        return false;
+        return "Teammate within 10 m";
     }
 
     private static string DescribeBuddySystem()
@@ -164,11 +132,13 @@ internal static class AbilityInspectorStatus
         if (!BuddySystemUpgrade.IsUnlocked())
             return null;
 
-        PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-        int activeAuras = ForemanSupportPatch.GetActiveBuddyAuraProviderCount(local);
-        return activeAuras == 1
-            ? "1 teammate aura active"
-            : activeAuras + " teammate auras active";
+        int count = ForemanSupportPatch.SuppliedTeammateCount;
+        string status = ForemanSupportPatch.IsBuddyAuraSuppliedByLocal
+            ? (count == 1 ? "Aura on 1 teammate" : $"Aura on {count} teammates")
+            : "No teammate within 15 m";
+        return ForemanSupportPatch.IsBuddyAuraActiveForLocal
+            ? status + ", receiving aura"
+            : status;
     }
 
     private static string DescribeShadowStep()
@@ -176,13 +146,9 @@ internal static class AbilityInspectorStatus
         if (!ShadowStepUpgrade.HasActiveAbility())
             return null;
 
-        int remainingSeconds = Mathf.CeilToInt(Mathf.Max(
-            0f,
-            ShadowStepUpgrade.CooldownEndTime - Time.time));
-        if (remainingSeconds <= 0)
-            return "Cloak ready";
-        return ShadowStepUpgrade.IsInvisible
-            ? "Cloak active | ready in " + remainingSeconds + "s"
-            : "Cloak ready in " + remainingSeconds + "s";
+        // One cloak per round, no cooldown.
+        if (ShadowStepUpgrade.Cloak.IsCloaked)
+            return "Cloak active | " + Mathf.CeilToInt(ShadowStepUpgrade.Cloak.Remaining(Time.time)) + "s";
+        return ShadowStepUpgrade.Cloak.UsedThisRound ? "Cloak used this round" : "Cloak ready";
     }
 }

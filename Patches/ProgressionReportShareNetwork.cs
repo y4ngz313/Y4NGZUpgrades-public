@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using GameNetcodeStuff;
-using HarmonyLib;
 using Unity.Collections;
 using Unity.Netcode;
 
@@ -10,7 +8,9 @@ namespace Y4NGZUpgrades.Patches
     /// <summary>
     /// #458: shares each player's performance-report XP lines with the crew, so every report
     /// shows each player's own top lines on that player's row. Presentation only: payouts stay
-    /// local, and a receiver records the share into Company's report seams for the sender's slot.
+    /// local, and a receiver records the share into Company's report seams for the sender's slot
+    /// when Company takes it, and always into the standalone composer's per-slot store;
+    /// whichever report writes the row then renders it.
     ///
     /// NGO named messages from a client reach only the server, so a client sends its own report
     /// to the host, and the host records it and relays the same bytes to every other client. The
@@ -27,66 +27,34 @@ namespace Y4NGZUpgrades.Patches
         private const string ShareMessage = "Y4NGZProgression.ReportXpShare.v1";
 
         private static readonly ProgressionReportShareInbox Inbox = new ProgressionReportShareInbox();
-        private static NetworkManager _registeredNetworkManager;
 
-        internal static void EnsureRegistered()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            NetworkManager network = NetworkManager.Singleton;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (network == null || messaging == null || !network.IsListening)
-                return;
-            if (ReferenceEquals(_registeredNetworkManager, network))
-                return;
-
-            Unregister();
-            try
-            {
-                messaging.RegisterNamedMessageHandler(ShareMessage, OnShare);
-                _registeredNetworkManager = network;
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning("[Progression] Report XP share handler registration failed: " + ex.Message);
-                Unregister();
-            }
+            network.CustomMessagingManager.RegisterNamedMessageHandler(ShareMessage, OnShare);
         }
 
-        // Nested so the outer class carries no [HarmonyPatch]: the message handler below is not
-        // a patch method and must not be analysed as one.
-        [HarmonyPatch]
-        internal static class SessionHooks
+        internal static void OnDisconnected()
         {
-            [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
-            [HarmonyPostfix]
-            private static void PostConnectClientToPlayerObject()
-            {
-                EnsureRegistered();
-            }
-
-            [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-            [HarmonyPostfix]
-            private static void PostDisconnect()
-            {
-                Inbox.ResetSession();
-                Unregister();
-            }
+            Inbox.ResetSession();
+            ProgressionPerformanceReportUi.Disconnect();
         }
 
         /// <summary>
         /// Every peer, once per round from the finalize the round latch admits, after its own
-        /// report was recorded: sends that same presentation to the rest of the crew.
+        /// report was recorded: sends that same presentation to the rest of the crew. Sent whenever
+        /// this peer renders report Notes at all (BetterEXP owns the surface otherwise), Company
+        /// present or not; a receiver that can record nothing drops it.
         /// </summary>
         internal static void PublishLocal(
             int localSlot,
             int total,
             IReadOnlyList<ProgressionReportSource> sources,
-            int roundSequence,
             IReadOnlyList<KeyValuePair<string, int>> lines)
         {
             try
             {
                 NetworkManager network = NetworkManager.Singleton;
-                if (localSlot < 0 || network == null || !network.IsListening || !CompanyReportXpBridge.CanShare)
+                if (localSlot < 0 || network == null || !network.IsListening || OptionalPluginCapabilities.BetterExp)
                     return;
                 if (network.IsServer && network.ConnectedClientsIds.Count <= 1)
                     return;
@@ -98,7 +66,7 @@ namespace Y4NGZUpgrades.Patches
                 }
 
                 byte[] payload = ProgressionReportShare
-                    .FromRound(epoch, levelToken, localSlot, total, sources, roundSequence, lines)
+                    .FromRound(epoch, levelToken, localSlot, total, sources, lines)
                     .Encode();
                 if (payload == null)
                 {
@@ -109,7 +77,6 @@ namespace Y4NGZUpgrades.Patches
                     return;
                 }
 
-                EnsureRegistered();
                 if (network.IsServer)
                     SendToClients(network, payload, network.LocalClientId);
                 else
@@ -121,11 +88,15 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        /// <summary>The report is over (ship made ready to land); its round admits nothing more.</summary>
+        /// <summary>
+        /// The report is over (ship made ready to land); its round admits nothing more, no stored
+        /// crewmate line may reach a later report, and the Notes labels get their stock font back.
+        /// </summary>
         internal static void CloseRound()
         {
             if (CctvEmployeeStatisticsNetwork.TryGetRoundEpoch(out ulong epoch, out ulong levelToken))
                 Inbox.CloseRound(epoch, levelToken);
+            ProgressionPerformanceReportUi.CloseRound();
         }
 
         private static void OnShare(ulong senderClientId, FastBufferReader reader)
@@ -139,6 +110,9 @@ namespace Y4NGZUpgrades.Patches
                 if (!TryReadPayload(reader, out byte[] payload)
                     || !ProgressionReportShare.TryDecode(payload, out ProgressionReportShare share))
                 {
+                    if (LogGate.Once("Y4NGZUpgrades.Progression.shareDropped:" + senderClientId))
+                        Plugin.Log?.LogWarning(
+                            $"[Y4NGZUpgrades.Progression] Dropped a crew report XP share from client {senderClientId} (oversized, truncated, invalid text or another wire version); that crewmate's report XP line is missing; check every crewmate runs the same Y4NGZUpgrades version.");
                     Plugin.Log?.LogDebug($"[Progression] Dropped a malformed or oversized report XP share from client {senderClientId}.");
                     return;
                 }
@@ -167,8 +141,14 @@ namespace Y4NGZUpgrades.Patches
                 if (network.IsServer)
                     SendToClients(network, payload, senderClientId);
 
-                if (CompanyReportXpBridge.RecordShare(share))
-                    ProgressionPerformanceReportUi.ReapplyRemoteSlot(share.Slot);
+                // Into Contracted's ledger when it takes shares, and into this peer's own store
+                // either way: the row's writer is decided at the write.
+                CompanyReportXpBridge.RecordShare(share);
+                ProgressionPerformanceReportUi.RecordRemoteNotes(
+                    share.Epoch,
+                    share.LevelToken,
+                    share.Slot,
+                    ProgressionReportNotePlan.BuildXpNotes(share.SourceKeys, share.SourceLabels, share.SourceAmounts));
             }
             catch (Exception ex)
             {
@@ -241,23 +221,6 @@ namespace Y4NGZUpgrades.Patches
             writer.WriteValueSafe((ushort)payload.Length);
             writer.WriteBytesSafe(payload, payload.Length);
             return writer;
-        }
-
-        private static void Unregister()
-        {
-            CustomMessagingManager messaging = _registeredNetworkManager?.CustomMessagingManager;
-            if (messaging != null)
-            {
-                try
-                {
-                    messaging.UnregisterNamedMessageHandler(ShareMessage);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogDebug("[Progression] Report XP share handler unregister failed: " + ex.Message);
-                }
-            }
-            _registeredNetworkManager = null;
         }
     }
 }

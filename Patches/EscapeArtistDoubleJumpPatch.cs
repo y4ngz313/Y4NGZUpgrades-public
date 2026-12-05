@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using GameNetcodeStuff;
 using HarmonyLib;
 using UnityEngine;
+using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Upgrades;
 
 namespace Y4NGZUpgrades.Patches
@@ -29,41 +30,34 @@ namespace Y4NGZUpgrades.Patches
             _airJumpLandingPlayer = null;
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             AirJumpConsumedByPlayer.Clear();
             _airJumpLandingPlayer = null;
         }
 
         /// <summary>
-        /// F-ESCAPE-14: the sibling movement patches all drop their per-lobby state on
-        /// GameNetworkManager.Disconnect; without this the consumed-jump set (keyed by
-        /// NetworkObjectId, which is reused) survived into the next lobby.
+        /// The sibling movement patches all drop their per-lobby state on disconnect; the
+        /// consumed-jump set is keyed by NetworkObjectId, which the next lobby reuses.
         /// </summary>
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
             AirJumpConsumedByPlayer.Clear();
             _airJumpLandingPlayer = null;
         }
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            if (!IsLocallyControlled(__instance))
+            if (!IsLocallyControlled(player))
                 return;
 
-            bool grounded = __instance.thisController != null && __instance.thisController.isGrounded;
-            if (__instance.isPlayerDead || grounded)
+            bool grounded = player.thisController != null && player.thisController.isGrounded;
+            if (player.isPlayerDead || grounded)
             {
-                AirJumpConsumedByPlayer.Remove(__instance.NetworkObjectId);
-                if (__instance.playerBodyAnimator != null)
-                    __instance.playerBodyAnimator.SetBool("Jumping", false);
-                FinishAirJumpLanding(__instance, grounded && !__instance.isPlayerDead);
+                AirJumpConsumedByPlayer.Remove(player.NetworkObjectId);
+                if (player.playerBodyAnimator != null)
+                    player.playerBodyAnimator.SetBool("Jumping", false);
+                FinishAirJumpLanding(player, grounded && !player.isPlayerDead);
             }
         }
 
@@ -104,6 +98,11 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPrefix]
         private static bool PreJumpPerformed(PlayerControllerB __instance)
         {
+            // The drone pilot owns this press (Ascend). The capture prefix already refused
+            // vanilla's jump, but HarmonyX still runs this one: no slide cancel, no air jump.
+            if (CourierDronePatch.IsLocalInputCapturedFor(__instance))
+                return false;
+
             // F-ESCAPE-11: a jump cancels an Escape Artist slide (the canonical slide-into-jump
             // chain) and falls through to vanilla, which makes ShouldExitSlide's "jump" exit
             // reason reachable for the first time.
@@ -139,6 +138,7 @@ namespace Y4NGZUpgrades.Patches
 
         private static void UseAirJump(PlayerControllerB player)
         {
+            EscapeArtistLatencyProbe.Input(EscapeProbeKind.AirJump, player);
             AirJumpConsumedByPlayer.Add(player.NetworkObjectId);
             player.fallValue = player.jumpForce;
             player.fallValueUncapped = player.jumpForce;
@@ -155,8 +155,11 @@ namespace Y4NGZUpgrades.Patches
 
             StartOfRound.Instance?.PlayerJumpEvent?.Invoke(player);
             PlayLocalJumpAudio(player);
+            if (EscapeArtistLatencyProbe.Enabled && StartOfRound.Instance != null && StartOfRound.Instance.connectedPlayersAmount != 0)
+                EscapeArtistLatencyProbe.Mark("send", EscapeProbeKind.AirJump, player.playerClientId, EscapeProbeRole.Owner, "msg=start");
             if (StartOfRound.Instance != null && StartOfRound.Instance.connectedPlayersAmount != 0)
                 player.PlayerJumpedServerRpc();
+            EscapeArtistLatencyProbe.ArmAirJumpPose(player, EscapeProbeRole.Owner);
         }
 
         private static void PlayLocalJumpAudio(PlayerControllerB player)

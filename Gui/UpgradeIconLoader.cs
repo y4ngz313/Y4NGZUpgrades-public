@@ -20,9 +20,6 @@ internal static class UpgradeIconLoader
     private static readonly Dictionary<string, Texture2D> _upgradeIconTextures =
         new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly Dictionary<string, Texture2D> _menuIconTextures =
-        new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
-
     private static readonly Dictionary<string, Sprite> _upgradeIconSprites =
         new Dictionary<string, Sprite>(StringComparer.OrdinalIgnoreCase);
 
@@ -118,24 +115,6 @@ internal static class UpgradeIconLoader
         return sprite;
     }
 
-    internal static Texture2D LoadMenuIconTexture(string fileName)
-    {
-        if (string.IsNullOrWhiteSpace(fileName))
-            return null;
-
-        if (_menuIconTextures.TryGetValue(fileName, out Texture2D cached) && cached != null)
-            return cached;
-
-        string path = FindMenuIconPath(fileName);
-        Texture2D texture = LoadTexture(path, $"menu icon '{fileName}'");
-        if (texture == null)
-            return null;
-
-        NormalizeToWhite(texture);
-        _menuIconTextures[fileName] = texture;
-        return texture;
-    }
-
     // Upgrade glyph PNGs historically baked their original orange into the
     // pixels. A RawImage/Image tint can only multiply that color, so blue and
     // green HUD themes could never produce a neutral icon. Preserve the authored
@@ -169,15 +148,7 @@ internal static class UpgradeIconLoader
         return FindAssetPath(safeKey + ".png", "UI", "UpgradeIcons");
     }
 
-    internal static string FindMenuIconPath(string fileName)
-    {
-        if (string.IsNullOrWhiteSpace(fileName))
-            return null;
-
-        return FindAssetPath(fileName, "UI");
-    }
-
-    private static string FindAssetPath(string fileName, params string[] subFolders)
+    internal static string FindAssetPath(string fileName, params string[] subFolders)
     {
         string assemblyDir = Path.GetDirectoryName(typeof(global::Y4NGZUpgrades.Plugin).Assembly.Location) ?? "";
         string rootDir = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));

@@ -7,6 +7,7 @@ using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.Audio;
 using UnityEngine.Networking;
+using DroneFireLookRules = Y4NGZUpgrades.Patches.CourierDronePatch.DroneFireLookRules;
 
 namespace Y4NGZUpgrades.Effects
 {
@@ -26,8 +27,16 @@ namespace Y4NGZUpgrades.Effects
         private const float MagnetVolume = 0.54f;
         private const float ImpactVolume = 0.72f;
         private const float FallbackImpactPitch = 0.6f;
+        internal const string DroneHitboxName = "Y4NGZ_CourierDrone_Hitbox";
+        // #782: MapRadar. The Y4NGZCompany #1840 layer audit chose it: its collision-matrix row excludes
+        // Player, Enemies and PlayerRagdoll, and every vanilla query whose mask includes it passes
+        // QueryTriggerInteraction.Ignore, so the trigger is seen only by queries that ask for triggers.
+        private const int DroneHitboxLayer = 14;
+        private const float DroneHitboxMinRadius = 0.3f;
+        private const float DroneHitboxMaxRadius = 0.5f;
 
         private static readonly List<CourierDroneAudioController> ActiveAudioControllers = new List<CourierDroneAudioController>();
+        private static readonly List<ParticleSystem> CompanionParticleBuffer = new List<ParticleSystem>();
         private static AssetBundle _bundle;
         private static GameObject _prefab;
         private static bool _loadAttempted;
@@ -42,6 +51,7 @@ namespace Y4NGZUpgrades.Effects
         private static Material _dissolveMaterial;
         private static bool _dissolveMaterialLoadAttempted;
         private static bool _impactClipLoadAttempted;
+        private static bool _loggedMissingBarrelParent;
         private static AudioMixerGroup _worldMixerGroup;
         private static readonly Dictionary<string, GameObject> CompanionPrefabs = new Dictionary<string, GameObject>(StringComparer.OrdinalIgnoreCase);
 
@@ -57,7 +67,8 @@ namespace Y4NGZUpgrades.Effects
             ForceLiveBodyRenderable(drone);
             StripColliders(drone);
             NormalizeSize(drone);
-            AddMarkerLight(drone);
+            EnsureBarrelSockets(drone);
+            EnsureDroneHitbox(drone);
             EnsureSteampunkController(drone);
             EnsureDroneAudio(drone);
             TryFixMixerGroups(drone);
@@ -179,6 +190,13 @@ namespace Y4NGZUpgrades.Effects
                 controller.PlayFireAttack();
         }
 
+        internal static void PlayGunKick(GameObject drone)
+        {
+            SteampunkDroneController controller = EnsureSteampunkController(drone);
+            if (controller != null)
+                controller.PlayGunKick();
+        }
+
         internal static bool PlayDeath(GameObject drone)
         {
             SteampunkDroneController controller = EnsureSteampunkController(drone);
@@ -196,24 +214,86 @@ namespace Y4NGZUpgrades.Effects
                 controller.SetFlashlight(enabled);
         }
 
-        internal static Transform FindCarryAnchor(GameObject drone)
+        // Also hands back the controller, so the caller caches it with the anchor (CarryLiftOffset) and never looks it up per frame.
+        internal static Transform FindCarryAnchor(GameObject drone, out SteampunkDroneController controller)
         {
-            SteampunkDroneController controller = EnsureSteampunkController(drone);
+            controller = EnsureSteampunkController(drone);
             return controller != null ? controller.CarryAnchor : null;
         }
 
-        internal static Transform FindGrenadeMuzzle(GameObject drone)
+        // #806: the gun fires from Y4NGZ_GunBarrelTip (EnsureBarrelSockets puts it on the barrel mouth, under the
+        // Animator-driven body), else the bundle's rest-pose root child Y4NGZ_GrenadeMuzzle. Null when it has neither.
+        internal static Transform FindGunMuzzle(GameObject drone)
         {
             if (drone == null)
                 return null;
 
-            return FindNamedTransform(drone.transform, "Y4NGZ_GrenadeMuzzle");
+            Transform root = drone.transform;
+            Transform muzzle = null;
+            string socketName = DroneFireLookRules.ResolveGunSocketName(name => (muzzle = FindNamedTransform(root, name)) != null);
+            return socketName != null ? muzzle : null;
+        }
+
+        // #782: the flame bursts from Y4NGZ_FlameMuzzle (the gun-barrel tip in the rebuilt bundle; #806 EnsureBarrelSockets
+        // moves it onto the barrel under the body), else the older bundle's Y4NGZ_GrenadeMuzzle, else the drone root
+        // (socketName "root"). Null only for a null drone.
+        internal static Transform FindFlameMuzzle(GameObject drone, out string socketName)
+        {
+            socketName = "none";
+            if (drone == null)
+                return null;
+
+            Transform socket = FindNamedTransform(drone.transform, "Y4NGZ_FlameMuzzle");
+            if (socket != null)
+            {
+                socketName = "Y4NGZ_FlameMuzzle";
+                return socket;
+            }
+
+            socket = FindNamedTransform(drone.transform, "Y4NGZ_GrenadeMuzzle");
+            if (socket != null)
+            {
+                socketName = "Y4NGZ_GrenadeMuzzle";
+                return socket;
+            }
+
+            socketName = "root";
+            return drone.transform;
         }
 
         internal static GameObject InstantiateCompanionPrefab(string assetName, Vector3 position, Quaternion rotation)
         {
             GameObject prefab = LoadCompanionPrefab(assetName);
             return prefab != null ? UnityEngine.Object.Instantiate(prefab, position, rotation) : null;
+        }
+
+        // #782: the instance follows parent at local zero / identity; its scale is compensated to a world scale of 1 with Hierarchy scaling so it keeps its authored size
+        // (Local scaling under the ~0.17-scaled drone made the pilot view lose the burst and put the Point Light at 0.16 m instead of 0.96 m).
+        internal static GameObject InstantiateCompanionPrefab(string assetName, Transform parent)
+        {
+            GameObject prefab = LoadCompanionPrefab(assetName);
+            if (prefab == null)
+                return null;
+
+            GameObject instance = UnityEngine.Object.Instantiate(prefab, parent, false);
+            instance.transform.localPosition = Vector3.zero;
+            instance.transform.localRotation = Quaternion.identity;
+
+            Vector3 lossy = parent.lossyScale;
+            instance.transform.localScale = new Vector3(
+                Mathf.Abs(lossy.x) < 1e-4f ? 1f : 1f / lossy.x,
+                Mathf.Abs(lossy.y) < 1e-4f ? 1f : 1f / lossy.y,
+                Mathf.Abs(lossy.z) < 1e-4f ? 1f : 1f / lossy.z);
+
+            instance.GetComponentsInChildren(true, CompanionParticleBuffer);
+            for (int i = 0; i < CompanionParticleBuffer.Count; i++)
+            {
+                ParticleSystem.MainModule main = CompanionParticleBuffer[i].main;
+                main.scalingMode = ParticleSystemScalingMode.Hierarchy;
+            }
+
+            CompanionParticleBuffer.Clear();
+            return instance;
         }
 
         internal static Material LoadDissolveMaterial()
@@ -405,14 +485,14 @@ namespace Y4NGZUpgrades.Effects
             }
 
             // F-DRONE-16: cache the miss as well. A missing asset used to return null silently AND
-            // rescan GetAllAssetNames on every single call, so an absent grenade-explosion prefab
-            // read in game as "the grenade does nothing" with no hint in the log. Caching null both
-            // stops the rescan and makes the warning fire exactly once per asset name.
+            // rescan GetAllAssetNames on every single call, so an absent effect prefab played as
+            // nothing with no hint in the log. Caching null both stops the rescan and makes the
+            // warning fire exactly once per asset name.
             CompanionPrefabs[assetName] = prefab;
             if (prefab == null)
             {
                 Plugin.Log?.LogWarning(
-                    $"Courier Drone companion prefab '{assetName}' is missing from bundle '{BundleName}'; using the vanilla fallback effect.");
+                    $"Courier Drone companion prefab '{assetName}' is missing from bundle '{BundleName}'; that effect is skipped.");
             }
 
             return prefab;
@@ -571,6 +651,149 @@ namespace Y4NGZUpgrades.Effects
             drone.transform.localScale *= scale;
         }
 
+        /// <summary>
+        /// #806: Y4NGZ_GrenadeMuzzle and Y4NGZ_FlameMuzzle are root children at the rest pose, but every clip
+        /// lifts BodyContainer ~1.1 m, so shots and flames started far below the visible barrel.
+        /// BodyContainer/GrenadeSpawnPoint rides the body on the bore axis: the gun tip is created under it and
+        /// the flame socket moved under it. Idempotent. Without GrenadeSpawnPoint nothing changes.
+        /// </summary>
+        private static void EnsureBarrelSockets(GameObject drone)
+        {
+            if (drone == null)
+                return;
+
+            Transform root = drone.transform;
+            Transform body = FindNamedTransform(root, DroneFireLookRules.BodyContainerName);
+            Transform barrel = (body != null ? FindNamedTransform(body, DroneFireLookRules.BarrelParentName) : null)
+                ?? FindNamedTransform(root, DroneFireLookRules.BarrelParentName);
+            if (barrel == null || SteampunkDroneController.IsBrokenPieceTransform(barrel))
+            {
+                if (!_loggedMissingBarrelParent)
+                {
+                    _loggedMissingBarrelParent = true;
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZ.Drone] {DroneFireLookRules.BarrelParentName} missing from the drone visual; the gun and flame keep the bundle's root-child sockets.");
+                }
+
+                return;
+            }
+
+            Transform tip = barrel.Find(DroneFireLookRules.GunBarrelTipName);
+            if (tip == null)
+            {
+                tip = new GameObject(DroneFireLookRules.GunBarrelTipName).transform;
+                tip.SetParent(barrel, worldPositionStays: false);
+            }
+
+            SetBarrelSocketPose(tip, DroneFireLookRules.GunBarrelTipForward);
+
+            Transform flame = FindNamedTransform(root, DroneFireLookRules.FlameMuzzleName);
+            if (flame != null)
+            {
+                if (flame.parent != barrel)
+                    flame.SetParent(barrel, worldPositionStays: false);
+                SetBarrelSocketPose(flame, DroneFireLookRules.FlameMuzzleForward);
+            }
+        }
+
+        private static void SetBarrelSocketPose(Transform socket, float forward)
+        {
+            socket.localPosition = new Vector3(0f, 0f, forward);
+            socket.localRotation = Quaternion.identity;
+            socket.localScale = Vector3.one;
+        }
+
+        /// <summary>
+        /// #782: the trigger Blacksite soldiers (Y4NGZCompany) see and shoot. Idempotent: finds or creates
+        /// the child, re-enables it and fits it to the live body (bounds centre, world radius half the
+        /// largest dimension, 0.3 to 0.5 m). Runs after StripColliders, which destroys only the colliders
+        /// it enumerated, so this one survives. No Rigidbody (layer audit decision).
+        /// #806: the Animator lifts BodyContainer ~1.1 m in flight, so a root child sat below the flying
+        /// body. The hitbox is placed at the bounds centre of the renderers under BodyContainer (all of
+        /// them without one) and lives under it (else under the root), so it rides the animated body from
+        /// whatever pose this runs at.
+        /// </summary>
+        internal static void EnsureDroneHitbox(GameObject visual)
+        {
+            if (visual == null)
+                return;
+
+            Transform root = visual.transform;
+            Transform parent = ResolveDroneHitboxParent(root);
+            Transform hitbox = parent.Find(DroneHitboxName);
+            bool created = hitbox == null;
+            if (created)
+            {
+                hitbox = new GameObject(DroneHitboxName).transform;
+                hitbox.SetParent(root, worldPositionStays: false);
+            }
+
+            GameObject hitboxObject = hitbox.gameObject;
+            hitboxObject.layer = DroneHitboxLayer;
+            if (!hitboxObject.activeSelf)
+                hitboxObject.SetActive(true);
+
+            float worldRadius = Mathf.Clamp(0.5f * TargetLargestDimension, DroneHitboxMinRadius, DroneHitboxMaxRadius);
+            Renderer[] renderers = parent.GetComponentsInChildren<Renderer>(includeInactive: true);
+            bool hasBounds = TryCalculateLiveBodyBounds(renderers, out Bounds bounds, out _);
+            if (hasBounds)
+            {
+                hitbox.position = bounds.center;
+                float largest = Mathf.Max(bounds.size.x, Mathf.Max(bounds.size.y, bounds.size.z));
+                if (largest > 0f && !float.IsInfinity(largest))
+                    worldRadius = Mathf.Clamp(0.5f * largest, DroneHitboxMinRadius, DroneHitboxMaxRadius);
+            }
+
+            if (hitbox.parent != parent)
+                hitbox.SetParent(parent, worldPositionStays: true);
+            if (!hasBounds)
+                hitbox.localPosition = Vector3.zero;
+
+            SphereCollider sphere = hitboxObject.GetComponent<SphereCollider>();
+            if (sphere == null)
+                sphere = hitboxObject.AddComponent<SphereCollider>();
+
+            Vector3 lossyScale = hitbox.lossyScale;
+            float scale = Mathf.Max(Mathf.Abs(lossyScale.x), Mathf.Max(Mathf.Abs(lossyScale.y), Mathf.Abs(lossyScale.z)));
+            sphere.isTrigger = true;
+            sphere.center = Vector3.zero;
+            sphere.radius = scale > 0.0001f ? worldRadius / scale : worldRadius;
+            sphere.enabled = true;
+            if (created)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZ.Drone] hitbox parent={parent.name} local={FormatVector(hitbox.localPosition)} worldRadius={worldRadius:0.###}");
+            }
+
+            Plugin.Log?.LogDebug(
+                $"[Y4NGZ.Drone] hitbox: centreMinusPivot={FormatVector(hitbox.position - root.position)} worldRadius={worldRadius:0.###}");
+        }
+
+        /// <summary>
+        /// The hitbox of <paramref name="visual"/> (under its BodyContainer, else a root child), or null.
+        /// Searches the hierarchy: callers cache it.
+        /// </summary>
+        internal static Transform FindDroneHitbox(GameObject visual)
+        {
+            return visual != null ? ResolveDroneHitboxParent(visual.transform).Find(DroneHitboxName) : null;
+        }
+
+        // #806: the one hitbox parent lookup EnsureDroneHitbox and FindDroneHitbox share.
+        private static Transform ResolveDroneHitboxParent(Transform root)
+        {
+            Transform body = SteampunkDroneController.FindLiveBodyContainer(root);
+            return body != null ? body : root;
+        }
+
+        /// <summary>#782: the dying drone's wreck lingers for its explode animation and must not be hittable.</summary>
+        internal static void DisableDroneHitbox(GameObject visual)
+        {
+            Transform hitbox = FindDroneHitbox(visual);
+            SphereCollider sphere = hitbox != null ? hitbox.GetComponent<SphereCollider>() : null;
+            if (sphere != null)
+                sphere.enabled = false;
+        }
+
         private static bool TryCalculateLiveBodyBounds(Renderer[] renderers, out Bounds bounds, out int activeCount)
         {
             bounds = new Bounds(Vector3.zero, Vector3.zero);
@@ -655,24 +878,30 @@ namespace Y4NGZUpgrades.Effects
         private static void LogSpawnDiagnostics(GameObject drone)
         {
             Renderer[] renderers = drone.GetComponentsInChildren<Renderer>(includeInactive: true);
-            TryCalculateLiveBodyBounds(renderers, out Bounds bounds, out int activeCount);
+            bool hasBounds = TryCalculateLiveBodyBounds(renderers, out Bounds bounds, out int activeCount);
             Plugin.Log?.LogInfo(
                 $"Courier Drone visual spawned rendererCount={renderers.Length} activeCount={activeCount} finalScale={FormatVector(drone.transform.localScale)} boundsSize={FormatVector(bounds.size)}");
+
+            // Runs after NormalizeSize: world offsets are metres at the final scale, local ones prefab units.
+            Transform pivot = drone.transform;
+            string boundsOffset = hasBounds
+                ? $"world={FormatVector(bounds.center - pivot.position)} local={FormatVector(pivot.InverseTransformPoint(bounds.center))} boundsSize={FormatVector(bounds.size)}"
+                : "none";
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZ.Drone] spawn offsets: boundsCentreMinusPivot {boundsOffset} grenadeMuzzle {FormatMuzzleOffset(pivot, FindNamedTransform(pivot, "Y4NGZ_GrenadeMuzzle"))} flameMuzzle {FormatMuzzleOffset(pivot, FindNamedTransform(pivot, "Y4NGZ_FlameMuzzle"))} gunBarrelTip {FormatMuzzleOffset(pivot, FindNamedTransform(pivot, DroneFireLookRules.GunBarrelTipName))}");
         }
 
-        private static string FormatVector(Vector3 value)
+        private static string FormatMuzzleOffset(Transform pivot, Transform muzzle)
+        {
+            if (muzzle == null)
+                return "missing";
+
+            return $"local={FormatVector(pivot.InverseTransformPoint(muzzle.position))} world={FormatVector(muzzle.position - pivot.position)}";
+        }
+
+        internal static string FormatVector(Vector3 value)
         {
             return $"({value.x:0.###}, {value.y:0.###}, {value.z:0.###})";
-        }
-
-        private static void AddMarkerLight(GameObject drone)
-        {
-            Light light = drone.AddComponent<Light>();
-            light.type = LightType.Point;
-            light.color = new Color(0.45f, 0.95f, 1f);
-            light.range = 4.5f;
-            light.intensity = 1.35f;
-            light.shadows = LightShadows.None;
         }
 
         private static void RegisterAudioController(CourierDroneAudioController controller)

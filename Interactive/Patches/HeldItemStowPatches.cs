@@ -65,17 +65,13 @@ namespace Y4NGZUpgrades.Interactive.Patches
             HeldItemStowService.Clear(__instance);
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             HeldItemStowService.AbortAll("round-end");
             SpecialInteractState.Clear();
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void PostDisconnect()
+        internal static void OnDisconnected()
         {
             HeldItemStowService.AbortAll("disconnect");
             SpecialInteractState.Clear();

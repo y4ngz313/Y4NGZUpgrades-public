@@ -22,10 +22,9 @@ namespace Y4NGZUpgrades
         /// </summary>
         private const int LegacyCompanyProtocolVersion = 1;
 
-        private static NetworkManager _registeredNetworkManager;
+        private static readonly NamedMessageLatch Latch = new NamedMessageLatch();
         private static object _companyHandler;
         private static MethodInfo _companyUnregister;
-        private static bool _loggedRequestShapeError;
 
         internal static bool IsCompanyProviderRegistered => _companyHandler != null;
 
@@ -38,7 +37,7 @@ namespace Y4NGZUpgrades
         internal static void Shutdown()
         {
             UnregisterCompanyHandler();
-            UnregisterNetworkHandler();
+            Latch.Disarm();
         }
 
         private static void RegisterCompanyHandler()
@@ -48,7 +47,11 @@ namespace Y4NGZUpgrades
 
             Type apiType = FindType(CompanyApiTypeName);
             if (apiType == null)
+            {
+                if (OptionalPluginCapabilities.MonitorTakeover)
+                    WarnRegisterShape("Y4NGZCompany.Core.QuotaProgressionApi was not found");
                 return;
+            }
 
             if (!IsCompanyProtocolCompatible(apiType))
                 return;
@@ -61,13 +64,19 @@ namespace Y4NGZUpgrades
                 BindingFlags.Public | BindingFlags.Static);
             ParameterInfo[] parameters = register?.GetParameters();
             if (parameters == null || parameters.Length != 1)
+            {
+                WarnRegisterShape("QuotaProgressionApi.RegisterTokenGrantHandler is missing or does not take exactly one parameter");
                 return;
+            }
 
             Type delegateType = parameters[0].ParameterType;
             MethodInfo invoke = delegateType.GetMethod("Invoke");
             ParameterInfo[] invokeParameters = invoke?.GetParameters();
             if (invoke == null || invoke.ReturnType != typeof(bool) || invokeParameters == null || invokeParameters.Length != 1)
+            {
+                WarnRegisterShape($"the RegisterTokenGrantHandler parameter type '{delegateType.FullName}' is not a delegate taking one request and returning bool");
                 return;
+            }
 
             if (!HasRequiredRequestFields(invokeParameters[0].ParameterType))
                 return;
@@ -93,6 +102,16 @@ namespace Y4NGZUpgrades
                 _companyUnregister = null;
                 Plugin.Log?.LogWarning($"[QuotaTokens] Company provider registration failed: {ex.Message}");
             }
+        }
+
+        private static void WarnRegisterShape(string problem)
+        {
+            if (!LogGate.Once("Y4NGZUpgrades.QuotaTokens.registerShape", LogScope.Session))
+                return;
+
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZUpgrades.QuotaTokens] {OptionalPluginCapabilities.PluginLabel(OptionalPluginCapabilities.MonitorTakeoverGuid, "Monitor Takeover")} is loaded but {problem}; " +
+                "quota token rewards are off this session; update Y4NGZUpgrades and Y4NGZCompany together.");
         }
 
         private static void UnregisterCompanyHandler()
@@ -299,39 +318,19 @@ namespace Y4NGZUpgrades
         private static void RegisterNetworkHandler()
         {
             NetworkManager network = NetworkManager.Singleton;
-            if (network?.CustomMessagingManager == null)
+            CustomMessagingManager messages = network?.CustomMessagingManager;
+            if (messages == null || !Latch.TryArm(messages, network.ShutdownInProgress))
                 return;
 
-            if (_registeredNetworkManager == network)
-                return;
-
-            UnregisterNetworkHandler();
             try
             {
-                network.CustomMessagingManager.RegisterNamedMessageHandler(GrantMessageName, OnGrantMessage);
-                _registeredNetworkManager = network;
+                messages.RegisterNamedMessageHandler(GrantMessageName, OnGrantMessage);
             }
             catch (Exception ex)
             {
+                Latch.Disarm();
                 Plugin.Log?.LogWarning($"[QuotaTokens] Network handler registration failed: {ex.Message}");
             }
-        }
-
-        private static void UnregisterNetworkHandler()
-        {
-            if (_registeredNetworkManager?.CustomMessagingManager != null)
-            {
-                try
-                {
-                    _registeredNetworkManager.CustomMessagingManager.UnregisterNamedMessageHandler(GrantMessageName);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.LogWarning($"[QuotaTokens] Network handler unregister failed: {ex.Message}");
-                }
-            }
-
-            _registeredNetworkManager = null;
         }
 
         private static void OnGrantMessage(ulong senderClientId, FastBufferReader reader)
@@ -414,10 +413,9 @@ namespace Y4NGZUpgrades
         /// </summary>
         private static void LogRequestShapeError(Type type, string name, string expected)
         {
-            if (_loggedRequestShapeError)
+            if (!LogGate.Once("Y4NGZUpgrades.QuotaTokens.requestShape", LogScope.Session))
                 return;
 
-            _loggedRequestShapeError = true;
             Plugin.Log?.LogError(
                 $"[QuotaTokens] Company request type '{type.FullName}' has no readable {expected} field '{name}'. " +
                 $"Quota token grants are being dropped; Y4NGZUpgrades expects token-grant protocol {ExternalTokenGrantApi.ProtocolVersion}. " +

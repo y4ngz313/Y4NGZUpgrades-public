@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using GameNetcodeStuff;
 using UnityEngine;
+using BridgeLog = Y4NGZUpgrades.UITheme.OptionalBridgeLog;
 
 namespace Y4NGZUpgrades.Interactive.Feedback
 {
@@ -81,20 +82,32 @@ namespace Y4NGZUpgrades.Interactive.Feedback
                 return;
             }
 
-            const BindingFlags flags = BindingFlags.Static | BindingFlags.Public;
             _playerDangerType = Type.GetType(PlayerDangerTypeName, throwOnError: false);
             _directionalDamageType = Type.GetType(DirectionalDamageTypeName, throwOnError: false);
-            _updatePlayerState = _playerDangerType?.GetMethod("UpdatePlayerState", flags);
-            _pulseDamage = _playerDangerType?.GetMethod("PulseDamage", flags);
-            _destroyPlayerDanger = _playerDangerType?.GetMethod("DestroyInstance", flags);
-            _setPlayerDangerVisible =
-                _playerDangerType?.GetMethod("SetPresentationVisible", flags);
-            _showDirectionalDamage =
-                _directionalDamageType?.GetMethod("ShowFromWorldPosition", flags);
-            _destroyDirectionalDamage =
-                _directionalDamageType?.GetMethod("DestroyInstance", flags);
-            _setDirectionalDamageVisible =
-                _directionalDamageType?.GetMethod("SetPresentationVisible", flags);
+            _updatePlayerState = Member(_playerDangerType, "PlayerDangerHud", "UpdatePlayerState", internalByDesign: true);
+            _pulseDamage = Member(_playerDangerType, "PlayerDangerHud", "PulseDamage", internalByDesign: true);
+            _destroyPlayerDanger = Member(_playerDangerType, "PlayerDangerHud", "DestroyInstance");
+            _setPlayerDangerVisible = Member(_playerDangerType, "PlayerDangerHud", "SetPresentationVisible");
+            _showDirectionalDamage = Member(_directionalDamageType, "DirectionalDamageHud", "ShowFromWorldPosition", internalByDesign: true);
+            _destroyDirectionalDamage = Member(_directionalDamageType, "DirectionalDamageHud", "DestroyInstance");
+            _setDirectionalDamageVisible = Member(_directionalDamageType, "DirectionalDamageHud", "SetPresentationVisible");
+        }
+
+        // Y4NGZUI keeps UpdatePlayerState, PulseDamage and ShowFromWorldPosition internal on purpose, so
+        // this name-only Public|Static lookup stays null for them; that is not a changed shape.
+        private static MethodInfo Member(Type type, string typeName, string name, bool internalByDesign = false)
+        {
+            const string effect = "that danger HUD call is skipped";
+            if (type == null)
+            {
+                BridgeLog.Missing("Y4NGZUI", typeName, effect);
+                return null;
+            }
+
+            MethodInfo method = type.GetMethod(name, BindingFlags.Static | BindingFlags.Public);
+            if (method == null && !internalByDesign)
+                BridgeLog.Missing("Y4NGZUI", typeName + "." + name, effect);
+            return method;
         }
 
         private static void Invoke(MethodInfo method, params object[] arguments)
@@ -102,7 +115,7 @@ namespace Y4NGZUpgrades.Interactive.Feedback
             if (method == null)
                 return;
             try { method.Invoke(null, arguments); }
-            catch { }
+            catch (Exception ex) { BridgeLog.Failed("Y4NGZUI " + method.DeclaringType.Name + "." + method.Name, "that danger HUD call is skipped", ex); }
         }
     }
 }

@@ -9,6 +9,7 @@ using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZInteractions.InteractionAnimationApi;
+using Y4NGZUpgrades.Effects;
 using Y4NGZUpgrades.Upgrades;
 
 #pragma warning disable Harmony003
@@ -17,7 +18,7 @@ namespace Y4NGZUpgrades.Patches
 {
     /// <summary>
     /// Y4NGZ-owned fists. Owners predict presentation, while the server owns hand selection,
-    /// timing, hit resolution, damage, stun, noise, and the phase stream seen by every peer.
+    /// timing, hit resolution, damage, noise, and the phase stream seen by every peer.
     /// </summary>
     [HarmonyPatch]
     internal static class NativeFistsPatch
@@ -28,25 +29,11 @@ namespace Y4NGZUpgrades.Patches
         private const string EventMessage = "Y4NGZ.NativeFists.Event.v1";
         private const string ImpactMessage = "Y4NGZ.NativeFists.Impact.v1";
         private const string SnapshotMessage = "Y4NGZ.NativeFists.Snapshot.v1";
-        // F-FIST-4: SetEnemyStunned is a purely local mutation, and the victim's own client is the
-        // one that decides contact damage, so a server-only stun left the punching client walking
-        // into a creature that looked stunned only on the host. Added as its own message rather
-        // than a field on Impact.v1 so the existing wire formats stay byte-identical.
-        private const string StunMessage = "Y4NGZ.NativeFists.Stun.v1";
+        private const string HitConfirmMessage = "Y4NGZ.NativeFists.HitConfirm.v1";
 
         private const string PackId = "y4ngz.upgrades.native-fists";
-        private const string FirstPersonInteractionId = "y4ngz.native-fists.firstperson";
-        private const string ThirdPersonInteractionId = "y4ngz.native-fists.thirdperson";
-        private const string FirstPersonManifestFile = "y4ngz-upgrades-fists-firstperson.manifest.json";
-        private const string ThirdPersonManifestFile = "y4ngz-upgrades-fists-thirdperson.manifest.json";
-        private const string EnterTrigger = "Y4NGZ_Fists_Enter";
-        private const string PunchLeftTrigger = "PunchLeft";
-        private const string PunchRightTrigger = "PunchRight";
-        private const string SyncIdleTrigger = "SyncIdle";
-        private const string NearWallBool = "FistsNearWall";
+        // The vanilla wall pose's layer on every player's body animator.
         private const string UpperBodyLayer = "UpperBodyEmotes";
-        private const float NearWallEnterWeight = 0.08f;
-        private const float NearWallExitWeight = 0.02f;
         private const string FirstPersonViewmodelRootPrefix = "Y4NGZ_Viewmodel_y4ngz_native-fists_firstperson";
 
         private const float RangeMeters = 1.2f;
@@ -71,6 +58,9 @@ namespace Y4NGZUpgrades.Patches
         private static readonly Dictionary<ulong, ServerSession> ServerSessions = new Dictionary<ulong, ServerSession>();
         private static readonly Dictionary<ulong, PresentationSession> Presentations = new Dictionary<ulong, PresentationSession>();
         private static readonly HashSet<ulong> PendingSnapshotPlayers = new HashSet<ulong>();
+        // A session of any presentation kind on a player's body holds it against a fist restart.
+        private static readonly InteractionAnimationPresentationKind[] PresentationKinds =
+            (InteractionAnimationPresentationKind[])Enum.GetValues(typeof(InteractionAnimationPresentationKind));
         private static readonly NativeFistFractionalDamage<EnemyAI> FractionalEnemyDamage = new NativeFistFractionalDamage<EnemyAI>();
         private static readonly System.Reflection.FieldInfo NutcrackerIsInspectingField =
             AccessTools.Field(typeof(NutcrackerEnemyAI), "isInspecting");
@@ -83,23 +73,30 @@ namespace Y4NGZUpgrades.Patches
         // F-FIST-6: cached so the per-punch stale sweep never allocates a closure.
         private static readonly Predicate<EnemyAI> StaleFractionalTarget =
             enemy => enemy == null || enemy.isEnemyDead;
+        private static readonly BundledAudioClips FistAudio = new BundledAudioClips(NativeFistImpactAudioRules.BundleFileName, "Y4NGZUpgrades.FistAudio");
 
-        private static NetworkManager registeredNetworkManager;
+        private static bool _messagesRegistered;
+        private static NetworkManager callbackManager;
         private static bool packRegistered;
         private static bool missingManifestLogged;
         private static float nextPackRegistrationAttemptAt;
         private static uint nextLocalSequence = 1;
         private static NativeFistPhase localPhase = NativeFistPhase.Inactive;
+        // The sequence of the owner's last own leave request (sprint put-away or interrupt).
+        private static bool hasLocalLeaveSequence;
+        private static uint localLeaveSequence;
         private static NativeFistHand localNextHand = NativeFistHand.Left;
         private static uint localActivePunchSequence;
         private static int localGeneration;
         private static float localNextPunchAllowedAt;
+        // Unscaled time before which a raise click is ignored: the end of the last sprint put-away.
+        private static float localRaiseAllowedAt;
         private static AudioClip vanillaSwingClip;
-        private static AudioClip[] vanillaHitClips;
         private static bool vanillaAudioResolved;
         private static bool vanillaAudioFailureLogged;
         private static bool presentationUnavailableTipShown;
         private static bool presentationStartFailureLogged;
+        private static bool presentationStartWaitLogged;
         private static string lastRejectionReason;
         private static float nextRejectionLogAt;
 
@@ -111,51 +108,77 @@ namespace Y4NGZUpgrades.Patches
             internal uint ActivePunchSequence;
         }
 
+        /// <summary>
+        /// One player's fist presentation on this client. The record also stands without a
+        /// session (no pack, a refused start): it keeps phase tracking and punch-sequence
+        /// de-duplication, so a punch is never presented twice by owner prediction and then again
+        /// by the authoritative event. The fields from <see cref="Viewmodel"/> to
+        /// <see cref="SwapPending"/> belong to one session and start over in <see cref="Bind"/>.
+        /// </summary>
         private sealed class PresentationSession
         {
             internal InteractionAnimationHandle Handle = InteractionAnimationHandle.Empty;
-            internal NativeFistPhase Phase = NativeFistPhase.Inactive;
-            internal NativeFistHand ActiveHand = NativeFistHand.None;
-            internal bool HasPunchSequence;
-            internal uint LastPunchSequence;
-            // Wall-clock start for the accepted punch visual. It is copied when Diagnostics
-            // swaps the local viewmodel for BodyWorld, so the new controller resumes the same
-            // authored punch rather than replaying its wind-up from frame zero.
-            internal float PunchStartedAt;
-            internal bool HasPendingPunchResume;
-            internal int PunchResumeAfterFrame;
+            // The live session is the local first-person viewmodel (triggers and the wall bool),
+            // not a body session (the two int parameters).
+            internal bool Viewmodel;
+            // The viewmodel has left its controller's Hidden state (the first Enter or SyncIdle
+            // fired on it); it never gets either again.
+            internal bool LeftHidden;
+            // The live session's graceful exit has begun; it is never begun twice.
+            internal bool ExitBegun;
+            // The wall bool last sent to this session, once one was sent.
             internal bool HasNearWall;
             internal bool NearWall;
-            // This describes the presentation selected on this CLIENT. It is deliberately
-            // separate from network ownership: Diagnostics moves the local gameplay camera but
-            // does not turn the local player into a remote player.
-            internal bool UsesBodyWorld;
+            // The LateUpdate pass stopped a session of the other kind for the debug camera; the
+            // wanted kind's start skips the restart throttle until a session binds, the library
+            // refuses the start or the record is stopped.
+            internal bool SwapPending;
+            internal NativeFistPhase Phase = NativeFistPhase.Inactive;
+            internal bool HasPunchSequence;
+            internal uint LastPunchSequence;
+            // The last start was refused for a reason other than a wait; the LateUpdate pass leaves
+            // the record alone until an event, the owner's click or the snapshot starts it again, or
+            // the debug camera changes the local player's wanted kind.
+            internal bool StartRefused;
+            // The kind the last refused start was for: the viewmodel, or a body session.
+            internal bool RefusedViewmodel;
+            internal float LastRestartAttemptAt = float.NegativeInfinity;
+            // The body animator and controller UpperBodyEmotesLayer was read from; it is read
+            // again when either changes.
+            internal Animator WallAnimator;
+            internal RuntimeAnimatorController WallController;
+            internal int UpperBodyEmotesLayer = -1;
+
+            /// <summary>Binds a started session, or none with <see cref="InteractionAnimationHandle.Empty"/>.</summary>
+            internal void Bind(InteractionAnimationHandle handle, bool viewmodel)
+            {
+                Handle = handle;
+                Viewmodel = viewmodel;
+                LeftHidden = false;
+                ExitBegun = false;
+                HasNearWall = false;
+                NearWall = false;
+                SwapPending = false;
+            }
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
         [HarmonyPostfix]
         private static void ConnectClientToPlayerObjectPostfix()
         {
-            RegisterNetworkHandlers();
             EnsurePackRegistered();
         }
 
-        // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
-        // StartOfRound.StartGame, which never runs on a client (#214).
+        // Per-round reset, dispatched by RoundLifecycle.RoundStarted.
         internal static void OnRoundStarted()
         {
             ResetRuntime(false);
-            RegisterNetworkHandlers();
             EnsurePackRegistered();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "ResetShip")]
-        [HarmonyPostfix]
-        private static void ResetShipPostfix() => ResetRuntime(false);
+        internal static void OnRunReset() => ResetRuntime(false);
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void DisconnectPostfix() => ResetRuntime(true);
+        internal static void OnDisconnected() => ResetRuntime(true);
 
         /// <summary>Use vanilla's LMB activation path; RMB/scanning is never subscribed or patched.</summary>
         [HarmonyPatch(typeof(PlayerControllerB), "ActivateItem_performed")]
@@ -164,6 +187,10 @@ namespace Y4NGZUpgrades.Patches
         {
             if (__instance == null || __instance != GameNetworkManager.Instance?.localPlayerController)
                 return true;
+            // The drone pilot owns LMB (Flame). The capture prefix already refused vanilla's
+            // activation, but HarmonyX still runs this one: no punch.
+            if (CourierDronePatch.IsLocalInputCapturedFor(__instance))
+                return false;
             if (!context.performed || !NativeFistsUpgrade.IsUnlocked())
                 return true;
             if (!CanUseFists(__instance, true, "local-activate"))
@@ -171,10 +198,11 @@ namespace Y4NGZUpgrades.Patches
 
             try
             {
-                RegisterNetworkHandlers();
                 EnsurePackRegistered();
                 if (localPhase == NativeFistPhase.Inactive)
                 {
+                    if (!NativeFistsPresentationRules.MayRaiseAfterSprintExit(Time.realtimeSinceStartup, localRaiseAllowedAt))
+                        return false;
                     ShadowStepPatch.BreakCloakForAction(__instance);
                     uint stateSequence = NextLocalSequence();
                     uint punchSequence = NextLocalSequence();
@@ -182,8 +210,7 @@ namespace Y4NGZUpgrades.Patches
                     localNextHand = NativeFistHand.Right;
                     localGeneration++;
                     int generation = localGeneration;
-                    EnsurePresentation(__instance, false);
-                    FirePresentationTrigger(__instance.actualClientId, EnterTrigger);
+                    PresentEquip(__instance);
                     SendStateRequest(stateSequence, true);
                     SendPunchRequest(punchSequence, __instance);
                     Host()?.StartCoroutine(PredictInitialPunch(punchSequence, generation));
@@ -227,7 +254,10 @@ namespace Y4NGZUpgrades.Patches
         [HarmonyPostfix]
         private static void PlayerLateUpdatePostfix(PlayerControllerB __instance)
         {
-            if (__instance == null)
+            // Every step below reaches its state through actualClientId. Only the player object
+            // that id resolves to, as for every event, acts on it: never an unused or left slot
+            // that carries the same id.
+            if (__instance == null || ResolvePlayer(__instance.actualClientId) != __instance)
                 return;
             RetryPendingSnapshot(__instance);
             if (__instance == GameNetworkManager.Instance?.localPlayerController &&
@@ -238,28 +268,28 @@ namespace Y4NGZUpgrades.Patches
                 else if (!CanUseFists(__instance, true, "local-update"))
                     InterruptLocal(true);
             }
-            if (__instance == GameNetworkManager.Instance?.localPlayerController &&
-                localPhase != NativeFistPhase.Inactive)
-            {
-                // The diagnostics external camera reuses gameplayCamera. Re-evaluate the visual
-                // lease each frame so moving it during a punch swaps only presentation, retaining
-                // the current network-authoritative phase and alternating hand.
-                EnsurePresentation(__instance, false);
-            }
-            UpdatePresentationParameters(__instance);
+            UpdateServerSession(__instance);
+            // After the host's checks: an interrupt they broadcast in this call never stops a
+            // session this call has just started.
+            RestartLostPresentation(__instance);
+            if (Presentations.TryGetValue(__instance.actualClientId, out PresentationSession presentation))
+                UpdateNearWall(__instance, presentation);
+        }
 
+        private static void UpdateServerSession(PlayerControllerB player)
+        {
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || !network.IsServer)
                 return;
-            ulong clientId = __instance.actualClientId;
+            ulong clientId = player.actualClientId;
             if (!ServerSessions.TryGetValue(clientId, out ServerSession session) || session.Model.Phase == NativeFistPhase.Inactive)
                 return;
-            if (__instance.isSprinting)
+            if (player.isSprinting)
             {
                 BeginServerUnequip(clientId, session);
                 return;
             }
-            if (!CanUseFists(__instance, true, "server-update") || UpgradeTierSync.GetTier(clientId, NativeFistsUpgrade.UPGRADE_ID) <= 0)
+            if (!CanUseFists(player, true, "server-update") || UpgradeTierSync.GetTier(clientId, NativeFistsUpgrade.UPGRADE_ID) <= 0)
             {
                 InterruptServer(clientId, session);
                 return;
@@ -303,78 +333,44 @@ namespace Y4NGZUpgrades.Patches
                     presentation.Phase == NativeFistPhase.Punching && presentation.LastPunchSequence == sequence)
                 {
                     // This is exactly the authored 0.75 s cadence, never an early contact or a
-                    // shortened clip. Returning through the controller's idle trigger avoids the
-                    // final punch frame lingering in first person while the server's Idle event
-                    // travels back to the owner.
+                    // shortened clip. Returning a body controller to the guard here avoids the final
+                    // punch frame lingering while the server's Idle event travels back to the
+                    // owner; the viewmodel's controller returns from the punch by itself.
                     presentation.Phase = NativeFistPhase.Idle;
-                    presentation.ActiveHand = NativeFistHand.None;
-                    presentation.HasPendingPunchResume = false;
-                    FirePresentationTrigger(local.actualClientId, SyncIdleTrigger);
+                    SetIdleParameters(presentation);
                 }
             }
         }
 
-        private static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            NetworkManager network = NetworkManager.Singleton;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (network == null || messaging == null || !network.IsListening || registeredNetworkManager == network)
-                return;
-            UnregisterNetworkHandlers();
-            try
+            CustomMessagingManager messaging = network.CustomMessagingManager;
+            DetachConnectionCallbacks();
+            if (network.IsServer)
             {
-                if (network.IsServer)
-                {
-                    messaging.RegisterNamedMessageHandler(StateRequestMessage, OnStateRequest);
-                    messaging.RegisterNamedMessageHandler(SprintExitRequestMessage, OnSprintExitRequest);
-                    messaging.RegisterNamedMessageHandler(PunchRequestMessage, OnPunchRequest);
-                }
-                messaging.RegisterNamedMessageHandler(EventMessage, OnEvent);
-                messaging.RegisterNamedMessageHandler(ImpactMessage, OnImpact);
-                messaging.RegisterNamedMessageHandler(StunMessage, OnStun);
-                messaging.RegisterNamedMessageHandler(SnapshotMessage, OnSnapshot);
-                network.OnClientConnectedCallback += OnClientConnected;
-                network.OnClientDisconnectCallback += OnClientDisconnected;
-                registeredNetworkManager = network;
-                Plugin.Log?.LogInfo("NativeFists: reliable-sequenced handlers registered.");
+                messaging.RegisterNamedMessageHandler(StateRequestMessage, OnStateRequest);
+                messaging.RegisterNamedMessageHandler(SprintExitRequestMessage, OnSprintExitRequest);
+                messaging.RegisterNamedMessageHandler(PunchRequestMessage, OnPunchRequest);
             }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogError("NativeFists: handler registration failed: " + e);
-                UnregisterNetworkHandlers();
-            }
+            messaging.RegisterNamedMessageHandler(EventMessage, OnEvent);
+            messaging.RegisterNamedMessageHandler(ImpactMessage, OnImpact);
+            messaging.RegisterNamedMessageHandler(SnapshotMessage, OnSnapshot);
+            messaging.RegisterNamedMessageHandler(HitConfirmMessage, OnHitConfirm);
+            network.OnClientConnectedCallback += OnClientConnected;
+            network.OnClientDisconnectCallback += OnClientDisconnected;
+            callbackManager = network;
+            Plugin.Log?.LogInfo("NativeFists: reliable-sequenced handlers registered.");
+            _messagesRegistered = true;
         }
 
-        private static void UnregisterNetworkHandlers()
+        private static void DetachConnectionCallbacks()
         {
-            NetworkManager network = registeredNetworkManager;
-            CustomMessagingManager messaging = network?.CustomMessagingManager;
-            if (messaging != null)
+            if (callbackManager != null)
             {
-                try
-                {
-                    if (network.IsServer)
-                    {
-                        messaging.UnregisterNamedMessageHandler(StateRequestMessage);
-                        messaging.UnregisterNamedMessageHandler(SprintExitRequestMessage);
-                        messaging.UnregisterNamedMessageHandler(PunchRequestMessage);
-                    }
-                    messaging.UnregisterNamedMessageHandler(EventMessage);
-                    messaging.UnregisterNamedMessageHandler(ImpactMessage);
-                    messaging.UnregisterNamedMessageHandler(StunMessage);
-                    messaging.UnregisterNamedMessageHandler(SnapshotMessage);
-                }
-                catch (Exception e)
-                {
-                    Plugin.Log?.LogWarning("NativeFists: handler unregister failed: " + e.Message);
-                }
+                callbackManager.OnClientConnectedCallback -= OnClientConnected;
+                callbackManager.OnClientDisconnectCallback -= OnClientDisconnected;
             }
-            if (network != null)
-            {
-                network.OnClientConnectedCallback -= OnClientConnected;
-                network.OnClientDisconnectCallback -= OnClientDisconnected;
-            }
-            registeredNetworkManager = null;
+            callbackManager = null;
         }
 
         private static void OnClientConnected(ulong clientId)
@@ -667,14 +663,14 @@ namespace Y4NGZUpgrades.Patches
                 int layer = collider.gameObject.layer;
                 if ((layer == 8 || layer == 11) && !collider.isTrigger)
                 {
-                    BroadcastImpact(clientId, sequence, NativeFistHitKind.Surface, FistSurfaceClassifier.ResolveSurfaceIndex(collider), ChooseVanillaHitClip(), point);
+                    BroadcastImpact(clientId, sequence, NativeFistHitKind.Surface, FistSurfaceClassifier.ResolveSurfaceIndex(collider), point);
                     EmitAuthorityNoise(attacker, point);
                     return;
                 }
 
                 if (!IsWorldBlocked(origin, point) && TryHitClingingTongue(collider, attacker))
                 {
-                    BroadcastImpact(clientId, sequence, NativeFistHitKind.ClingingEnemy, FistSurfaceClassifier.UnknownSurface, ChooseVanillaHitClip(), point);
+                    BroadcastImpact(clientId, sequence, NativeFistHitKind.ClingingEnemy, FistSurfaceClassifier.UnknownSurface, point);
                     EmitAuthorityNoise(attacker, point);
                     return;
                 }
@@ -706,10 +702,8 @@ namespace Y4NGZUpgrades.Patches
                     ApplyMirroredHitEnemy(enemy, wholeDamage, attacker);
                     if (enemy.isEnemyDead)
                         FractionalEnemyDamage.Remove(enemy);
-                    if (canDamage && NativeFistsUpgrade.ShouldStun(tier) && !enemy.isEnemyDead)
-                        ApplyAuthoritativeStun(enemy, attacker);
                     NativeFistHitKind kind = clinging ? NativeFistHitKind.ClingingEnemy : NativeFistHitKind.Enemy;
-                    BroadcastImpact(clientId, sequence, kind, FistSurfaceClassifier.UnknownSurface, ChooseVanillaHitClip(), point);
+                    BroadcastImpact(clientId, sequence, kind, FistSurfaceClassifier.UnknownSurface, point);
                     EmitAuthorityNoise(attacker, point);
                     return;
                 }
@@ -719,97 +713,48 @@ namespace Y4NGZUpgrades.Patches
                 if (targetPlayer != null && targetPlayer.isPlayerControlled && !targetPlayer.isPlayerDead && !targetPlayer.inAnimationWithEnemy)
                 {
                     targetPlayer.DamagePlayerFromOtherClientClientRpc(PlayerDamage, forward, (int)attacker.playerClientId, Mathf.Max(0, targetPlayer.health - PlayerDamage));
-                    BroadcastImpact(clientId, sequence, NativeFistHitKind.Player, FistSurfaceClassifier.UnknownSurface, ChooseVanillaHitClip(), point);
+                    BroadcastImpact(clientId, sequence, NativeFistHitKind.Player, FistSurfaceClassifier.UnknownSurface, point);
                     EmitAuthorityNoise(attacker, point);
                     return;
                 }
             }
-            BroadcastImpact(clientId, sequence, NativeFistHitKind.Miss, FistSurfaceClassifier.UnknownSurface, byte.MaxValue, origin + forward * RangeMeters);
+            BroadcastImpact(clientId, sequence, NativeFistHitKind.Miss, FistSurfaceClassifier.UnknownSurface, origin + forward * RangeMeters);
         }
 
         /// <summary>
-        /// F-FIST-1: applies the hit once on the server and mirrors it to the *other* clients.
-        /// <c>NetworkBehaviour.__endSendClientRpc</c> also invokes the RPC body locally on the host,
-        /// and <c>EnemyAI.HitEnemyClientRpc</c> re-runs <c>HitEnemy</c> for every receiver whose
-        /// <c>playerClientId</c> differs from <c>playerWhoHit</c>. The old <c>-1</c> matched nobody,
-        /// so every host-side punch landed twice and Lethal Hands dealt double its advertised damage.
-        /// Passing the host's own id is the same shape <c>BurningEnemyEffect.ApplyDamageTick</c> uses.
+        /// F-FIST-17: routes one authoritative enemy hit the way vanilla
+        /// <c>EnemyAI.HitEnemyOnLocalClient</c> routes a shovel swing, so every peer applies each
+        /// punch exactly once, credited to the puncher. F-FIST-1 mirrored with the host's own id,
+        /// which stopped the host applying its punches twice (it also runs the ClientRpc body
+        /// locally) but made every client, the puncher included, apply a client's punch credited to
+        /// the host. XP and kill attribution only record a <c>HitEnemy</c> whose
+        /// <c>playerWhoHit</c> is the local player, so a client's punch kills earned that client
+        /// nothing. The RPC now carries the attacker's slot (vanilla <c>HitEnemyClientRpc</c> skips
+        /// that peer and credits it everywhere else), the host calls <c>HitEnemy</c> itself only
+        /// when it is the puncher, and a client puncher gets its own copy through HitConfirm.
         /// </summary>
         private static void ApplyMirroredHitEnemy(EnemyAI enemy, int damage, PlayerControllerB attacker)
         {
-            if (enemy == null)
+            if (enemy == null || attacker == null)
                 return;
-            enemy.HitEnemy(damage, attacker, true, 1);
-
-            int skipLocalPlayerId = -1;
-            PlayerControllerB localPlayer = GameNetworkManager.Instance?.localPlayerController;
-            if (localPlayer != null)
-                skipLocalPlayerId = (int)localPlayer.playerClientId;
-
-            if (skipLocalPlayerId >= 0)
-                enemy.HitEnemyClientRpc(damage, skipLocalPlayerId, true, 1);
-        }
-
-        /// <summary>
-        /// F-FIST-4: stuns on the server for the AI interrupt the host owns, then tells every client
-        /// so the victim's own machine - the one that runs
-        /// <c>MeetsStandardPlayerCollisionConditions</c> - actually sees a stunned creature. The host
-        /// re-entry through its own loopback is a no-op because vanilla's
-        /// <c>postStunInvincibilityTimer</c> is already armed by the direct call.
-        /// </summary>
-        private static void ApplyAuthoritativeStun(EnemyAI enemy, PlayerControllerB attacker)
-        {
-            enemy.SetEnemyStunned(true, NativeFistsUpgrade.TIER_3_STUN_SECONDS, attacker);
-            NetworkObject networkObject = enemy.NetworkObject;
-            if (networkObject == null || !networkObject.IsSpawned)
-                return;
-            BroadcastStun(networkObject.NetworkObjectId, NativeFistsUpgrade.TIER_3_STUN_SECONDS, attacker);
-        }
-
-        private static void BroadcastStun(ulong enemyNetworkObjectId, float seconds, PlayerControllerB attacker)
-        {
-            NetworkManager network = NetworkManager.Singleton;
-            if (network?.CustomMessagingManager == null || !network.IsServer)
-                return;
-            ulong attackerClientId = attacker != null ? attacker.actualClientId : ulong.MaxValue;
-            using (var writer = new FastBufferWriter(24, Allocator.Temp))
+            PlayerControllerB hostPlayer = GameNetworkManager.Instance?.localPlayerController;
+            // Vanilla's HitEnemyClientRpc body dereferences localPlayerController, so with no local
+            // player on the server the hit applies on the server only, as before F-FIST-17.
+            if (hostPlayer == null)
             {
-                writer.WriteValueSafe(enemyNetworkObjectId);
-                writer.WriteValueSafe(seconds);
-                writer.WriteValueSafe(attackerClientId);
-                network.CustomMessagingManager.SendNamedMessageToAll(StunMessage, writer, NetworkDelivery.ReliableSequenced);
-            }
-        }
-
-        private static void OnStun(ulong senderClientId, FastBufferReader reader)
-        {
-            // Same host-validation shape as OnEvent/OnImpact: only the server may drive presentation
-            // or gameplay state on a peer.
-            if (senderClientId != NetworkManager.ServerClientId)
+                enemy.HitEnemy(damage, attacker, true, 1);
                 return;
-            try
-            {
-                reader.ReadValueSafe(out ulong enemyNetworkObjectId);
-                reader.ReadValueSafe(out float seconds);
-                reader.ReadValueSafe(out ulong attackerClientId);
-                if (!IsFinite(seconds) || seconds <= 0f || seconds > 30f)
-                    return;
-                NetworkManager network = NetworkManager.Singleton;
-                if (network?.SpawnManager == null ||
-                    !network.SpawnManager.SpawnedObjects.TryGetValue(enemyNetworkObjectId, out NetworkObject networkObject) ||
-                    networkObject == null)
-                {
-                    return;
-                }
-                EnemyAI enemy = networkObject.GetComponent<EnemyAI>() ?? networkObject.GetComponentInChildren<EnemyAI>();
-                if (enemy == null)
-                    return;
-                enemy.SetEnemyStunned(true, seconds, attackerClientId == ulong.MaxValue ? null : ResolvePlayer(attackerClientId));
             }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogWarning("NativeFists: invalid Stun: " + e.Message);
-            }
+            int hostSlot = (int)hostPlayer.playerClientId;
+            int attackerSlot = (int)attacker.playerClientId;
+            NativeFistHitRoute route = NativeFistHitRoute.For(attackerSlot, hostSlot);
+            if (route.ConfirmToAttacker)
+                SendHitConfirm(attacker, enemy, damage, attackerSlot);
+            // RPC before the host's own HitEnemy, so an enemy override that throws on the host
+            // cannot cost the clients their copy.
+            enemy.HitEnemyClientRpc(damage, route.RpcPlayerWhoHit, true, 1);
+            if (route.HostAppliesDirectly)
+                enemy.HitEnemy(damage, attacker, true, 1);
         }
 
         private static bool CanDamageEnemy(EnemyAI enemy)
@@ -926,38 +871,42 @@ namespace Y4NGZUpgrades.Patches
             PlayerControllerB player = ResolvePlayer(playerId);
             if (player == null)
             {
-                if (phase != NativeFistPhase.Inactive)
+                // The pending set holds only players who still have fists out when they resolve.
+                if (phase == NativeFistPhase.Inactive || phase == NativeFistPhase.Unequipping)
+                    PendingSnapshotPlayers.Remove(playerId);
+                else
                     PendingSnapshotPlayers.Add(playerId);
                 return;
             }
+            bool local = player == GameNetworkManager.Instance?.localPlayerController;
+            // The owner leaves Inactive only through its own click. While it is Inactive, an event
+            // older than its last own leave echoes the session it left and is dropped; a newer one
+            // answers a click whose raise a stale Inactive cut, and applies.
+            if (local && localPhase == NativeFistPhase.Inactive && phase != NativeFistPhase.Inactive &&
+                !NativeFistsPresentationRules.IsEventAfterLeave(hasLocalLeaveSequence, localLeaveSequence, sequence))
+                return;
+            // A guard event for an older punch never cuts the owner's chained punch now playing.
+            if (local && phase == NativeFistPhase.Idle &&
+                Presentations.TryGetValue(playerId, out PresentationSession current) &&
+                NativeFistsPresentationRules.IsStaleIdle(current.HasPunchSequence, current.LastPunchSequence, sequence))
+                return;
             if (phase == NativeFistPhase.Inactive)
                 StopPresentation(playerId, true);
             else
             {
-                bool alreadyEquipping = Presentations.TryGetValue(playerId, out PresentationSession before) &&
-                                         before.Phase == NativeFistPhase.Equipping;
-                EnsurePresentation(player, false);
-                if (phase == NativeFistPhase.Equipping && !alreadyEquipping)
-                    FirePresentationTrigger(playerId, EnterTrigger);
+                if (phase == NativeFistPhase.Equipping)
+                    PresentEquip(player);
                 else if (phase == NativeFistPhase.Punching)
                     PresentPunch(playerId, sequence, hand);
-                else if (phase == NativeFistPhase.Idle &&
-                         (!Presentations.TryGetValue(playerId, out PresentationSession idleBefore) ||
-                          idleBefore.Phase != NativeFistPhase.Idle))
-                    FirePresentationTrigger(playerId, SyncIdleTrigger);
-                else if (phase == NativeFistPhase.Unequipping)
+                else if (phase == NativeFistPhase.Idle)
+                    PresentIdle(player);
+                else
+                    // A put-away never starts a session: it would begin its exit in the same call.
                     StopPresentation(playerId, false);
                 if (Presentations.TryGetValue(playerId, out PresentationSession presentation))
-                {
                     presentation.Phase = phase;
-                    if (phase == NativeFistPhase.Idle)
-                    {
-                        presentation.ActiveHand = NativeFistHand.None;
-                        presentation.HasPendingPunchResume = false;
-                    }
-                }
             }
-            if (player == GameNetworkManager.Instance?.localPlayerController)
+            if (local)
             {
                 if (phase == NativeFistPhase.Unequipping && player.isSprinting)
                 {
@@ -975,18 +924,25 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static void BroadcastImpact(ulong playerId, uint sequence, NativeFistHitKind kind, int surfaceIndex, byte audioSelection, Vector3 point)
+        /// <summary>
+        /// Sends one resolved punch to every peer. The host picks the clip variant at random from
+        /// the hit kind's fist clip family, so every peer plays the same clip; a kind with no
+        /// family (a miss) sends <see cref="NativeFistImpactAudioRules.NoClip"/>.
+        /// </summary>
+        private static void BroadcastImpact(ulong playerId, uint sequence, NativeFistHitKind kind, int surfaceIndex, Vector3 point)
         {
             NetworkManager network = NetworkManager.Singleton;
             if (network?.CustomMessagingManager == null || !network.IsServer)
                 return;
+            int variants = NativeFistImpactAudioRules.Family(kind).Count;
+            byte clipVariant = variants == 0 ? NativeFistImpactAudioRules.NoClip : (byte)UnityEngine.Random.Range(0, variants);
             using (var writer = new FastBufferWriter(32, Allocator.Temp))
             {
                 writer.WriteValueSafe(playerId);
                 writer.WriteValueSafe(sequence);
                 writer.WriteValueSafe((byte)kind);
                 writer.WriteValueSafe((short)surfaceIndex);
-                writer.WriteValueSafe(audioSelection);
+                writer.WriteValueSafe(clipVariant);
                 writer.WriteValueSafe(point);
                 network.CustomMessagingManager.SendNamedMessageToAll(ImpactMessage, writer, NetworkDelivery.ReliableSequenced);
             }
@@ -1002,15 +958,65 @@ namespace Y4NGZUpgrades.Patches
                 reader.ReadValueSafe(out uint sequence);
                 reader.ReadValueSafe(out byte kindValue);
                 reader.ReadValueSafe(out short surfaceIndex);
-                reader.ReadValueSafe(out byte audioSelection);
+                reader.ReadValueSafe(out byte clipVariant);
                 reader.ReadValueSafe(out Vector3 point);
                 if (kindValue <= (byte)NativeFistHitKind.Player)
-                    PlayImpactPresentation(ResolvePlayer(playerId), (NativeFistHitKind)kindValue, surfaceIndex, audioSelection, point);
+                    PlayImpactPresentation(ResolvePlayer(playerId), (NativeFistHitKind)kindValue, surfaceIndex, clipVariant, point);
             }
             catch (Exception e)
             {
                 Plugin.Log?.LogWarning("NativeFists: invalid Impact: " + e.Message);
             }
+        }
+
+        private static void SendHitConfirm(PlayerControllerB attacker, EnemyAI enemy, int damage, int attackerSlot)
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network?.CustomMessagingManager == null || !network.IsServer || attacker == null || enemy == null)
+                return;
+            using (var writer = new FastBufferWriter(16, Allocator.Temp))
+            {
+                writer.WriteValueSafe(enemy.NetworkObjectId);
+                writer.WriteValueSafe(damage);
+                writer.WriteValueSafe(attackerSlot);
+                network.CustomMessagingManager.SendNamedMessage(HitConfirmMessage, attacker.actualClientId, writer, NetworkDelivery.ReliableSequenced);
+            }
+        }
+
+        /// <summary>
+        /// F-FIST-17: the punching client's own copy of its hit, credited to itself the way vanilla
+        /// <c>EnemyAI.HitEnemyOnLocalClient</c> credits a shovel swing. HitEnemyClientRpc skips the
+        /// puncher, so this is the only place that client applies the hit.
+        /// </summary>
+        private static void OnHitConfirm(ulong senderClientId, FastBufferReader reader)
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || senderClientId != NetworkManager.ServerClientId || network.IsServer)
+                return;
+            ulong enemyNetworkObjectId;
+            int damage;
+            int attackerSlot;
+            try
+            {
+                reader.ReadValueSafe(out enemyNetworkObjectId);
+                reader.ReadValueSafe(out damage);
+                reader.ReadValueSafe(out attackerSlot);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning("NativeFists: invalid HitConfirm: " + e.Message);
+                return;
+            }
+            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
+            if (local == null || (int)local.playerClientId != attackerSlot)
+                return;
+            if (network.SpawnManager == null ||
+                !network.SpawnManager.SpawnedObjects.TryGetValue(enemyNetworkObjectId, out NetworkObject networkObject) ||
+                networkObject == null)
+                return;
+            EnemyAI enemy = networkObject.GetComponent<EnemyAI>();
+            if (enemy != null)
+                enemy.HitEnemy(damage, local, true, 1);
         }
 
         private static void SendSnapshot(ulong recipientClientId)
@@ -1071,9 +1077,10 @@ namespace Y4NGZUpgrades.Patches
                 return false;
             nextPackRegistrationAttemptAt = Time.realtimeSinceStartup + 2f;
             string root = Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty;
-            string firstPath = Path.Combine(root, FirstPersonManifestFile);
-            string thirdPath = Path.Combine(root, ThirdPersonManifestFile);
-            if (!File.Exists(firstPath) || !File.Exists(thirdPath))
+            string firstPersonPath = Path.Combine(root, NativeFistsPresentationRules.FirstPersonManifestFile);
+            string ownerPath = Path.Combine(root, NativeFistsPresentationRules.OwnerManifestFile);
+            string remotePath = Path.Combine(root, NativeFistsPresentationRules.RemoteManifestFile);
+            if (!File.Exists(firstPersonPath) || !File.Exists(ownerPath) || !File.Exists(remotePath))
             {
                 if (!missingManifestLogged)
                 {
@@ -1092,8 +1099,9 @@ namespace Y4NGZUpgrades.Patches
                     AssetRootPath = root,
                     Interactions = new[]
                     {
-                        new InteractionAnimationDefinition { InteractionId = FirstPersonInteractionId, PresentationKind = InteractionAnimationPresentationKind.DedicatedLocalViewmodel, ManifestJson = File.ReadAllText(firstPath) },
-                        new InteractionAnimationDefinition { InteractionId = ThirdPersonInteractionId, PresentationKind = InteractionAnimationPresentationKind.BodyWorld, ManifestJson = File.ReadAllText(thirdPath) },
+                        new InteractionAnimationDefinition { InteractionId = NativeFistsPresentationRules.FirstPersonInteractionId, PresentationKind = InteractionAnimationPresentationKind.DedicatedLocalViewmodel, ManifestJson = File.ReadAllText(firstPersonPath) },
+                        new InteractionAnimationDefinition { InteractionId = NativeFistsPresentationRules.OwnerInteractionId, PresentationKind = InteractionAnimationPresentationKind.BodyWorld, ManifestJson = File.ReadAllText(ownerPath) },
+                        new InteractionAnimationDefinition { InteractionId = NativeFistsPresentationRules.RemoteInteractionId, PresentationKind = InteractionAnimationPresentationKind.BodyWorld, ManifestJson = File.ReadAllText(remotePath) },
                     },
                 };
                 if (!LCInteractionAnimationAPI.TryRegisterInteractionPack(pack, out string reason) && !string.Equals(reason, "pack_already_registered", StringComparison.OrdinalIgnoreCase))
@@ -1104,6 +1112,7 @@ namespace Y4NGZUpgrades.Patches
                 packRegistered = true;
                 missingManifestLogged = false;
                 presentationStartFailureLogged = false;
+                PreloadPresentationAssets();
                 return true;
             }
             catch (Exception e)
@@ -1114,7 +1123,37 @@ namespace Y4NGZUpgrades.Patches
         }
 
         /// <summary>
-        /// F-FIST-2: a failed pack registration or viewmodel start used to be a single LogWarning,
+        /// Runs once per registration, which is once per lobby on every machine: the player object's
+        /// connect (host and client) and the round start register the pack first, so the fist
+        /// bundles are loaded before any click and the first raise never loads one inside the
+        /// input callback. The first-person bundle loads asynchronously; a start during that load
+        /// is refused as a wait and retried. The library reuses a bundle it already holds, and keeps
+        /// a preloaded first-person bundle loaded when a viewmodel stops.
+        /// </summary>
+        private static void PreloadPresentationAssets()
+        {
+            try
+            {
+                string[] interactionIds =
+                {
+                    NativeFistsPresentationRules.FirstPersonInteractionId,
+                    NativeFistsPresentationRules.OwnerInteractionId,
+                    NativeFistsPresentationRules.RemoteInteractionId,
+                };
+                for (int i = 0; i < interactionIds.Length; i++)
+                {
+                    if (!LCInteractionAnimationAPI.TryPreloadInteractionAssets(PackId, interactionIds[i], out string reason))
+                        Plugin.Log?.LogWarning("NativeFists: preload of '" + interactionIds[i] + "' failed: " + reason);
+                }
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning("NativeFists: preload failed: " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// F-FIST-2: a failed pack registration or presentation start used to be a single LogWarning,
         /// and the punch then returned before it played anything. That is verbatim the reported
         /// "no fists or anything, but I could hear a shovel sound" failure: the player concluded the
         /// upgrade was dead while enemies were quietly taking damage. Say so loudly in the log and
@@ -1132,127 +1171,341 @@ namespace Y4NGZUpgrades.Patches
                 true);
         }
 
-        private static void EnsurePresentation(PlayerControllerB player, bool directToIdle)
+        /// <summary>
+        /// Returns the player's fist record, creating it when missing, and starts a session when
+        /// none is live. Events, clicks and the late-join snapshot start here directly; a session
+        /// lost later comes back through <see cref="RestartLostPresentation"/>.
+        /// </summary>
+        private static PresentationSession EnsurePresentation(PlayerControllerB player, bool lateJoin)
         {
-            if (player == null)
-                return;
             ulong playerId = player.actualClientId;
-            bool useBodyWorld = ShouldUseBodyWorldPresentation(player);
-            PresentationSession existing = null;
-            bool switchingPresentation = false;
-            if (Presentations.TryGetValue(playerId, out existing) && existing.Handle.IsValid && LCInteractionAnimationAPI.IsInteractionActive(existing.Handle))
+            if (!Presentations.TryGetValue(playerId, out PresentationSession presentation))
             {
-                if (existing.UsesBodyWorld == useBodyWorld)
+                presentation = new PresentationSession
                 {
-                    // A live presentation already owns its phase. Snapshot SyncIdle is only for a
-                    // newly started controller.
+                    Phase = lateJoin ? NativeFistPhase.Idle : NativeFistPhase.Equipping,
+                };
+                Presentations[playerId] = presentation;
+            }
+            else if (IsLive(presentation))
+            {
+                return presentation;
+            }
+            TryStartPresentation(player, presentation, lateJoin);
+            // A late-join start shows the guard; every other caller presents its own phase.
+            if (lateJoin)
+                LeaveHidden(presentation, presentation.Phase);
+            return presentation;
+        }
+
+        /// <summary>
+        /// Raises the fists for an equip: the owner's first click or the host's Equipping event.
+        /// A put-away still playing is stopped and left for the next LateUpdate pass to start
+        /// again, so a fist session is never stopped and started in the same call. A viewmodel
+        /// already out of Hidden gets nothing: only Hidden consumes Enter.
+        /// </summary>
+        private static void PresentEquip(PlayerControllerB player)
+        {
+            if (Presentations.TryGetValue(player.actualClientId, out PresentationSession presentation))
+            {
+                if (IsLive(presentation))
+                {
+                    if (presentation.Phase == NativeFistPhase.Unequipping)
+                    {
+                        LCInteractionAnimationAPI.TryStopInteraction(
+                            presentation.Handle,
+                            InteractionAnimationStopReason.Requested);
+                        presentation.Bind(InteractionAnimationHandle.Empty, false);
+                    }
+                    else if (presentation.Viewmodel)
+                    {
+                        LeaveHidden(presentation, NativeFistPhase.Equipping);
+                    }
+                    else if (presentation.Phase != NativeFistPhase.Equipping)
+                    {
+                        LCInteractionAnimationAPI.TrySetInteractionInt(
+                            presentation.Handle,
+                            NativeFistsPresentationRules.GuardParameter,
+                            NativeFistsPresentationRules.GuardRaise);
+                    }
+                    presentation.Phase = NativeFistPhase.Equipping;
                     return;
                 }
+                presentation.Phase = NativeFistPhase.Equipping;
+            }
+            LeaveHidden(EnsurePresentation(player, false), NativeFistPhase.Equipping);
+        }
 
-                // Do not send or synthesize a network event here. This is a client-only camera
-                // presentation transition, so combat authority and the punch sequence remain
-                // untouched while the old resource lease is exchanged for the other one.
-                LCInteractionAnimationAPI.TryStopInteraction(
-                    existing.Handle, InteractionAnimationStopReason.Interrupted);
-                Presentations.Remove(playerId);
-                switchingPresentation = true;
-            }
-            if (!EnsurePackRegistered())
-            {
-                EnsureFallbackPresentation(playerId, directToIdle);
+        /// <summary>
+        /// Returns the fists to the guard for the host's Idle event. A viewmodel still in Hidden
+        /// leaves it for the guard whatever the record's phase; once out of Hidden it gets nothing
+        /// (<see cref="SetIdleParameters"/>).
+        /// </summary>
+        private static void PresentIdle(PlayerControllerB player)
+        {
+            PresentationSession presentation = EnsurePresentation(player, false);
+            if (presentation.Viewmodel || presentation.Phase != NativeFistPhase.Idle)
+                SetIdleParameters(presentation);
+        }
+
+        /// <summary>
+        /// The one place a lost fist session comes back, for every player with a record, local or
+        /// remote: the record wants fists, its last start was not refused for good, it has no live
+        /// session, and nothing else holds that body
+        /// (<see cref="NativeFistsPresentationRules.ShouldStartSession"/>). Those checks run every
+        /// frame and call nothing in the library's start, so a record waiting behind another
+        /// interaction starts on the first free frame. The library's start then runs at most once
+        /// per <see cref="NativeFistsPresentationRules.RestartAttemptIntervalSeconds"/> per record:
+        /// a record whose start was refused as a wait, or held back by the local slide or mantle
+        /// (<see cref="TryStartPresentation"/>), is retried at most every 0.25 s, so it can return
+        /// up to 0.25 s after the body is free. The session comes back in the guard, or raising for
+        /// a record still equipping; a punch in flight is not replayed.
+        /// For the local player the pass also follows the debug third-person camera
+        /// (<see cref="NativeFistsPresentationRules.ShouldSwapKind"/>): a live session of the other
+        /// kind is stopped and the wanted kind starts in the same pass, retried every frame until
+        /// one starts, the library refuses it or the record is stopped. A lasting refusal holds
+        /// only the kind it refused, so the camera's change lets the other kind start. The swap is
+        /// this machine's presentation only: it sends nothing, and the record keeps its phase and
+        /// punch sequence. A new viewmodel leaves Hidden by the record's phase.
+        /// </summary>
+        private static void RestartLostPresentation(PlayerControllerB player)
+        {
+            if (!Presentations.TryGetValue(player.actualClientId, out PresentationSession presentation))
                 return;
-            }
             bool local = player == GameNetworkManager.Instance?.localPlayerController;
+            bool handleActive = IsLive(presentation);
+            // Only the local player's kind changes, with the debug camera.
+            bool wantViewmodel = NativeFistsPresentationRules.UsesViewmodel(
+                local,
+                local && LedgeMantlePatch.IsDebugThirdPersonCamActive());
+            presentation.StartRefused = NativeFistsPresentationRules.RefusalHolds(
+                presentation.StartRefused, presentation.RefusedViewmodel, wantViewmodel);
+            if (local && handleActive &&
+                NativeFistsPresentationRules.ShouldSwapKind(presentation.Phase, presentation.Viewmodel, wantViewmodel))
+            {
+                LCInteractionAnimationAPI.TryStopInteraction(presentation.Handle, InteractionAnimationStopReason.Interrupted);
+                presentation.Bind(InteractionAnimationHandle.Empty, false);
+                presentation.SwapPending = true;
+                handleActive = false;
+            }
+            // A live fist handle is itself an active interaction on this player.
+            bool anyInteractionActive = handleActive || HasActiveInteraction(player);
+            if (!NativeFistsPresentationRules.ShouldStartSession(
+                    presentation.Phase,
+                    presentation.StartRefused,
+                    handleActive,
+                    anyInteractionActive,
+                    player.isPlayerDead,
+                    player.isClimbingLadder,
+                    player.inSpecialInteractAnimation))
+                return;
+            float now = Time.realtimeSinceStartup;
+            if (!presentation.SwapPending &&
+                !NativeFistsPresentationRules.MayAttemptRestart(now, presentation.LastRestartAttemptAt))
+                return;
+            presentation.LastRestartAttemptAt = now;
+            TryStartPresentation(player, presentation, false);
+            LeaveHidden(presentation, presentation.Phase);
+        }
+
+        private static bool HasActiveInteraction(PlayerControllerB player)
+        {
+            for (int i = 0; i < PresentationKinds.Length; i++)
+            {
+                if (LCInteractionAnimationAPI.TryGetActiveInteraction(player, PresentationKinds[i], out _))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Starts the fist session for a record with no live one
+        /// (<see cref="NativeFistsPresentationRules.UsesViewmodel"/>): the first-person viewmodel for
+        /// the local player, its own body session while the debug third-person camera shows it, and
+        /// the remote body session for everyone else. A refused start leaves the record without a
+        /// handle, marked refused unless the refusal is a wait. The local player's start waits while
+        /// the slide or the mantle holds the body
+        /// (<see cref="NativeFistsPresentationRules.MayStartLocalSession"/>); the fists come back
+        /// after it through <see cref="RestartLostPresentation"/>. A new viewmodel gets the player's
+        /// sleeves and its wall bool, and stays in Hidden until its caller presents a phase
+        /// (<see cref="LeaveHidden"/>); a new body session gets its phase's guard value.
+        /// </summary>
+        private static void TryStartPresentation(PlayerControllerB player, PresentationSession presentation, bool lateJoin)
+        {
+            if (!EnsurePackRegistered())
+                return;
+            bool local = player == GameNetworkManager.Instance?.localPlayerController;
+            if (local && !NativeFistsPresentationRules.MayStartLocalSession(
+                    SlideAnimationBridge.IsActive(player),
+                    PanicSlidePatch.IsSlideActive(),
+                    LedgeMantlePatch.IsMantleActive))
+                return;
+            bool viewmodel = NativeFistsPresentationRules.UsesViewmodel(local, LedgeMantlePatch.IsDebugThirdPersonCamActive());
             var request = new InteractionAnimationRequest
             {
                 Player = player,
                 PackId = PackId,
-                InteractionId = useBodyWorld ? ThirdPersonInteractionId : FirstPersonInteractionId,
+                InteractionId = viewmodel
+                    ? NativeFistsPresentationRules.FirstPersonInteractionId
+                    : local
+                        ? NativeFistsPresentationRules.OwnerInteractionId
+                        : NativeFistsPresentationRules.RemoteInteractionId,
             };
             if (!LCInteractionAnimationAPI.TryStartInteraction(request, out InteractionAnimationHandle handle, out string reason))
             {
-                // F-FIST-2: latched so a repeating failure does not flood the log, but escalated to
-                // an error because it means this player has no fists on screen at all.
-                if (!presentationStartFailureLogged)
-                {
-                    presentationStartFailureLogged = true;
-                    if (local)
-                        ReportPresentationUnavailable("FP presentation failed: " + reason);
-                    else
-                        Plugin.Log?.LogError("NativeFists: TP presentation failed: " + reason);
-                }
-                EnsureFallbackPresentation(playerId, directToIdle);
+                presentation.StartRefused = !NativeFistsPresentationRules.IsWaitRefusal(reason);
+                presentation.RefusedViewmodel = viewmodel;
+                // A refused start ends a camera swap's per-frame retries; the throttled restart
+                // takes over.
+                presentation.SwapPending = false;
+                ReportStartRefused(player.actualClientId, local, reason);
                 return;
             }
             presentationStartFailureLogged = false;
-            NativeFistPhase phase = directToIdle
-                ? NativeFistPhase.Idle
-                : existing != null ? existing.Phase : NativeFistPhase.Equipping;
-            var presentation = new PresentationSession
+            presentationStartWaitLogged = false;
+            presentation.StartRefused = false;
+            presentation.Bind(handle, viewmodel);
+            if (lateJoin)
+                presentation.Phase = NativeFistPhase.Idle;
+            if (viewmodel)
             {
-                Handle = handle,
-                Phase = phase,
-                ActiveHand = existing != null ? existing.ActiveHand : NativeFistHand.None,
-                HasPunchSequence = existing != null && existing.HasPunchSequence,
-                LastPunchSequence = existing != null ? existing.LastPunchSequence : 0,
-                PunchStartedAt = existing != null ? existing.PunchStartedAt : 0f,
-                UsesBodyWorld = useBodyWorld,
-            };
-            Presentations[playerId] = presentation;
-            if (switchingPresentation || directToIdle)
-                ReplayPresentationPhase(playerId, presentation, directToIdle);
-            if (local && !useBodyWorld)
-                SynchronizeFirstPersonSleeves(player);
-            UpdatePresentationParameters(player);
-        }
-
-        private static bool ShouldUseBodyWorldPresentation(PlayerControllerB player)
-        {
-            // Every remote player needs the body controller. The owner does too whenever the
-            // Diagnostics camera exposes their body; FirstPersonInteractionId is a camera-bound
-            // viewmodel and would otherwise follow that camera into the external orbit.
-            return player != GameNetworkManager.Instance?.localPlayerController ||
-                   LedgeMantlePatch.IsDebugThirdPersonCamActive();
-        }
-
-        private static void ReplayPresentationPhase(
-            ulong playerId,
-            PresentationSession presentation,
-            bool directToIdle)
-        {
-            if (presentation == null || !presentation.Handle.IsValid)
-                return;
-
-            if (directToIdle || presentation.Phase == NativeFistPhase.Idle)
-            {
-                if (!LCInteractionAnimationAPI.TryFireInteractionTrigger(presentation.Handle, SyncIdleTrigger))
-                    Plugin.Log?.LogWarning("NativeFists: SyncIdle presentation trigger rejected.");
-                return;
-            }
-            if (presentation.Phase == NativeFistPhase.Equipping)
-            {
-                FirePresentationTrigger(playerId, EnterTrigger);
-                return;
-            }
-            if (presentation.Phase == NativeFistPhase.Punching)
-            {
-                string trigger = presentation.ActiveHand == NativeFistHand.Right
-                    ? PunchRightTrigger
-                    : PunchLeftTrigger;
-                if (FirePresentationTrigger(playerId, trigger))
+                // The model is a copy of the game's arms and its prefab carries the game's NetworkObject on
+                // LocalItemHolder. Netcode's join sync collects every active NetworkObject under a spawned
+                // root, spawned or not, and throws on one that never spawned. The strip keeps the model
+                // free of one.
+                int removed = StripFirstPersonModelNetworking(player);
+                if (removed > 0)
                 {
-                    // Interactions has no public state-time continuation API. On the following
-                    // frame, the narrow bridge seeks only this new handle's owned presenter to
-                    // the elapsed accepted-punch progress; it never alters combat or networking.
-                    presentation.HasPendingPunchResume = true;
-                    presentation.PunchResumeAfterFrame = Time.frameCount + 1;
+                    Plugin.Log?.LogDebug(
+                        $"NativeFists: removed {removed} network component(s) from the first-person model player={player.actualClientId}.");
+                }
+                UpdateNearWall(player, presentation);
+                SynchronizeFirstPersonSleeves(player);
+                return;
+            }
+            int guard = NativeFistsPresentationRules.GuardAfterStart(presentation.Phase, lateJoin);
+            if (!SetFistParameters(presentation, guard, NativeFistsPresentationRules.PunchNone))
+            {
+                Plugin.Log?.LogWarning(
+                    $"NativeFists: presentation parameters rejected after start player={player.actualClientId} guard={guard}.");
+            }
+        }
+
+        private static void ReportStartRefused(ulong playerId, bool local, string reason)
+        {
+            if (NativeFistsPresentationRules.IsWaitRefusal(reason))
+            {
+                // Something else holds the body or the camera, or the first-person bundle is still
+                // loading; the LateUpdate pass retries without a word to the player. One line keeps
+                // a hold that never ends diagnosable.
+                if (!presentationStartWaitLogged)
+                {
+                    presentationStartWaitLogged = true;
+                    Plugin.Log?.LogInfo($"NativeFists: presentation for player {playerId} waits: {reason}.");
                 }
                 return;
             }
-            if (presentation.Phase == NativeFistPhase.Unequipping)
+            // Latched so a repeating failure does not flood the log, but an error because this
+            // player has no fists on screen at all.
+            if (presentationStartFailureLogged)
+                return;
+            presentationStartFailureLogged = true;
+            if (local)
+                ReportPresentationUnavailable("owner presentation failed: " + reason);
+            else
+                Plugin.Log?.LogError("NativeFists: remote presentation failed: " + reason);
+        }
+
+        private static bool IsLive(PresentationSession presentation)
+        {
+            return presentation.Handle.IsValid && LCInteractionAnimationAPI.IsInteractionActive(presentation.Handle);
+        }
+
+        /// <summary>Sets both body-controller fist parameters; false when the record has no live session or the controller refuses either.</summary>
+        private static bool SetFistParameters(PresentationSession presentation, int guard, int punch)
+        {
+            bool guardSet = LCInteractionAnimationAPI.TrySetInteractionInt(
+                presentation.Handle, NativeFistsPresentationRules.GuardParameter, guard);
+            bool punchSet = LCInteractionAnimationAPI.TrySetInteractionInt(
+                presentation.Handle, NativeFistsPresentationRules.PunchParameter, punch);
+            return guardSet && punchSet;
+        }
+
+        /// <summary>
+        /// Returns the fists to the guard: a body session's guard value; a viewmodel's SyncIdle only
+        /// while it is still in Hidden, since its controller returns from the raise and the punches
+        /// to Idle by itself.
+        /// </summary>
+        private static void SetIdleParameters(PresentationSession presentation)
+        {
+            if (presentation.Viewmodel)
+                LeaveHidden(presentation, NativeFistPhase.Idle);
+            else
+                SetFistParameters(presentation, NativeFistsPresentationRules.GuardIdle, NativeFistsPresentationRules.PunchNone);
+        }
+
+        /// <summary>
+        /// Takes a live viewmodel out of its controller's Hidden state for the phase it presents
+        /// (<see cref="NativeFistsPresentationRules.ViewmodelLeaveHiddenTrigger"/>): Enter or
+        /// SyncIdle, once per session. A body session, or a viewmodel already out of Hidden, gets
+        /// nothing.
+        /// </summary>
+        private static void LeaveHidden(PresentationSession presentation, NativeFistPhase phase)
+        {
+            if (!presentation.Viewmodel || !IsLive(presentation))
+                return;
+            string trigger = NativeFistsPresentationRules.ViewmodelLeaveHiddenTrigger(presentation.LeftHidden, phase);
+            if (trigger == null)
+                return;
+            if (LCInteractionAnimationAPI.TryFireInteractionTrigger(presentation.Handle, trigger))
+                presentation.LeftHidden = true;
+            else
+                Plugin.Log?.LogWarning($"NativeFists: viewmodel trigger rejected trigger={trigger}.");
+        }
+
+        /// <summary>
+        /// Drives the live viewmodel's wall bool from the local player's body: the vanilla wall
+        /// pose's <c>UpperBodyEmotes</c> layer weight
+        /// (<see cref="NativeFistsPresentationRules.IsNearWall"/>). Body sessions get nothing. The
+        /// bool is set once right after a start and then only when it changes; a set the controller
+        /// refuses is not tried again before the next change. The layer index is cached on the
+        /// record with the animator and controller it was read from and read again when either is a
+        /// different object.
+        /// </summary>
+        private static void UpdateNearWall(PlayerControllerB player, PresentationSession presentation)
+        {
+            if (!presentation.Viewmodel ||
+                presentation.Phase == NativeFistPhase.Inactive ||
+                presentation.Phase == NativeFistPhase.Unequipping ||
+                !IsLive(presentation))
             {
-                LCInteractionAnimationAPI.TryBeginInteractionExit(presentation.Handle, out _);
+                return;
             }
+
+            float upperBodyWeight = 0f;
+            Animator bodyAnimator = player.playerBodyAnimator;
+            if (bodyAnimator != null)
+            {
+                RuntimeAnimatorController controller = bodyAnimator.runtimeAnimatorController;
+                if (!ReferenceEquals(bodyAnimator, presentation.WallAnimator) ||
+                    !ReferenceEquals(controller, presentation.WallController))
+                {
+                    presentation.WallAnimator = bodyAnimator;
+                    presentation.WallController = controller;
+                    presentation.UpperBodyEmotesLayer = controller != null ? bodyAnimator.GetLayerIndex(UpperBodyLayer) : -1;
+                }
+                if (presentation.UpperBodyEmotesLayer >= 0)
+                    upperBodyWeight = bodyAnimator.GetLayerWeight(presentation.UpperBodyEmotesLayer);
+            }
+            bool nearWall = NativeFistsPresentationRules.IsNearWall(
+                presentation.HasNearWall && presentation.NearWall,
+                upperBodyWeight);
+            if (presentation.HasNearWall && presentation.NearWall == nearWall)
+                return;
+            presentation.HasNearWall = true;
+            presentation.NearWall = nearWall;
+            LCInteractionAnimationAPI.TrySetInteractionBool(
+                presentation.Handle, NativeFistsPresentationRules.NearWallBool, nearWall);
         }
 
         /// <summary>
@@ -1290,7 +1543,7 @@ namespace Y4NGZUpgrades.Patches
             for (int i = 0; i < cameraRenderers.Length; i++)
             {
                 Renderer renderer = cameraRenderers[i];
-                if (renderer == null || !IsFirstPersonFistRenderer(renderer.transform, cameraRoot))
+                if (renderer == null || !IsInFirstPersonViewmodel(renderer.transform, cameraRoot))
                     continue;
 
                 Material[] destination = renderer.sharedMaterials;
@@ -1303,7 +1556,26 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static bool IsFirstPersonFistRenderer(Transform transform, Transform cameraRoot)
+        /// <summary>
+        /// Strips the network components from the first-person model the library builds as a direct
+        /// child of the player's camera, and returns how many it removed.
+        /// </summary>
+        private static int StripFirstPersonModelNetworking(PlayerControllerB player)
+        {
+            Transform cameraRoot = player.gameplayCamera != null ? player.gameplayCamera.transform : null;
+            if (cameraRoot == null)
+                return 0;
+            int removed = 0;
+            for (int i = 0; i < cameraRoot.childCount; i++)
+            {
+                Transform child = cameraRoot.GetChild(i);
+                if (IsInFirstPersonViewmodel(child, cameraRoot))
+                    removed += VanillaCloneStaging.StripNetworking(child.gameObject);
+            }
+            return removed;
+        }
+
+        private static bool IsInFirstPersonViewmodel(Transform transform, Transform cameraRoot)
         {
             for (Transform current = transform; current != null && current != cameraRoot; current = current.parent)
             {
@@ -1313,130 +1585,41 @@ namespace Y4NGZUpgrades.Patches
             return false;
         }
 
-        /// <summary>
-        /// F-FIST-2: a handle-less bookkeeping record kept when the visual layer is unavailable. It
-        /// preserves phase tracking and punch-sequence de-duplication, so the fallback punch (swing
-        /// audio + local cooldown) is not presented twice by owner prediction and then again by the
-        /// authoritative event.
-        /// </summary>
-        private static void EnsureFallbackPresentation(ulong playerId, bool directToIdle)
-        {
-            if (Presentations.ContainsKey(playerId))
-                return;
-            Presentations[playerId] = new PresentationSession
-            {
-                Phase = directToIdle ? NativeFistPhase.Idle : NativeFistPhase.Equipping,
-                UsesBodyWorld = ShouldUseBodyWorldPresentation(ResolvePlayer(playerId)),
-            };
-        }
-
-        private static void UpdatePresentationParameters(PlayerControllerB player)
-        {
-            if (player == null ||
-                !Presentations.TryGetValue(player.actualClientId, out PresentationSession presentation))
-            {
-                return;
-            }
-
-            bool active = presentation.Handle.IsValid &&
-                          LCInteractionAnimationAPI.IsInteractionActive(presentation.Handle);
-            if (!active)
-                return;
-            if (presentation.Phase == NativeFistPhase.Inactive ||
-                presentation.Phase == NativeFistPhase.Unequipping)
-                return;
-
-            ResumePendingPunchPresentation(presentation);
-
-            float upperBodyWeight = 0f;
-            Animator bodyAnimator = player.playerBodyAnimator;
-            if (bodyAnimator != null)
-            {
-                int layer = bodyAnimator.GetLayerIndex(UpperBodyLayer);
-                if (layer >= 0)
-                    upperBodyWeight = bodyAnimator.GetLayerWeight(layer);
-            }
-            bool nearWall = presentation.HasNearWall && presentation.NearWall
-                ? upperBodyWeight > NearWallExitWeight
-                : upperBodyWeight >= NearWallEnterWeight;
-            if (!presentation.HasNearWall || presentation.NearWall != nearWall)
-            {
-                if (LCInteractionAnimationAPI.TrySetInteractionBool(
-                        presentation.Handle, NearWallBool, nearWall))
-                {
-                    presentation.HasNearWall = true;
-                    presentation.NearWall = nearWall;
-                }
-            }
-        }
-
-        private static void ResumePendingPunchPresentation(PresentationSession presentation)
-        {
-            if (presentation == null || !presentation.HasPendingPunchResume ||
-                Time.frameCount < presentation.PunchResumeAfterFrame)
-            {
-                return;
-            }
-
-            float normalizedProgress = NativeFistsPunchProgressMath.Evaluate(
-                Time.realtimeSinceStartup - presentation.PunchStartedAt,
-                (float)NativeFistSessionModel.PunchCadenceSeconds);
-            if (normalizedProgress >= 1f ||
-                NativeFistsInteractionResumeBridge.TryResumePunchAt(
-                    presentation.Handle,
-                    normalizedProgress,
-                    presentation.ActiveHand == NativeFistHand.Right
-                        ? PunchRightTrigger
-                        : PunchLeftTrigger))
-            {
-                presentation.HasPendingPunchResume = false;
-            }
-        }
-
-        private static bool FirePresentationTrigger(ulong playerId, string trigger)
-        {
-            if (Presentations.TryGetValue(playerId, out PresentationSession presentation) && presentation.Handle.IsValid && LCInteractionAnimationAPI.IsInteractionActive(presentation.Handle))
-                return LCInteractionAnimationAPI.TryFireInteractionTrigger(presentation.Handle, trigger);
-            return false;
-        }
-
         private static void PresentPunch(ulong playerId, uint sequence, NativeFistHand hand)
         {
             PlayerControllerB player = ResolvePlayer(playerId);
             if (player == null)
                 return;
-            EnsurePresentation(player, false);
-            // F-FIST-2: a missing presentation used to return here, before the swing audio and
-            // before localPhase/localNextPunchAllowedAt were set, so the punch was silent, invisible
-            // AND left the local state machine stuck. The presentation is now optional: without it
-            // the punch still reads and still behaves as a combat action.
-            if (!Presentations.TryGetValue(playerId, out PresentationSession presentation))
-                return;
+            PresentationSession presentation = EnsurePresentation(player, false);
+            // A viewmodel still in Hidden leaves it first: only Equip, Idle and the wall pose
+            // consume a punch trigger.
+            LeaveHidden(presentation, NativeFistsPresentationRules.PunchLeaveHiddenPhase(presentation.Phase));
             if (presentation.HasPunchSequence && presentation.LastPunchSequence == sequence)
                 return;
             presentation.HasPunchSequence = true;
             presentation.LastPunchSequence = sequence;
             presentation.Phase = NativeFistPhase.Punching;
-            presentation.ActiveHand = hand;
-            presentation.PunchStartedAt = Time.realtimeSinceStartup;
-            presentation.HasPendingPunchResume = false;
-            bool hasLiveHandle = presentation.Handle.IsValid &&
-                                 LCInteractionAnimationAPI.IsInteractionActive(presentation.Handle);
-            string trigger = hand == NativeFistHand.Right ? PunchRightTrigger : PunchLeftTrigger;
-            bool animationStarted = hasLiveHandle && FirePresentationTrigger(playerId, trigger);
+            bool hasLiveHandle = IsLive(presentation);
+            bool animationStarted = hasLiveHandle && (presentation.Viewmodel
+                ? presentation.LeftHidden && LCInteractionAnimationAPI.TryFireInteractionTrigger(
+                    presentation.Handle,
+                    hand == NativeFistHand.Right
+                        ? NativeFistsPresentationRules.PunchRightTrigger
+                        : NativeFistsPresentationRules.PunchLeftTrigger)
+                : LCInteractionAnimationAPI.TrySetInteractionInt(
+                    presentation.Handle, NativeFistsPresentationRules.PunchParameter, (int)hand));
             if (animationStarted || !hasLiveHandle)
             {
-                // Orphan swing audio is only suppressed for the one case it was introduced for: a
-                // live presentation that refused the trigger (a replayed/latched trigger would have
-                // produced sound with a one-frame stutter). With no presentation at all there is no
-                // orphan to avoid - silence is strictly worse.
+                // Swing audio is suppressed only for a live session that refused the punch, so no
+                // swing plays without a punch on screen. With no session at all the punch still
+                // reads as a combat action; silence is strictly worse.
                 PlayVanillaSwing(player);
             }
             else
             {
                 Plugin.Log?.LogWarning(
-                    $"NativeFists: punch presentation trigger rejected player={playerId} " +
-                    $"sequence={sequence} trigger='{trigger}'; suppressing orphan swing audio.");
+                    $"NativeFists: punch presentation rejected player={playerId} " +
+                    $"sequence={sequence} hand={hand}; suppressing orphan swing audio.");
             }
             if (player == GameNetworkManager.Instance?.localPlayerController)
             {
@@ -1452,28 +1635,46 @@ namespace Y4NGZUpgrades.Patches
         {
             if (!Presentations.TryGetValue(playerId, out PresentationSession presentation))
                 return;
+            presentation.SwapPending = false;
             if (!immediate && presentation.Phase == NativeFistPhase.Unequipping)
                 return;
-            if (presentation.Handle.IsValid && LCInteractionAnimationAPI.IsInteractionActive(presentation.Handle))
+            if (IsLive(presentation))
             {
                 if (immediate)
-                {
                     LCInteractionAnimationAPI.TryStopInteraction(presentation.Handle, InteractionAnimationStopReason.Interrupted);
-                }
-                else if (!LCInteractionAnimationAPI.TryBeginInteractionExit(presentation.Handle, out string reason))
-                {
-                    Plugin.Log?.LogWarning("NativeFists: graceful Unequip presentation rejected: " + reason);
-                    LCInteractionAnimationAPI.TryStopInteraction(
-                        presentation.Handle,
-                        InteractionAnimationStopReason.Requested);
-                }
+                else
+                    BeginExitOnce(presentation);
             }
             if (immediate)
             {
                 Presentations.Remove(playerId);
+                presentationStartWaitLogged = false;
             }
             else
                 presentation.Phase = NativeFistPhase.Unequipping;
+        }
+
+        /// <summary>
+        /// Puts a live session's fists away once. A body session gets the put-away guard value (its
+        /// manifests have no exit trigger); the library's graceful exit then fires the viewmodel
+        /// manifest's Exit trigger and stops the session after the manifest's exitSeconds. A second
+        /// exit on one session would restart that timer at zero (an exited presenter answers with
+        /// zero seconds) and cut the put-away short, so a late event that set the phase back never
+        /// begins it again.
+        /// </summary>
+        private static void BeginExitOnce(PresentationSession presentation)
+        {
+            if (presentation.ExitBegun)
+                return;
+            if (!presentation.Viewmodel)
+                SetFistParameters(presentation, NativeFistsPresentationRules.GuardPutAway, NativeFistsPresentationRules.PunchNone);
+            if (LCInteractionAnimationAPI.TryBeginInteractionExit(presentation.Handle, out string reason))
+            {
+                presentation.ExitBegun = true;
+                return;
+            }
+            Plugin.Log?.LogWarning("NativeFists: graceful Unequip presentation rejected: " + reason);
+            LCInteractionAnimationAPI.TryStopInteraction(presentation.Handle, InteractionAnimationStopReason.Requested);
         }
 
         private static void BeginLocalSprintExit(PlayerControllerB local)
@@ -1481,17 +1682,25 @@ namespace Y4NGZUpgrades.Patches
             if (local == null || localPhase == NativeFistPhase.Inactive)
                 return;
             uint sequence = NextLocalSequence();
+            hasLocalLeaveSequence = true;
+            localLeaveSequence = sequence;
+            localRaiseAllowedAt = Time.realtimeSinceStartup + (float)NativeFistSessionModel.UnequipSeconds;
             StopPresentation(local.actualClientId, false);
             ResetLocalState();
-            if (registeredNetworkManager != null)
+            if (_messagesRegistered)
                 SendSprintExitRequest(sequence);
         }
 
         private static void InterruptLocal(bool sendRequest)
         {
             PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-            if (sendRequest && registeredNetworkManager != null)
-                SendStateRequest(NextLocalSequence(), false);
+            if (sendRequest && _messagesRegistered)
+            {
+                uint sequence = NextLocalSequence();
+                hasLocalLeaveSequence = true;
+                localLeaveSequence = sequence;
+                SendStateRequest(sequence, false);
+            }
             if (local != null)
                 StopPresentation(local.actualClientId, true);
             ResetLocalState();
@@ -1531,16 +1740,21 @@ namespace Y4NGZUpgrades.Patches
             ServerSessions.Clear();
             FractionalEnemyDamage.Clear();
             nextLocalSequence = 1;
+            hasLocalLeaveSequence = false;
+            localLeaveSequence = 0;
+            localRaiseAllowedAt = 0f;
             ResetLocalState();
             vanillaSwingClip = null;
-            vanillaHitClips = null;
             vanillaAudioResolved = false;
             vanillaAudioFailureLogged = false;
+            FistAudio.ClearClips();
             lastRejectionReason = null;
             nextRejectionLogAt = 0f;
+            presentationStartWaitLogged = false;
             if (unregisterNetwork)
             {
-                UnregisterNetworkHandlers();
+                _messagesRegistered = false;
+                DetachConnectionCallbacks();
                 packRegistered = false;
                 missingManifestLogged = false;
                 presentationStartFailureLogged = false;
@@ -1749,66 +1963,58 @@ namespace Y4NGZUpgrades.Patches
             return HUDManager.Instance;
         }
 
-        private static byte ChooseVanillaHitClip()
-        {
-            ResolveVanillaShovelAudio();
-            return vanillaHitClips == null || vanillaHitClips.Length == 0 ? byte.MaxValue : (byte)UnityEngine.Random.Range(0, Mathf.Min(vanillaHitClips.Length, byte.MaxValue));
-        }
-
         private static void PlayVanillaSwing(PlayerControllerB player)
         {
-            ResolveVanillaShovelAudio();
+            ResolveVanillaSwingClip();
             if (player?.movementAudio != null && vanillaSwingClip != null)
                 player.movementAudio.PlayOneShot(vanillaSwingClip);
         }
 
-        private static void PlayImpactPresentation(PlayerControllerB attacker, NativeFistHitKind kind, int surfaceIndex, byte audioSelection, Vector3 point)
+        private static void PlayImpactPresentation(PlayerControllerB attacker, NativeFistHitKind kind, int surfaceIndex, byte clipVariant, Vector3 point)
         {
             if (kind == NativeFistHitKind.Miss)
                 return;
-            ResolveVanillaShovelAudio();
+            AudioClip clip = FistAudio.Get(NativeFistImpactAudioRules.ClipName(kind, clipVariant));
             AudioSource source = attacker?.movementAudio;
-            if (source != null && vanillaHitClips != null && audioSelection < vanillaHitClips.Length && vanillaHitClips[audioSelection] != null)
-                source.PlayOneShot(vanillaHitClips[audioSelection]);
-            if (kind == NativeFistHitKind.Surface && source != null)
+            if (source != null)
             {
-                AudioClip surfaceClip = FistSurfaceClassifier.HitSurfaceClip(surfaceIndex);
-                if (surfaceClip != null)
-                    source.PlayOneShot(surfaceClip);
+                if (clip != null)
+                    source.PlayOneShot(clip);
+                if (kind == NativeFistHitKind.Surface)
+                {
+                    AudioClip surfaceClip = FistSurfaceClassifier.HitSurfaceClip(surfaceIndex);
+                    if (surfaceClip != null)
+                        source.PlayOneShot(surfaceClip);
+                }
             }
-            PulseLocalHitConfirmation(attacker, kind, audioSelection);
+            PulseLocalHitConfirmation(attacker, kind, clip);
         }
 
         /// <summary>
-        /// F-FIST-13: fists resolve on the server through HitEnemy/HitEnemyClientRpc, so they never
-        /// reach EnemyAI.HitEnemyOnLocalClient and never fire the reticle hit marker every other
-        /// damage source in the mod gets. Punching therefore read as weaker confirmation than any
-        /// weapon. Pulse the vanilla hit clip through the HUD's own UIAudio for the attacker only:
-        /// it is a non-positional, unmistakably local "that connected" cue, and it needs no shipped
-        /// asset and no BetterArmory dependency.
+        /// Fists resolve on the server through HitEnemy/HitEnemyClientRpc, so they never reach
+        /// EnemyAI.HitEnemyOnLocalClient and never fire the reticle hit marker every other damage
+        /// source in the mod gets. On an enemy hit the attacker alone hears the fist clip again
+        /// through the HUD's own UIAudio at half volume: a non-positional, unmistakably local
+        /// "that connected" cue.
         /// </summary>
-        private static void PulseLocalHitConfirmation(PlayerControllerB attacker, NativeFistHitKind kind, byte audioSelection)
+        private static void PulseLocalHitConfirmation(PlayerControllerB attacker, NativeFistHitKind kind, AudioClip clip)
         {
-            if (kind != NativeFistHitKind.Enemy && kind != NativeFistHitKind.ClingingEnemy)
+            if (clip == null || (kind != NativeFistHitKind.Enemy && kind != NativeFistHitKind.ClingingEnemy))
                 return;
             if (attacker == null || attacker != GameNetworkManager.Instance?.localPlayerController)
                 return;
             AudioSource uiAudio = HUDManager.Instance?.UIAudio;
-            if (uiAudio == null || vanillaHitClips == null || audioSelection >= vanillaHitClips.Length)
-                return;
-            AudioClip clip = vanillaHitClips[audioSelection];
-            if (clip != null)
+            if (uiAudio != null)
                 uiAudio.PlayOneShot(clip, 0.5f);
         }
 
-        private static void ResolveVanillaShovelAudio()
+        private static void ResolveVanillaSwingClip()
         {
             if (vanillaAudioResolved)
                 return;
-            // F-FIST-15: only latch on success. The flag used to be set before the lookup, so a null
-            // item list or an item-list-replacing modpack with no Shovel prefab left both clips null
-            // for the rest of the lifecycle window - a totally silent punch, with no retry and no
-            // log, indistinguishable from a presentation failure.
+            // Latches only once a Shovel prefab is found: with no item list yet, or a modpack's
+            // item list without a Shovel, the swing stays silent, the failure is logged once, and
+            // the next punch looks again.
             AllItemsList itemList = StartOfRound.Instance?.allItemsList;
             if (itemList?.itemsList != null)
             {
@@ -1819,7 +2025,6 @@ namespace Y4NGZUpgrades.Patches
                     if (shovel == null)
                         continue;
                     vanillaSwingClip = shovel.swing;
-                    vanillaHitClips = shovel.hitSFX;
                     vanillaAudioResolved = true;
                     return;
                 }
@@ -1828,7 +2033,7 @@ namespace Y4NGZUpgrades.Patches
                 return;
             vanillaAudioFailureLogged = true;
             Plugin.Log?.LogWarning(
-                "NativeFists: no vanilla Shovel prefab in allItemsList; swing/hit audio is unavailable. " +
+                "NativeFists: no vanilla Shovel prefab in allItemsList; swing audio is unavailable. " +
                 "Retrying on the next punch.");
         }
     }

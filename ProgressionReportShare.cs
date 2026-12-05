@@ -7,7 +7,8 @@ namespace Y4NGZUpgrades
     /// <summary>
     /// #458: one player's performance-report XP presentation, shared so every crew member's row
     /// shows that player's own top lines. Presentation only: the receiver records it into Company's
-    /// report seams for the sender's slot and pays nothing.
+    /// report seams for the sender's slot, or, without Company, into the standalone composer's
+    /// per-slot store (#671), and pays nothing.
     ///
     /// It carries exactly what the sender handed its own report: the ledger snapshot (source keys,
     /// labels, amounts, round total) and the line-key amounts given to
@@ -75,7 +76,6 @@ namespace Y4NGZUpgrades
             int slot,
             int total,
             IReadOnlyList<ProgressionReportSource> sources,
-            int roundSequence,
             IReadOnlyList<KeyValuePair<string, int>> lines)
         {
             var sourceKeys = new List<string>();
@@ -89,7 +89,7 @@ namespace Y4NGZUpgrades
                     if (source == null || source.Amount <= 0)
                         continue;
                     sourceKeys.Add(source.Key);
-                    sourceLabels.Add(TruncateLabel(ProgressionReportNotePlan.DescribeSource(source, roundSequence)));
+                    sourceLabels.Add(TruncateLabel(ProgressionReportNotePlan.DescribeSource(source)));
                     sourceAmounts.Add(source.Amount);
                 }
             }

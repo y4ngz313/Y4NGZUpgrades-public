@@ -27,10 +27,30 @@ namespace Y4NGZUpgrades
         private const float MAX_AIRBORNE_TIME = 6f;
         private const float VISUAL_SIZE = 0.24f;
         private const float PICKUP_RADIUS = 0.45f;
+        // The light sits 2 cm off the surface (the root is 0.025 m off it), so the surface around the
+        // lamp is lit at a grazing angle and stays dim while the room in front gets the full light.
+        private const float LIGHT_LOCAL_Z = -0.005f;
+        // A larger source softens the specular glare on the glossy metal around the lamp.
+        private const float LIGHT_SHAPE_RADIUS = 0.5f;
         private const string LAND_SOUND_FILE = "soundreality-switch-150130.mp3";
 
         private static AudioClip _landClip;
         private static bool _landClipLoadStarted;
+
+        // #701 S13: authored lamp prefab in y4ngz-worklights.lethalbundle, loaded beside the DLL
+        // like the courier drone's bundle. The primitives in AttachVisual stay as the fallback.
+        private const string LAMP_BUNDLE_FILE = "y4ngz-worklights.lethalbundle";
+        private const string LAMP_PREFAB_NAME = "Y4NGZ_WorklightLamp";
+        private const string LAMP_LENS_LIT_MATERIAL = "Y4NGZ_Worklight_LensLit";
+        private const int LAMP_LENS_SUBMESH = 1;
+        private static AssetBundle _lampBundle;
+        private static GameObject _lampPrefab;
+        private static Material _lampLensLit;
+        private static bool _lampLoadAttempted;
+        // The lit lens's emissive, read once; the fade-in scales it through one shared property block.
+        private static readonly int EmissiveColorId = Shader.PropertyToID("_EmissiveColor");
+        private static Color _lampLensLitEmissive;
+        private static MaterialPropertyBlock _lensFadeBlock;
 
         // F-FOREMAN-B-8: one shared material per part instead of three new Materials (and three
         // Shader.Find calls) per beacon, none of which were ever destroyed.
@@ -49,12 +69,17 @@ namespace Y4NGZUpgrades
 
         private Rigidbody _body;
         private SphereCollider _collider;
+        private MeshRenderer _lampRenderer;
         private Light _light;
+        private HDAdditionalLightData _hdLight;
         private InteractTrigger _pickupTrigger;
         private float _spawnTime;
         private float _destroyAt;
         private int _tier;
         private bool _stuck;
+        private WorklightFadeIn _fadeIn;
+        private bool _fading;
+        private bool _lensGlows;
         private string _key;
         private ulong _throwerNetObjId;
         private uint _beaconId;
@@ -99,10 +124,11 @@ namespace Y4NGZUpgrades
             body.drag = 0.05f;
             body.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
 
-            AttachVisual(root.transform);
+            MeshRenderer lampRenderer = AttachVisual(root.transform);
 
             WorklightBeaconProjectile beacon = root.AddComponent<WorklightBeaconProjectile>();
             beacon._body = body;
+            beacon._lampRenderer = lampRenderer;
             beacon._tier = Mathf.Clamp(tier, 1, 3);
             beacon._spawnTime = Time.time;
             // F-FOREMAN-B-10: the burn clock starts when the beacon lands (see Stick), not here -
@@ -111,7 +137,7 @@ namespace Y4NGZUpgrades
             beacon._throwerNetObjId = throwerNetObjId;
             beacon._beaconId = beaconId;
             beacon._collider = collider;
-            beacon.CreateLight(active: false);
+            beacon.CreateLight();
             EnsureLandSoundLoading();
 
             // F-FOREMAN-B-5: the release point sits inside the thrower's own capsule in first
@@ -171,19 +197,29 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Returns true only when a live beacon was actually removed, which is what lets the
-        /// thrower's client tell a real teammate pickup from a redundant relay (F-FOREMAN-B-9).
+        /// Takes the beacon out of the live set at once, then destroys it. Returns true only for the
+        /// call that removed a live beacon, so a second removal of the same beacon before Destroy runs
+        /// at the end of the frame (the host's own pickup loopback, a redundant relay) reports false;
+        /// that is what lets the thrower's client tell a real teammate pickup from a repeat (F-FOREMAN-B-9).
         /// </summary>
         public static bool DestroySynced(ulong throwerNetObjId, uint beaconId)
         {
             string key = MakeKey(throwerNetObjId, beaconId);
             PendingSticks.Remove(key);
-            if (!ActiveBeaconsByKey.TryGetValue(key, out WorklightBeaconProjectile beacon) || beacon == null)
+            if (!ActiveBeaconsByKey.Remove(key, out WorklightBeaconProjectile beacon) || beacon == null)
                 return false;
 
+            ActiveBeacons.Remove(beacon);
             Destroy(beacon.gameObject);
             return true;
         }
+
+        /// <summary>True while the beacon is registered under its key; false from the moment a pickup removes it.</summary>
+        internal static bool IsLive(WorklightBeaconProjectile beacon) =>
+            beacon != null
+            && beacon._key != null
+            && ActiveBeaconsByKey.TryGetValue(beacon._key, out WorklightBeaconProjectile registered)
+            && ReferenceEquals(registered, beacon);
 
         // F-FOREMAN-B-20: the host caps how many beacons one thrower may have live at once.
         internal static int CountActiveFor(ulong throwerNetObjId)
@@ -277,6 +313,9 @@ namespace Y4NGZUpgrades
             if (!_stuck && Time.time - _spawnTime >= MAX_AIRBORNE_TIME)
                 StickFromLocalSimulation(transform.position, Vector3.up, null);
 
+            if (_fading)
+                ApplyFadeIn();
+
             // _destroyAt is only armed by Stick (F-FOREMAN-B-10), so an airborne beacon has no
             // expiry yet; the airborne backstop above guarantees one within MAX_AIRBORNE_TIME.
             if (_stuck && Time.time >= _destroyAt)
@@ -366,9 +405,14 @@ namespace Y4NGZUpgrades
                 _destroyAt = Time.time + WorklightBeaconUpgrade.LIFE_SECONDS;
 
             if (_light == null)
-                CreateLight(active: true);
-            else
-                _light.enabled = true;
+                CreateLight();
+            _lensGlows = LightLampLens();
+            // The light and the lens glow ramp in together. Start keeps the first landing's time, so a
+            // snap to the thrower's pose never restarts the ramp, and the level lands before the light
+            // switches on, so the first lit frame is dark.
+            _fadeIn.Start(Time.time);
+            ApplyFadeIn();
+            _light.enabled = true;
 
             if (!wasStuck)
                 PlayLandSound();
@@ -504,37 +548,39 @@ namespace Y4NGZUpgrades
             WorklightBeaconPatch.TryPickupBeacon(this, player);
         }
 
-        private void CreateLight(bool active)
+        private void CreateLight()
         {
             GameObject lightObject = new GameObject("WorklightBeaconLight");
             lightObject.transform.SetParent(transform, false);
-            lightObject.transform.localPosition = new Vector3(0f, 0f, 0.045f);
+            lightObject.transform.localPosition = new Vector3(0f, 0f, LIGHT_LOCAL_Z);
 
             float range = WorklightBeaconUpgrade.GetRange(_tier);
             float intensity = WorklightBeaconUpgrade.GetIntensity(_tier);
 
             _light = lightObject.AddComponent<Light>();
             _light.type = LightType.Point;
-            _light.color = new Color(1f, 0.93f, 0.82f, 1f);
+            // #701 S13: neutral white instead of the old orange cast.
+            _light.color = new Color(1f, 1f, 1f, 1f);
             _light.intensity = intensity;
             _light.range = range;
             // F-FOREMAN-B-7: no shadows. Level 3 can have nine of these live at once and each
             // shadow-casting point light is six cube faces.
             _light.shadows = LightShadows.None;
             _light.bounceIntensity = 0f;
-            _light.enabled = active;
+            _light.enabled = false;
 
             // F-FOREMAN-B-7: HDRP owns the authoring value; going through HDAdditionalLightData
-            // is what makes the catalog's 10/13/17 m radius mean what it says (same pattern as
-            // Lucky8MachineBehaviour.CreatePointLight).
+            // is what makes the catalog's 10/13/17 m radius mean what it says.
             try
             {
                 HDAdditionalLightData hdLight = lightObject.GetComponent<HDAdditionalLightData>()
                     ?? lightObject.AddComponent<HDAdditionalLightData>();
                 if (hdLight != null)
                 {
+                    _hdLight = hdLight;
                     hdLight.SetLightTypeAndShape(HDLightTypeAndShape.Point);
                     hdLight.SetRange(range);
+                    hdLight.shapeRadius = LIGHT_SHAPE_RADIUS;
                     hdLight.SetIntensity(WorklightBeaconUpgrade.GetLumens(_tier), LightUnit.Lumen);
                     hdLight.EnableShadows(false);
                 }
@@ -545,8 +591,13 @@ namespace Y4NGZUpgrades
             }
         }
 
-        private static void AttachVisual(Transform parent)
+        /// <summary>Returns the authored lamp's renderer, or null when the primitive fallback is used.</summary>
+        private static MeshRenderer AttachVisual(Transform parent)
         {
+            MeshRenderer lamp = TryAttachLamp(parent);
+            if (lamp != null)
+                return lamp;
+
             GameObject basePlate = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
             basePlate.name = "WorklightBeaconBase";
             basePlate.transform.SetParent(parent, worldPositionStays: false);
@@ -562,7 +613,7 @@ namespace Y4NGZUpgrades
             lens.transform.localPosition = new Vector3(0f, 0f, 0.055f);
             lens.transform.localScale = new Vector3(0.13f, 0.13f, 0.045f);
             RemoveCollider(lens);
-            ApplyMaterial(lens, MATERIAL_LENS, new Color(1f, 0.9f, 0.72f, 1f), 0f, 0.95f);
+            ApplyMaterial(lens, MATERIAL_LENS, new Color(1f, 1f, 1f, 1f), 0f, 0.95f);
 
             GameObject magnet = GameObject.CreatePrimitive(PrimitiveType.Cube);
             magnet.name = "WorklightBeaconMagnet";
@@ -571,6 +622,110 @@ namespace Y4NGZUpgrades
             magnet.transform.localScale = new Vector3(0.16f, 0.03f, 0.025f);
             RemoveCollider(magnet);
             ApplyMaterial(magnet, MATERIAL_MAGNET, new Color(0.55f, 0.04f, 0.025f, 1f), 0.3f, 0.55f);
+            return null;
+        }
+
+        private static MeshRenderer TryAttachLamp(Transform parent)
+        {
+            GameObject lamp = TryCreateLamp(parent);
+            return lamp != null ? lamp.GetComponent<MeshRenderer>() : null;
+        }
+
+        /// <summary>Instantiates the authored lamp under <paramref name="parent"/>; null when the lamp bundle is unavailable.</summary>
+        internal static GameObject TryCreateLamp(Transform parent)
+        {
+            EnsureLampLoaded();
+            if (_lampPrefab == null)
+                return null;
+
+            // The prefab shares the beacon's frame: +z is the surface normal and the magnet face
+            // sits at z = -0.025, where Stick places the surface.
+            GameObject lamp = Instantiate(_lampPrefab, parent, worldPositionStays: false);
+            lamp.name = "WorklightBeaconLamp";
+            return lamp;
+        }
+
+        private static void EnsureLampLoaded()
+        {
+            if (_lampLoadAttempted)
+                return;
+
+            _lampLoadAttempted = true;
+            foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
+            {
+                if (loaded != null && string.Equals(loaded.name, LAMP_BUNDLE_FILE, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lampBundle = loaded;
+                    break;
+                }
+            }
+
+            if (_lampBundle == null)
+            {
+                string bundlePath = Path.Combine(Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty, LAMP_BUNDLE_FILE);
+                if (!File.Exists(bundlePath))
+                {
+                    Plugin.Log?.LogWarning($"[WorklightBeacon] Lamp bundle not found at {bundlePath}; using the primitive lamp.");
+                    return;
+                }
+
+                _lampBundle = AssetBundle.LoadFromFile(bundlePath);
+                if (_lampBundle == null)
+                {
+                    Plugin.Log?.LogWarning($"[WorklightBeacon] Failed to load lamp bundle at {bundlePath}; using the primitive lamp.");
+                    return;
+                }
+            }
+
+            _lampPrefab = _lampBundle.LoadAsset<GameObject>(LAMP_PREFAB_NAME);
+            _lampLensLit = _lampBundle.LoadAsset<Material>(LAMP_LENS_LIT_MATERIAL);
+            if (_lampLensLit != null)
+                _lampLensLitEmissive = _lampLensLit.GetColor(EmissiveColorId);
+            if (_lampPrefab == null)
+                Plugin.Log?.LogWarning($"[WorklightBeacon] '{LAMP_PREFAB_NAME}' missing from {LAMP_BUNDLE_FILE}; using the primitive lamp.");
+        }
+
+        // The lens is a plain white dome in flight; it glows once the beacon sticks and lights.
+        // Returns whether the lens slot holds the lit material.
+        private bool LightLampLens()
+        {
+            if (_lampRenderer == null || _lampLensLit == null)
+                return false;
+
+            Material[] materials = _lampRenderer.sharedMaterials;
+            if (materials.Length <= LAMP_LENS_SUBMESH)
+                return false;
+            if (materials[LAMP_LENS_SUBMESH] == _lampLensLit)
+                return true;
+
+            materials[LAMP_LENS_SUBMESH] = _lampLensLit;
+            _lampRenderer.sharedMaterials = materials;
+            return true;
+        }
+
+        // The light (its fog scatter included) and the lens emissive follow the fade-in level. At the
+        // end both dimmers rest at 1 and the lens override is cleared, so the shared lit material shows
+        // unmodified and the renderer batches again. The primitive lamp ramps the light only.
+        private void ApplyFadeIn()
+        {
+            float now = Time.time;
+            float level = _fadeIn.Level(now);
+            _fading = !_fadeIn.IsFinished(now);
+            if (_hdLight != null)
+                _hdLight.SetLightDimmer(level, level);
+            if (!_lensGlows)
+                return;
+
+            if (_fading)
+            {
+                _lensFadeBlock ??= new MaterialPropertyBlock();
+                _lensFadeBlock.SetColor(EmissiveColorId, _lampLensLitEmissive * level);
+                _lampRenderer.SetPropertyBlock(_lensFadeBlock, LAMP_LENS_SUBMESH);
+            }
+            else
+            {
+                _lampRenderer.SetPropertyBlock(null, LAMP_LENS_SUBMESH);
+            }
         }
 
         private static void RemoveCollider(GameObject go)
@@ -626,8 +781,13 @@ namespace Y4NGZUpgrades
             if (_pickupTrigger != null && _pickupTrigger.onInteract != null)
                 _pickupTrigger.onInteract.RemoveListener(OnPickupInteract);
             ActiveBeacons.Remove(this);
-            if (!string.IsNullOrWhiteSpace(_key))
+            // A pickup may already have removed this key, and a later beacon may hold it by now.
+            if (!string.IsNullOrWhiteSpace(_key)
+                && ActiveBeaconsByKey.TryGetValue(_key, out WorklightBeaconProjectile registered)
+                && ReferenceEquals(registered, this))
+            {
                 ActiveBeaconsByKey.Remove(_key);
+            }
         }
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+using DroneFireLookRules = Y4NGZUpgrades.Patches.CourierDronePatch.DroneFireLookRules;
 
 namespace Y4NGZUpgrades.Effects
 {
@@ -39,7 +40,6 @@ namespace Y4NGZUpgrades.Effects
             "_Cutoff",
             "_AlphaCutoff",
         };
-        private static bool _loggedMissingDissolveMaterial;
 
         private GameObject _rootObject;
         private Animator _animator;
@@ -49,10 +49,7 @@ namespace Y4NGZUpgrades.Effects
         private Renderer[] _flashlightRenderers;
         private Rigidbody[] _brokenPieceBodies;
         private Renderer[] _liveBodyRenderers;
-        private Transform _joltTarget;
         private Coroutine _dissolveRoutine;
-        private Coroutine _joltRoutine;
-        private Vector3 _joltBaseLocalPosition;
         private bool _initialized;
         private bool _flashlightConeToned;
         // F-DRONE-8: the real materials are captured ONCE and kept here for the object's lifetime,
@@ -60,9 +57,45 @@ namespace Y4NGZUpgrades.Effects
         // be put back and destroyed.
         private Material[][] _originalMaterials;
         private Material[][] _activeDissolveMaterials;
+        // #806: the gun kick and the hit jolt ride BodyContainer, the Animator-driven body; LateUpdate writes
+        // both as one offset (the _kick* bookkeeping covers it). _kickStartedAt / _joltStartedAt < 0: inactive.
+        private Transform _kickTarget;
+        private float _kickStartedAt = -1f;
+        private bool _kickApplied;
+        private Vector3 _kickBaseLocalPosition;
+        private Quaternion _kickBaseLocalRotation;
+        private Vector3 _kickWrittenLocalPosition;
+        private Quaternion _kickWrittenLocalRotation;
+        // BodyContainer's localPosition as authored, captured at Initialize (spawn, before the Animator
+        // first evaluates and lifts it ~1.1 m); CarryLiftOffset is how far the body has moved from it.
+        private Vector3 _bodyRestLocalPosition;
+        private float _joltStartedAt = -1f;
+        private float _joltDuration;
+        private float _joltDistance;
+        private Vector3 _joltDirection;
 
         internal bool HasAnimator => _animator != null && _animator.runtimeAnimatorController != null;
         internal Transform CarryAnchor { get; private set; }
+
+        /// <summary>
+        /// World vector from the body's rest pose to where the Animator holds it now (the ~1.1 m flight
+        /// lift), so cargo hung from the root-authored carry anchor rides with the body. Excludes the gun kick
+        /// and hit jolt (GetUnkickedPosition), so cargo does not jitter on each shot. Zero with no body.
+        /// No allocation and no lookup: reads the cached body transform.
+        /// </summary>
+        internal Vector3 CarryLiftOffset
+        {
+            get
+            {
+                Transform body = _kickTarget;
+                if (body == null)
+                    return Vector3.zero;
+
+                Transform parent = body.parent;
+                Vector3 restWorld = parent != null ? parent.TransformPoint(_bodyRestLocalPosition) : _bodyRestLocalPosition;
+                return GetUnkickedPosition(body) - restWorld;
+            }
+        }
 
         internal void Initialize(GameObject rootObject)
         {
@@ -79,7 +112,11 @@ namespace Y4NGZUpgrades.Effects
             _rootObject = rootObject;
             _animator = rootObject.GetComponentInChildren<Animator>(includeInactive: true);
             ConfigureAnimator();
-            _joltTarget = ResolveJoltTarget();
+            _kickTarget = FindLiveBodyContainer(rootObject.transform);
+            _bodyRestLocalPosition = _kickTarget != null ? _kickTarget.localPosition : Vector3.zero;
+            _kickStartedAt = -1f;
+            _kickApplied = false;
+            _joltStartedAt = -1f;
             _flashlightConeToned = false;
 
             _brokenPiecesRoot = FindNamedTransform(rootObject.transform, BrokenDroneName)
@@ -119,36 +156,135 @@ namespace Y4NGZUpgrades.Effects
             SetTrigger(FireAttackTrigger);
         }
 
+        /// <summary>#806: starts (or restarts) the visual recoil of a gun shot; LateUpdate applies it.</summary>
+        internal void PlayGunKick()
+        {
+            EnsureInitialized();
+            if (_kickTarget != null)
+                _kickStartedAt = Time.time;
+        }
+
+        /// <summary>
+        /// #806: where <paramref name="target"/> (BodyContainer or below it) would be without the current
+        /// kick and hit jolt, so host aim and range checks never move with them. Any other transform, or
+        /// nothing applied to the body: its position.
+        /// </summary>
+        internal Vector3 GetUnkickedPosition(Transform target)
+        {
+            if (target == null)
+                return Vector3.zero;
+            if (!_kickApplied || _kickTarget == null || !target.IsChildOf(_kickTarget))
+                return target.position;
+
+            Vector3 localPosition = _kickTarget.localPosition;
+            Quaternion localRotation = _kickTarget.localRotation;
+            bool positionKicked = localPosition == _kickWrittenLocalPosition;
+            bool rotationKicked = localRotation == _kickWrittenLocalRotation;
+            if (!positionKicked && !rotationKicked)
+                return target.position;
+
+            Vector3 bodyLocal = _kickTarget.InverseTransformPoint(target.position);
+            Vector3 basePosition = positionKicked ? _kickBaseLocalPosition : localPosition;
+            Quaternion baseRotation = rotationKicked ? _kickBaseLocalRotation : localRotation;
+            Vector3 parentLocal = basePosition + baseRotation * Vector3.Scale(_kickTarget.localScale, bodyLocal);
+            Transform parent = _kickTarget.parent;
+            return parent != null ? parent.TransformPoint(parentLocal) : parentLocal;
+        }
+
+        /// <summary>
+        /// #806: the one writer of BodyContainer's offset, run after the Animator wrote it for the frame.
+        /// The kick (back and nose up) and the hit jolt (push and tilt) are added on top of that pose; a
+        /// channel (position, rotation) that still holds last frame's written value was not overwritten
+        /// and is put back first, so the offset never accumulates. Once both envelopes are back to 0
+        /// nothing is written.
+        /// </summary>
+        private void LateUpdate()
+        {
+            if (_kickTarget == null || (!_kickApplied && _kickStartedAt < 0f && _joltStartedAt < 0f))
+                return;
+
+            if (_kickApplied)
+            {
+                if (_kickTarget.localPosition == _kickWrittenLocalPosition)
+                    _kickTarget.localPosition = _kickBaseLocalPosition;
+                if (_kickTarget.localRotation == _kickWrittenLocalRotation)
+                    _kickTarget.localRotation = _kickBaseLocalRotation;
+                _kickApplied = false;
+            }
+
+            float now = Time.time;
+            float kickElapsed = now - _kickStartedAt;
+            float kick = _kickStartedAt >= 0f ? DroneFireLookRules.KickEnvelope(kickElapsed) : 0f;
+            if (kick <= 0f && kickElapsed >= DroneFireLookRules.KickTotalSeconds)
+                _kickStartedAt = -1f;
+
+            float joltElapsed = now - _joltStartedAt;
+            float jolt = _joltStartedAt >= 0f ? DroneFireLookRules.HitJoltEnvelope(joltElapsed, _joltDuration) : 0f;
+            if (jolt <= 0f && joltElapsed >= _joltDuration)
+                _joltStartedAt = -1f;
+
+            if (kick <= 0f && jolt <= 0f)
+                return;
+
+            Transform parent = _kickTarget.parent;
+            _kickBaseLocalPosition = _kickTarget.localPosition;
+            _kickBaseLocalRotation = _kickTarget.localRotation;
+            Vector3 localPosition = _kickBaseLocalPosition;
+            Quaternion localRotation = _kickBaseLocalRotation;
+            if (jolt > 0f)
+            {
+                // Pushed along _joltDirection, away from the hit; a positive angle about Cross(up, direction)
+                // turns the top toward direction. Parent space, so the tilt axis stays world-horizontal.
+                Vector3 worldPush = _joltDirection * (_joltDistance * jolt);
+                Vector3 worldAxis = Vector3.Cross(Vector3.up, _joltDirection);
+                localPosition += parent != null ? parent.InverseTransformVector(worldPush) : worldPush;
+                Vector3 localAxis = parent != null ? parent.InverseTransformDirection(worldAxis) : worldAxis;
+                localRotation = Quaternion.AngleAxis(DroneFireLookRules.HitJoltTiltDegrees * jolt, localAxis) * localRotation;
+            }
+
+            if (kick > 0f)
+            {
+                Transform root = _rootObject != null ? _rootObject.transform : transform;
+                Vector3 worldBack = -root.forward * (DroneFireLookRules.KickDistanceMeters * kick);
+                Vector3 localBack = parent != null ? parent.InverseTransformVector(worldBack) : worldBack;
+                // A negative angle about local X lifts the +Z nose.
+                Quaternion pitchUp = Quaternion.AngleAxis(-DroneFireLookRules.KickPitchDegrees * kick, Vector3.right);
+                localPosition += localBack;
+                localRotation *= pitchUp;
+            }
+
+            _kickTarget.localPosition = localPosition;
+            _kickTarget.localRotation = localRotation;
+            _kickWrittenLocalPosition = _kickTarget.localPosition;
+            _kickWrittenLocalRotation = _kickTarget.localRotation;
+            _kickApplied = true;
+        }
+
         internal void PlayHurt(bool largeHit)
         {
             EnsureInitialized();
             SetTrigger(largeHit ? GetHurtLargeTrigger : GetHurtSmallTrigger);
         }
 
+        /// <summary>
+        /// #806: shoves the body <paramref name="distance"/> metres along the flat
+        /// <paramref name="awayDirection"/> and tips it HitJoltTiltDegrees the same way, easing back to
+        /// rest at <paramref name="duration"/> (HitJoltEnvelope). A new hit restarts it; LateUpdate applies it.
+        /// </summary>
         internal void PlayHitJolt(Vector3 awayDirection, float distance, float duration)
         {
             EnsureInitialized();
-            if (_joltTarget == null || distance <= 0f || duration <= 0f)
+            if (_kickTarget == null || distance <= 0f || duration <= 0f)
                 return;
 
-            Vector3 direction = awayDirection.sqrMagnitude > 0.001f ? awayDirection.normalized : Vector3.right;
-            Vector3 localDirection = _joltTarget.parent != null
-                ? _joltTarget.parent.InverseTransformDirection(direction)
-                : direction;
-            localDirection.y = 0f;
-            if (localDirection.sqrMagnitude <= 0.001f)
-                localDirection = Vector3.right;
-            localDirection.Normalize();
+            Vector3 direction = new Vector3(awayDirection.x, 0f, awayDirection.z);
+            if (direction.sqrMagnitude <= 0.001f)
+                direction = Vector3.right;
 
-            if (_joltRoutine != null)
-            {
-                StopCoroutine(_joltRoutine);
-                if (_joltTarget != null)
-                    _joltTarget.localPosition = _joltBaseLocalPosition;
-            }
-
-            _joltBaseLocalPosition = _joltTarget.localPosition;
-            _joltRoutine = StartCoroutine(PlayHitJoltRoutine(_joltTarget, _joltBaseLocalPosition, localDirection * distance, duration));
+            _joltDirection = direction.normalized;
+            _joltDistance = distance;
+            _joltDuration = duration;
+            _joltStartedAt = Time.time;
         }
 
         internal void PlayDeath()
@@ -191,26 +327,6 @@ namespace Y4NGZUpgrades.Effects
         {
             EnsureInitialized();
             return StartDissolve(0f, 1f, Mathf.Max(0.01f, duration), restoreOriginalMaterials: false);
-        }
-
-        private IEnumerator PlayHitJoltRoutine(Transform target, Vector3 baseLocalPosition, Vector3 localOffset, float duration)
-        {
-            float elapsed = 0f;
-            while (elapsed < duration)
-            {
-                if (target == null)
-                    yield break;
-
-                float normalized = Mathf.Clamp01(elapsed / duration);
-                float decay = 1f - Mathf.SmoothStep(0f, 1f, normalized);
-                target.localPosition = baseLocalPosition + localOffset * decay;
-                elapsed += Time.deltaTime;
-                yield return null;
-            }
-
-            if (target != null)
-                target.localPosition = baseLocalPosition;
-            _joltRoutine = null;
         }
 
         /// <summary>
@@ -298,8 +414,8 @@ namespace Y4NGZUpgrades.Effects
 
         private void OnDestroy()
         {
-            // The drone object can be destroyed mid-dissolve (dismiss, death, round reset); without
-            // this the runtime dissolve copies are orphaned (F-DRONE-8).
+            // The drone object can be destroyed mid-dissolve (death, a state reset, or a peer tearing down a
+            // drone the host no longer reports out); without this the runtime dissolve copies are orphaned (F-DRONE-8).
             DestroyDissolveMaterials(_activeDissolveMaterials);
             _activeDissolveMaterials = null;
         }
@@ -440,10 +556,8 @@ namespace Y4NGZUpgrades.Effects
 
         private static void LogMissingDissolveMaterialOnce()
         {
-            if (_loggedMissingDissolveMaterial)
+            if (!LogGate.Once("Y4NGZUpgrades.Drone.dissolveMaterialMissing", LogScope.Session))
                 return;
-
-            _loggedMissingDissolveMaterial = true;
             Plugin.Log?.LogInfo("Steampunk drone dissolve material missing from bundle; materialize/dematerialize effects disabled.");
         }
 
@@ -533,16 +647,31 @@ namespace Y4NGZUpgrades.Effects
             _animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
         }
 
-        private Transform ResolveJoltTarget()
+        /// <summary>
+        /// #806: the Animator-driven BodyContainer under <paramref name="root"/> (the visible body, lifted
+        /// ~1.1 m in flight; the gun kick, hit jolt and hitbox ride it), else null. Never the root (its
+        /// position is the drone pivot host combat reads) nor a copy inside the wreck. Searches the whole
+        /// hierarchy: callers cache the result.
+        /// </summary>
+        internal static Transform FindLiveBodyContainer(Transform root)
         {
-            Transform root = _rootObject != null ? _rootObject.transform : transform;
-            Transform target = _animator != null ? _animator.transform : null;
-            if (target == null && root != null && root.childCount > 0)
-                target = root.GetChild(0);
-            if (target == root)
+            if (root == null)
                 return null;
 
-            return target;
+            Transform[] transforms = root.GetComponentsInChildren<Transform>(includeInactive: true);
+            for (int i = 0; i < transforms.Length; i++)
+            {
+                Transform candidate = transforms[i];
+                if (candidate != null
+                    && candidate != root
+                    && string.Equals(candidate.name, DroneFireLookRules.BodyContainerName, StringComparison.OrdinalIgnoreCase)
+                    && !IsBrokenPieceTransform(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
         }
 
         private void SetTrigger(int triggerHash)

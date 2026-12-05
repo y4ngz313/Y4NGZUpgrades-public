@@ -10,94 +10,6 @@ using Y4NGZUpgrades.Patches;
 
 namespace Y4NGZUpgrades
 {
-    [Serializable]
-    internal sealed class EmployeeStatisticsData
-    {
-        public int monstersKilled;
-        public int stepsTaken;
-        public int scrapValueDelivered;
-        public int timesDied;
-        public int bombsDefused;
-        public float payloadDistancePushedMeters;
-        public int surveyBeaconsPlaced;
-        public int itemsIncinerated;
-        public int whistleblowerDamageDealt;
-        public int pestsTrapped;
-        public int containmentWavesSurvived;
-        public int drillsPlaced;
-        public int breakersRestored;
-        public float timeSpentOnCctvSeconds;
-        // Kept separate from the legacy all-source devicesHacked aggregate. Old saves cannot
-        // safely split historical turret/door/tablet work into CCTV, so this begins at zero.
-        public int cctvAlarmsSetOff;
-        public int cctvDevicesHacked;
-        public int devicesHacked;
-        public int quotasCompleted;
-
-        internal EmployeeStatisticsData Clone()
-        {
-            return new EmployeeStatisticsData
-            {
-                monstersKilled = monstersKilled,
-                stepsTaken = stepsTaken,
-                scrapValueDelivered = scrapValueDelivered,
-                timesDied = timesDied,
-                bombsDefused = bombsDefused,
-                payloadDistancePushedMeters = payloadDistancePushedMeters,
-                surveyBeaconsPlaced = surveyBeaconsPlaced,
-                itemsIncinerated = itemsIncinerated,
-                whistleblowerDamageDealt = whistleblowerDamageDealt,
-                pestsTrapped = pestsTrapped,
-                containmentWavesSurvived = containmentWavesSurvived,
-                drillsPlaced = drillsPlaced,
-                breakersRestored = breakersRestored,
-                timeSpentOnCctvSeconds = timeSpentOnCctvSeconds,
-                cctvAlarmsSetOff = cctvAlarmsSetOff,
-                cctvDevicesHacked = cctvDevicesHacked,
-                devicesHacked = devicesHacked,
-                quotasCompleted = quotasCompleted
-            };
-        }
-
-        internal void Add(EmployeeStatisticsData other)
-        {
-            if (other == null)
-                return;
-
-            monstersKilled = AddClamped(monstersKilled, other.monstersKilled);
-            stepsTaken = AddClamped(stepsTaken, other.stepsTaken);
-            scrapValueDelivered = AddClamped(scrapValueDelivered, other.scrapValueDelivered);
-            timesDied = AddClamped(timesDied, other.timesDied);
-            bombsDefused = AddClamped(bombsDefused, other.bombsDefused);
-            payloadDistancePushedMeters = AddClamped(payloadDistancePushedMeters, other.payloadDistancePushedMeters);
-            surveyBeaconsPlaced = AddClamped(surveyBeaconsPlaced, other.surveyBeaconsPlaced);
-            itemsIncinerated = AddClamped(itemsIncinerated, other.itemsIncinerated);
-            whistleblowerDamageDealt = AddClamped(whistleblowerDamageDealt, other.whistleblowerDamageDealt);
-            pestsTrapped = AddClamped(pestsTrapped, other.pestsTrapped);
-            containmentWavesSurvived = AddClamped(containmentWavesSurvived, other.containmentWavesSurvived);
-            drillsPlaced = AddClamped(drillsPlaced, other.drillsPlaced);
-            breakersRestored = AddClamped(breakersRestored, other.breakersRestored);
-            timeSpentOnCctvSeconds = AddClamped(timeSpentOnCctvSeconds, other.timeSpentOnCctvSeconds);
-            cctvAlarmsSetOff = AddClamped(cctvAlarmsSetOff, other.cctvAlarmsSetOff);
-            cctvDevicesHacked = AddClamped(cctvDevicesHacked, other.cctvDevicesHacked);
-            devicesHacked = AddClamped(devicesHacked, other.devicesHacked);
-            quotasCompleted = AddClamped(quotasCompleted, other.quotasCompleted);
-        }
-
-        private static int AddClamped(int left, int right)
-        {
-            long value = (long)Math.Max(0, left) + Math.Max(0, right);
-            return (int)Math.Min(int.MaxValue, value);
-        }
-
-        private static float AddClamped(float left, float right)
-        {
-            if (float.IsNaN(left) || float.IsInfinity(left)) left = 0f;
-            if (float.IsNaN(right) || float.IsInfinity(right)) right = 0f;
-            return Mathf.Clamp(Mathf.Max(0f, left) + Mathf.Max(0f, right), 0f, 1000000000f);
-        }
-    }
-
     /// <summary>
     /// Per-save, local-player lifetime statistics shared by the Employee File and
     /// the performance report. Round counters remain live while a moon is active,
@@ -143,7 +55,12 @@ namespace Y4NGZUpgrades
             }
         }
 
-        internal static EmployeeStatisticsData LastRoundSnapshot => _lastRound?.Clone();
+        /// <summary>
+        /// The live round's own counters, the part <see cref="CurrentSnapshot"/> adds on top of
+        /// the lifetime totals; null outside an active, unfinalized round.
+        /// </summary>
+        internal static EmployeeStatisticsData CurrentRoundSnapshot =>
+            _latch.Active && !_latch.Finalized ? _round.Data.Clone() : null;
 
         internal static void SwitchToCurrentSave()
         {
@@ -192,19 +109,6 @@ namespace Y4NGZUpgrades
             _latch.Abandon();
             _round = new RoundState();
             ResetPositionTracking();
-        }
-
-        internal static void ResetCurrentSave()
-        {
-            if (!SaveKey.TryGetCurrentExistingOrSlot(out string key))
-            {
-                _key = null;
-                _lifetime = new EmployeeStatisticsData();
-                ResetRuntimeState();
-                return;
-            }
-
-            DeleteForKey(key);
         }
 
         internal static bool DeleteForKey(string key)
@@ -272,13 +176,6 @@ namespace Y4NGZUpgrades
         internal static void RecordDeath()
         {
             AddRoundOrLifetime(data => data.timesDied = AddOne(data.timesDied));
-        }
-
-        internal static void RecordBombDefused(string eventId)
-        {
-            if (!TryAddRoundKey("bomb." + (eventId ?? string.Empty)))
-                return;
-            _round.Data.bombsDefused = AddOne(_round.Data.bombsDefused);
         }
 
         /// <summary>
@@ -504,99 +401,6 @@ namespace Y4NGZUpgrades
             return _lastRound.Clone();
         }
 
-        /// <summary>
-        /// Candidate note lines for the Company performance report's Notes column,
-        /// highest priority first. Only covers facts the Company report cannot derive
-        /// itself ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â kills, steps, delivered scrap and deaths already have their own
-        /// note categories over there, so repeating them would just crowd the column.
-        /// </summary>
-        internal static IReadOnlyList<ReportNoteCandidate> BuildReportNoteCandidates()
-        {
-            var candidates = new List<ReportNoteCandidate>();
-            EmployeeStatisticsData stats = _lastRound;
-            if (stats == null)
-                return candidates;
-
-            if (stats.bombsDefused > 0)
-            {
-                candidates.Add(new ReportNoteCandidate(
-                    64,
-                    $"* Defused {FormatCount(stats.bombsDefused, "live bomb")} during the operation."));
-            }
-
-            if (stats.surveyBeaconsPlaced > 0)
-            {
-                candidates.Add(new ReportNoteCandidate(
-                    60,
-                    $"* Planted {FormatCount(stats.surveyBeaconsPlaced, "survey beacon")} across the site."));
-            }
-
-            if (stats.devicesHacked > 0)
-            {
-                candidates.Add(new ReportNoteCandidate(
-                    56,
-                    $"* Hacked {FormatCount(stats.devicesHacked, "secured device")} during the operation."));
-            }
-
-            if (stats.payloadDistancePushedMeters >= 5f)
-            {
-                candidates.Add(new ReportNoteCandidate(
-                    52,
-                    $"* Pushed the payload {stats.payloadDistancePushedMeters:0}m across the site."));
-            }
-
-            if (stats.timeSpentOnCctvSeconds >= 20f)
-            {
-                candidates.Add(new ReportNoteCandidate(
-                    48,
-                    $"* Monitored ship cameras for {FormatDurationCompact(stats.timeSpentOnCctvSeconds)}."));
-            }
-
-            if (stats.quotasCompleted > 0)
-            {
-                candidates.Add(new ReportNoteCandidate(
-                    40,
-                    "* Closed out the profit quota during this operation."));
-            }
-
-            return candidates;
-        }
-
-        internal readonly struct ReportNoteCandidate
-        {
-            internal readonly int Priority;
-            internal readonly string Text;
-
-            internal ReportNoteCandidate(int priority, string text)
-            {
-                Priority = priority;
-                Text = text;
-            }
-        }
-
-        private static readonly string[] SpelledNumbers =
-        {
-            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"
-        };
-
-        // Matches the Company note catalog voice: "two hostile creatures", "540 steps".
-        private static string FormatCount(int count, string singularNoun)
-        {
-            int value = Mathf.Max(0, count);
-            string quantity = value < SpelledNumbers.Length
-                ? SpelledNumbers[value]
-                : value.ToString("N0");
-            return value == 1 ? $"{quantity} {singularNoun}" : $"{quantity} {singularNoun}s";
-        }
-
-        private static string FormatDurationCompact(float seconds)
-        {
-            int total = Mathf.Max(0, Mathf.FloorToInt(seconds));
-            int minutes = total / 60;
-            int remainingSeconds = total % 60;
-            return minutes > 0 ? $"{minutes}m {remainingSeconds}s" : $"{remainingSeconds}s";
-        }
-
         internal static string FormatDuration(float seconds)
         {
             int total = Mathf.Max(0, Mathf.FloorToInt(seconds));
@@ -727,6 +531,11 @@ namespace Y4NGZUpgrades
                 _cctvFocusedProperty = type?.GetProperty(
                     "IsFocused",
                     BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (_cctvFocusedProperty == null)
+                {
+                    ProgressionPatches.WarnOptionalMissing(
+                        "EmployeeStatistics", "MonitorFocus.IsFocused", OptionalPluginCapabilities.LethalCctvGuid, "LethalCCTV", "the time-on-CCTV statistic stays at 0");
+                }
             }
 
             try
@@ -735,8 +544,10 @@ namespace Y4NGZUpgrades
                        && _cctvFocusedProperty.GetValue(null) is bool focused
                        && focused;
             }
-            catch
+            catch (Exception ex)
             {
+                ProgressionPatches.WarnOptionalThrew(
+                    "EmployeeStatistics", "Reading MonitorFocus.IsFocused", ex, OptionalPluginCapabilities.LethalCctvGuid, "LethalCCTV", "the time-on-CCTV statistic stops counting");
                 return false;
             }
         }
@@ -745,7 +556,11 @@ namespace Y4NGZUpgrades
         {
             ResolvePayloadReflection();
             try { return _localPayloadCartProperty?.GetValue(null); }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                WarnPayloadThrew("PayloadCartController.LocalAttachedCart", ex);
+                return null;
+            }
         }
 
         private static bool IsPayloadAttachedToLocal(object cart)
@@ -758,8 +573,9 @@ namespace Y4NGZUpgrades
                        && _payloadAttachedToLocalProperty.GetValue(cart) is bool attached
                        && attached;
             }
-            catch
+            catch (Exception ex)
             {
+                WarnPayloadThrew("PayloadCartController.IsAttachedToLocalPlayer", ex);
                 return false;
             }
         }
@@ -777,6 +593,22 @@ namespace Y4NGZUpgrades
             _payloadAttachedToLocalProperty = type?.GetProperty(
                 "IsAttachedToLocalPlayer",
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (_localPayloadCartProperty == null)
+                WarnPayloadMissing("PayloadCartController.LocalAttachedCart");
+            if (_payloadAttachedToLocalProperty == null)
+                WarnPayloadMissing("PayloadCartController.IsAttachedToLocalPlayer");
+        }
+
+        private static void WarnPayloadMissing(string member)
+        {
+            ProgressionPatches.WarnOptionalMissing(
+                "EmployeeStatistics", member, OptionalPluginCapabilities.ContractedGuid, "Contracted", "the payload distance statistic stays at 0");
+        }
+
+        private static void WarnPayloadThrew(string member, Exception ex)
+        {
+            ProgressionPatches.WarnOptionalThrew(
+                "EmployeeStatistics", "Reading " + member, ex, OptionalPluginCapabilities.ContractedGuid, "Contracted", "the payload distance statistic stops counting");
         }
 
         private static Type ResolveCompanyType(string fullName)
@@ -803,7 +635,7 @@ namespace Y4NGZUpgrades
                 GrabbableObject item = items[i];
                 if (item?.itemProperties == null || !item.itemProperties.isScrap)
                     continue;
-                if (!item.isInShipRoom && !item.isInElevator)
+                if ((!item.isInShipRoom && !item.isInElevator) || TokenCoins.TokenCoin.Is(item))
                     continue;
 
                 ulong key = NetworkKey(item);
@@ -849,8 +681,7 @@ namespace Y4NGZUpgrades
 
         private static int CurrentQuotaCount()
         {
-            try { return TimeOfDay.Instance != null ? Mathf.Max(0, TimeOfDay.Instance.timesFulfilledQuota) : -1; }
-            catch { return -1; }
+            return TimeOfDay.Instance != null ? Mathf.Max(0, TimeOfDay.Instance.timesFulfilledQuota) : -1;
         }
 
         private static bool TryAddRoundKey(string key)

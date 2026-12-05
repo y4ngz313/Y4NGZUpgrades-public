@@ -1,39 +1,53 @@
-using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using UnityEngine;
 
 namespace Y4NGZUpgrades.Effects
 {
+    // Loads the outline halo shaders (see docs/OUTLINE_HALO.md) from the bundle beside the plugin DLL. Core and
+    // Contracted ship the same bundle (same internal name), and a second load of a loaded bundle
+    // returns null, so already-loaded bundles are probed by asset name first.
     internal static class OutlineRuntimeAssets
     {
-        private const string BundleName = "y4ngz-outlineeffect.lethalbundle";
+        private const string BundleName = "y4ngz-outlinehalo.lethalbundle";
+        private const string MaskShaderAssetName = "Y4NGZOutlineHaloMaskShader";
+        private const string HaloShaderAssetName = "Y4NGZOutlineHaloShader";
 
-        private static readonly Dictionary<string, Shader> ShaderCache = new Dictionary<string, Shader>();
+        // A missing shader is looked for again at most this often, because every probe walks
+        // every loaded bundle and outlines are requested many times a second.
+        private const float RetrySeconds = 10f;
+
+        private static Shader _maskShader;
+        private static Shader _haloShader;
         private static AssetBundle _bundle;
-        private static bool _loadAttempted;
+        private static bool _bundleLoadAttempted;
+        private static bool _missingLogged;
+        private static float _nextAttemptAt;
 
-        internal static Shader LoadShader(string shaderName)
+        internal static bool TryGetShaders(out Shader maskShader, out Shader haloShader)
         {
-            if (string.IsNullOrWhiteSpace(shaderName))
-                return null;
+            if ((_maskShader == null || _haloShader == null) && Time.unscaledTime >= _nextAttemptAt)
+            {
+                _nextAttemptAt = Time.unscaledTime + RetrySeconds;
+                if (_maskShader == null)
+                    _maskShader = FindShader(MaskShaderAssetName);
+                if (_haloShader == null)
+                    _haloShader = FindShader(HaloShaderAssetName);
 
-            if (ShaderCache.TryGetValue(shaderName, out Shader cached) && cached != null)
-                return cached;
+                if ((_maskShader == null || _haloShader == null) && !_missingLogged)
+                {
+                    _missingLogged = true;
+                    Plugin.Log?.LogWarning(
+                        $"Outline halo shaders '{MaskShaderAssetName}' and '{HaloShaderAssetName}' could not be loaded; Ping, Sixth Sense and Buddy System outlines are invisible. Missing {BundleName}?");
+                }
+            }
 
-            Shader shader = Resources.Load<Shader>(shaderName);
-            if (shader == null)
-                shader = LoadShaderFromBundles(shaderName);
-
-            if (shader != null)
-                ShaderCache[shaderName] = shader;
-            else
-                Plugin.Log?.LogWarning($"OutlineEffect shader '{shaderName}' could not be loaded. Missing {BundleName}?");
-
-            return shader;
+            maskShader = _maskShader;
+            haloShader = _haloShader;
+            return maskShader != null && haloShader != null;
         }
 
-        private static Shader LoadShaderFromBundles(string shaderName)
+        private static Shader FindShader(string assetName)
         {
             foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
             {
@@ -45,11 +59,11 @@ namespace Y4NGZUpgrades.Effects
                 Shader shader;
                 try
                 {
-                    shader = loaded.LoadAsset<Shader>(shaderName);
+                    shader = loaded.LoadAsset<Shader>(assetName);
                 }
                 catch (System.Exception)
                 {
-                    // Foreign bundle in an unknown state — a probe miss, not an error.
+                    // Foreign bundle in an unknown state: a probe miss, not an error.
                     continue;
                 }
 
@@ -58,15 +72,15 @@ namespace Y4NGZUpgrades.Effects
             }
 
             EnsureBundleLoaded();
-            return _bundle != null ? _bundle.LoadAsset<Shader>(shaderName) : null;
+            return _bundle != null ? _bundle.LoadAsset<Shader>(assetName) : null;
         }
 
         private static void EnsureBundleLoaded()
         {
-            if (_loadAttempted)
+            if (_bundleLoadAttempted)
                 return;
 
-            _loadAttempted = true;
+            _bundleLoadAttempted = true;
             string dllDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
             string bundlePath = Path.Combine(dllDir ?? "", BundleName);
             if (!File.Exists(bundlePath))
@@ -74,7 +88,7 @@ namespace Y4NGZUpgrades.Effects
 
             _bundle = AssetBundle.LoadFromFile(bundlePath);
             if (_bundle == null)
-                Plugin.Log?.LogWarning($"Failed to load outline effect bundle at {bundlePath}");
+                Plugin.Log?.LogWarning($"Failed to load outline halo bundle at {bundlePath}");
         }
     }
 }

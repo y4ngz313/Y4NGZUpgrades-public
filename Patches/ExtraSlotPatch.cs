@@ -114,10 +114,19 @@ namespace Y4NGZUpgrades.Patches
             {
                 ExtraSlotManager.SetScrollCompatibilityResult(
                     false,
-                    "The exact v81 SwitchToSlotServerRpc(int) contract or scroll method was not found.");
+                    "The v81 member " + MissingContractMember() + " was not found or has another shape.");
             }
 
             return valid;
+        }
+
+        private static string MissingContractMember()
+        {
+            return _scrollMethod == null ? "PlayerControllerB.ScrollMouse_performed(CallbackContext)"
+                : _directionRpc == null ? "PlayerControllerB.SwitchItemSlotsServerRpc(bool)"
+                : _exactSlotRpc == null || _exactSlotRpc.ReturnType != typeof(void) || _exactSlotRpc.IsStatic
+                    ? "PlayerControllerB.SwitchToSlotServerRpc(int)"
+                    : "PlayerControllerB.currentItemSlot (int)";
         }
 
         private static void ResolveContract()

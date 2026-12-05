@@ -66,6 +66,7 @@ namespace Y4NGZUpgrades
             }
             catch
             {
+                // A scan that throws finds nothing; the caller names the missing type.
             }
 
             return null;
@@ -82,22 +83,41 @@ namespace Y4NGZUpgrades
             }
         }
 
-        // Round start/end now arrive through RoundLifecycle, which subscribes
+        // Round start and end arrive through RoundLifecycle, which subscribes
         // ProgressionManager.BeginRound, EmployeeStatistics.BeginRound and
-        // ProgressionXpBarUi.ResetForRound. The StartOfRound.StartGame postfix that used to
-        // live here only ever ran on the host (#214).
+        // ProgressionXpBarUi.ResetForRound. A peer that joins after landing never sees
+        // RoundStarted; each ledger opens its own round from a local-player tick instead
+        // (EmployeeStatistics from UpdateRuntime, progression from TickLateJoinRound).
 
-        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
-        internal static class PlayerRuntimeStatisticsPatch
+        internal static void TickLocalPlayer(PlayerControllerB player)
         {
-            [HarmonyPostfix]
-            private static void Postfix(PlayerControllerB __instance)
+            if (IsLocalPlayer(player))
+                EmployeeStatistics.UpdateRuntime(player, Time.deltaTime);
+        }
+
+        internal static void TickLateJoinRound(PlayerControllerB player)
+        {
+            if (IsLocalPlayer(player))
+                ProgressionManager.TryBeginLateJoinRound(player);
+        }
+
+        internal static void TickSaveRetry(PlayerControllerB player)
+        {
+            if (IsLocalPlayer(player))
+                ProgressionManager.TickSaveRetry();
+        }
+
+        private static bool IsLocalPlayer(PlayerControllerB player)
+        {
+            GameNetworkManager game = GameNetworkManager.Instance;
+            PlayerControllerB local = game != null ? game.localPlayerController : null;
+            if (local == null)
             {
-                PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController
-                    ?? StartOfRound.Instance?.localPlayerController;
-                if (__instance == local)
-                    EmployeeStatistics.UpdateRuntime(__instance, Time.deltaTime);
+                StartOfRound round = StartOfRound.Instance;
+                local = round != null ? round.localPlayerController : null;
             }
+
+            return player == local;
         }
 
         [HarmonyPatch(typeof(EntranceTeleport), nameof(EntranceTeleport.TeleportPlayerClientRpc))]
@@ -122,18 +142,26 @@ namespace Y4NGZUpgrades
                     SaveKey.TryGetCurrentExistingOrSlot(out __state);
             }
 
+            /// <summary>
+            /// <paramref name="__runOriginal"/> is false when another mod's prefix skipped the reset:
+            /// the crew keeps its progress and no client is told.
+            /// </summary>
             [HarmonyPostfix]
-            private static void Postfix(string __state)
+            private static void Postfix(GameNetworkManager __instance, string __state, bool __runOriginal)
             {
-                if (!string.IsNullOrWhiteSpace(__state))
-                    SaveDataLifecycle.DeleteSave(__state, "vanilla save-value reset");
+                bool hosting = __instance != null && __instance.isHostingGame;
+                if (!FiredCrewResetPolicy.TryGetHostResetKey(hosting, __runOriginal, __state, out string key))
+                    return;
+
+                SaveDataLifecycle.ResetFiredCrewHostSave(key);
+                CrewRunNetwork.OnHostFiredCrew();
             }
         }
 
         // DISCOVERY bucket only. GrabItem runs only on the grabbing player's own machine, so
         // it can establish "this peer lifted it first", never a crew-wide fact. Delivery
-        // attribution used to be built on this hook and was therefore paid to every player who
-        // ever lifted an object; it now lives on the boundary-crossing hooks below (#215).
+        // attribution is therefore not built on this hook; it lives on the boundary-crossing
+        // hooks below.
         [HarmonyPatch(typeof(GrabbableObject), "GrabItem")]
         internal static class ScrapPickupPatch
         {
@@ -251,6 +279,7 @@ namespace Y4NGZUpgrades
             {
                 ProgressionManager.RecordEnemyHit(__instance, playerWhoHit);
                 EmployeeStatistics.RecordEnemyHit(__instance, playerWhoHit);
+                ProgressionHostCreditNetwork.CreditEnemyHit(__instance, playerWhoHit);
             }
         }
 
@@ -292,10 +321,10 @@ namespace Y4NGZUpgrades
 
         // Presentation priming only. Both of these run from inside the game's
         // `if (currentLevel.planetHasTime)` branch in EndOfGameClientRpc, so on a no-clock
-        // moon they never fire at all -- RoundLifecycle.RoundEnded owns finalization now.
-        // The FinalizeRound calls below are kept because this path carries the authoritative
-        // scrapCollected value and is idempotent: whichever trigger runs first pays out, and
-        // the other returns that same breakdown.
+        // moon they never fire at all; RoundLifecycle.RoundEnded owns finalization.
+        // The FinalizeRound calls below are idempotent and this path carries the authoritative
+        // scrapCollected value: whichever trigger runs first pays out, and the other returns
+        // that same breakdown.
         [HarmonyPatch(typeof(HUDManager), nameof(HUDManager.FillEndGameStats))]
         internal static class FillEndGameStatsPatch
         {
@@ -335,55 +364,90 @@ namespace Y4NGZUpgrades
             }
         }
 
-        // Every reflective cross-plugin patch here guards on the METHOD, not just the type.
-        // Paid for 2026-07-30: a Company-side refactor removed a method this file still named,
-        // TargetMethod() returned null, and the resulting HarmonyException aborted PatchAll --
-        // killing the rest of Plugin.Awake and every system initialized after it (VFX
-        // diagnostics, visual config, weapon registration). A type-only Prepare converts a
-        // sibling plugin's rename into this plugin dead at boot; a method-aware Prepare converts
-        // it into one hook quietly inactive until the rename lands, with HarmonyX's own
-        // "Could not find method" warning keeping it visible.
-        //
-        // Every contract objective and outcome now arrives through this single seam:
-        // Y4NGZCompany publishes attributed, idempotent progression events for all contract
-        // types, mirrored to every peer. That replaced the per-objective method patches this
-        // file used to carry (whistleblower, survey drone, blackout breaker, breach drill),
-        // which were host-only or leaked XP to the whole crew.
-        [HarmonyPatch]
-        internal static class ContractProgressionEventPatch
+        /// <summary>
+        /// Contract objectives and outcomes arrive as Contracted's attributed, idempotent progression
+        /// events, mirrored to every peer and raised on each through its public static
+        /// <c>ContractProgressionEvents.Published</c> event. <see cref="Subscribe"/> hands
+        /// <see cref="Handle"/> to that event once per session.
+        /// </summary>
+        internal static class ContractProgressionEventXp
         {
-            private static bool Prepare()
+            private static readonly ContractProgressionEventLink Link = new ContractProgressionEventLink(
+                Handle,
+                () => OptionalPluginCapabilities.PluginLabel(OptionalPluginCapabilities.ContractedGuid, "Contracted"),
+                message => Plugin.Log?.LogWarning(message),
+                message => Plugin.Log?.LogDebug(message));
+
+            internal static void Subscribe()
             {
-                return AccessTools.Method(
-                    ContractType("ContractProgressionEvents"),
-                    "Publish") != null;
+                Link.Subscribe(OptionalPluginCapabilities.Contracted, () => ContractType("ContractProgressionEvents"));
             }
 
-            private static MethodBase TargetMethod()
+            internal static void Unsubscribe()
             {
-                return AccessTools.Method(
-                    ContractType("ContractProgressionEvents"),
-                    "Publish");
+                Link.Unsubscribe();
             }
 
-            [HarmonyPostfix]
-            private static void Postfix(object __0)
+            private static void Handle(object progressionEvent)
             {
-                if (__0 == null || !TryGetProperty(__0, "SchemaVersion", out int schemaVersion) || schemaVersion != 1)
+                if (progressionEvent == null)
+                {
+                    if (Plugin.ProgressionConfig?.DebugLogging?.Value == true)
+                        Plugin.Log?.LogDebug("[Y4NGZUpgrades.Progression] Contracted published a null progression event; ignored.");
                     return;
-                if (!TryGetProperty(__0, "PlayerClientId", out ulong playerClientId))
-                    return;
-                if (!TryGetProperty(__0, "EventId", out string eventId) || string.IsNullOrWhiteSpace(eventId))
-                    return;
+                }
 
-                string kind = GetPropertyValue(__0, "Kind")?.ToString();
+                bool hasSchema = TryGetProperty(progressionEvent, "SchemaVersion", out int schemaVersion);
+                if (!hasSchema || schemaVersion != 1)
+                {
+                    WarnEventIgnored(
+                        progressionEvent,
+                        "schema:" + (hasSchema ? schemaVersion.ToString() : "missing"),
+                        hasSchema ? "SchemaVersion " + schemaVersion + " is not the expected 1" : "SchemaVersion is missing or not an int");
+                    return;
+                }
+                if (!TryGetProperty(progressionEvent, "PlayerClientId", out ulong playerClientId))
+                {
+                    WarnEventIgnored(progressionEvent, "playerClientId", "PlayerClientId is missing or not a ulong");
+                    return;
+                }
+                if (!TryGetProperty(progressionEvent, "EventId", out string eventId) || string.IsNullOrWhiteSpace(eventId))
+                {
+                    WarnEventIgnored(progressionEvent, "eventId", "EventId is missing or blank");
+                    return;
+                }
+
+                string kind = GetPropertyValue(progressionEvent, "Kind")?.ToString();
                 if (kind == "PestControlCompleted" || kind == "PestControlCapture")
                 {
-                    bool hasCapturedTotal = TryGetProperty(__0, "Count", out int capturedTotal);
+                    bool hasCapturedTotal = TryGetProperty(progressionEvent, "Count", out int capturedTotal);
                     EmployeeStatistics.ObservePestsTrapped(
                         eventId,
                         playerClientId,
                         hasCapturedTotal ? capturedTotal : 0);
+                }
+
+                // Side objectives decide their own recipient before the local-player filter,
+                // because a completion pays every player whichever player its copy names.
+                if (SideObjectiveXpPolicy.IsSideObjectiveKind(kind))
+                {
+                    AwardSideObjective(progressionEvent, kind, eventId, playerClientId);
+                    return;
+                }
+
+                // Contract reward XP pays every player too: each peer pays its own player once per
+                // award, whichever player's copy arrives. A copy naming the unknown-player sentinel
+                // pays nobody. The latch order this relies on is set out at the AddContractXp call.
+                if (ContractRewardXpPolicy.IsKind(kind))
+                {
+                    if (playerClientId != SideObjectiveXpPolicy.UnknownPlayerClientId
+                        && TryGetProperty(progressionEvent, "Count", out int rewardXp))
+                    {
+                        ProgressionManager.AddContractRewardXp(
+                            ContractRewardXpPolicy.AwardKey(eventId),
+                            ContractRewardXpPolicy.Amount(rewardXp));
+                    }
+                    return;
                 }
 
                 if (!IsLocalPlayer(playerClientId))
@@ -392,9 +456,9 @@ namespace Y4NGZUpgrades
                 // ContractType/SourceLabel are additive properties. An older Y4NGZCompany simply
                 // does not declare them, so both read back as null and every label falls through
                 // to its unqualified form.
-                if (!TryGetProperty(__0, "ContractType", out string contractType) || string.IsNullOrWhiteSpace(contractType))
-                    TryGetProperty(__0, "ContractId", out contractType);
-                if (!TryGetProperty(__0, "SourceLabel", out string sourceLabel))
+                if (!TryGetProperty(progressionEvent, "ContractType", out string contractType) || string.IsNullOrWhiteSpace(contractType))
+                    TryGetProperty(progressionEvent, "ContractId", out contractType);
+                if (!TryGetProperty(progressionEvent, "SourceLabel", out string sourceLabel))
                     sourceLabel = null;
 
                 Config.ProgressionSettings config = Plugin.ProgressionConfig;
@@ -405,18 +469,9 @@ namespace Y4NGZUpgrades
                 int capMaxPerRound = 0;
                 switch (kind)
                 {
-                    case "DefuseCorrectWire":
-                        amount = Plugin.ProgressionConfig.DefuseCorrectWireXp.Value;
-                        label = "Cut the correct wire";
-                        break;
-                    case "DefuseCorrectCode":
-                        amount = Plugin.ProgressionConfig.DefuseCorrectCodeXp.Value;
-                        label = "Entered the defuse code";
-                        EmployeeStatistics.RecordBombDefused(eventId);
-                        break;
                     case "PayloadPilotSeconds":
-                        if (!TryGetProperty(__0, "ContractSucceeded", out bool succeeded) || !succeeded
-                            || !TryGetProperty(__0, "Seconds", out float seconds) || seconds <= 0f)
+                        if (!TryGetProperty(progressionEvent, "ContractSucceeded", out bool succeeded) || !succeeded
+                            || !TryGetProperty(progressionEvent, "Seconds", out float seconds) || seconds <= 0f)
                         {
                             return;
                         }
@@ -428,7 +483,7 @@ namespace Y4NGZUpgrades
                         break;
                     case "WhistleblowerSighted":
                         amount = config.WhistleblowerDiscoveryXp.Value;
-                        label = TryGetProperty(__0, "Count", out int sighting) && sighting > 0
+                        label = TryGetProperty(progressionEvent, "Count", out int sighting) && sighting > 0
                             ? $"Spotted the Whistleblower ({sighting})"
                             : "Spotted the Whistleblower";
                         break;
@@ -448,9 +503,9 @@ namespace Y4NGZUpgrades
                         if (ContractEventAttribution.IsIndividuallyAttributed(eventId, playerClientId))
                             EmployeeStatistics.RecordSurveyBeaconPlaced(eventId);
                         break;
-                    // #392 (Company #794): one credit per restored breaker zone, to the player
-                    // who flipped it. Each zone has its own event id, so the once-per-round
-                    // dedupe pays every zone and a partial restore on a failed round pays too.
+                    // One credit per restored breaker zone, to the player who flipped it. Each
+                    // zone has its own event id, so the once-per-round dedupe pays every zone and
+                    // a partial restore on a failed round pays too.
                     case "BlackoutBreakerRestored":
                         amount = config.BlackoutBreakerZoneRestoredXp.Value;
                         label = string.IsNullOrWhiteSpace(sourceLabel)
@@ -460,7 +515,7 @@ namespace Y4NGZUpgrades
                     case "BlackoutAuditRestored":
                         amount = config.BlackoutBreakerRestoredXp.Value;
                         // Company words the lever path as its own act and merges every other
-                        // source into the breaker line (Y4NGZCompany#1202).
+                        // source into the breaker line.
                         label = sourceLabel != null && sourceLabel.IndexOf("lever", StringComparison.OrdinalIgnoreCase) >= 0
                             ? "Pulled the audit lever"
                             : string.IsNullOrWhiteSpace(sourceLabel)
@@ -474,9 +529,9 @@ namespace Y4NGZUpgrades
                     case "ShadowRaidDrillAttached":
                         amount = config.BlacksiteDrillPlacedXp.Value;
                         label = "Mounted the breach drill";
-                        // Company #1201: an unattributed drill fans out as '.crew.{player}' copies,
-                        // one per participant, and each now reaches its own machine. XP may ride
-                        // that payout; the personal lifetime counter may not.
+                        // An unattributed drill fans out as '.crew.{player}' copies, one per
+                        // participant, each reaching its own machine. XP may ride that payout; the
+                        // personal lifetime counter may not.
                         if (!ContractEventAttribution.IsCrewFanOut(eventId))
                             EmployeeStatistics.RecordDrillPlaced(eventId);
                         break;
@@ -486,18 +541,18 @@ namespace Y4NGZUpgrades
                         break;
                     case "PestControlCompleted":
                         amount = config.PestControlCompletedXp.Value;
-                        bool hasCompletedCount = TryGetProperty(__0, "Count", out int specimens);
+                        bool hasCompletedCount = TryGetProperty(progressionEvent, "Count", out int specimens);
                         label = hasCompletedCount && specimens > 1
                             ? $"Trapped {specimens} specimens"
                             : "Trapped a specimen";
                         break;
                     case "WasteDisposalCompleted":
                         amount = config.WasteDisposalCompletedXp.Value;
-                        label = TryGetProperty(__0, "Count", out int burned) && burned > 1
+                        label = TryGetProperty(progressionEvent, "Count", out int burned) && burned > 1
                             ? $"Fired the incinerator ({burned})"
                             : "Fired the incinerator";
                         break;
-                    // ---- kinds added by Company #406 / consumed for #194 ----
+                    // ---- wave and hard-drive kinds ----
                     // Per LIVING participant, once per wave: the publisher credits only players
                     // who were alive when that wave closed, and gives each its own event id.
                     case "ContainmentBreachWaveSurvived":
@@ -517,7 +572,7 @@ namespace Y4NGZUpgrades
                     // times over, and the Pest Control trap can be re-dropped indefinitely.
                     case "WasteDisposalRepaired":
                         amount = config.WasteDisposalRepairedXp.Value;
-                        label = TryGetProperty(__0, "Count", out int repairIndex) && repairIndex > 1
+                        label = TryGetProperty(progressionEvent, "Count", out int repairIndex) && repairIndex > 1
                             ? $"Fixed the incinerator ({repairIndex})"
                             : "Fixed the incinerator";
                         capBucket = "wastedisposal.repair";
@@ -527,7 +582,7 @@ namespace Y4NGZUpgrades
                         amount = config.PestControlCaptureXp.Value;
                         // Count is the running captured TOTAL, not the cage ordinal: one cage
                         // drop can take several specimens at once.
-                        bool hasCaptureCount = TryGetProperty(__0, "Count", out int captureNumber);
+                        bool hasCaptureCount = TryGetProperty(progressionEvent, "Count", out int captureNumber);
                         label = hasCaptureCount && captureNumber > 1
                             ? $"Trapped {captureNumber} specimens"
                             : "Trapped a specimen";
@@ -555,40 +610,107 @@ namespace Y4NGZUpgrades
                         break;
                 }
 
-                // #457: the acts the rebalance scales are re-priced against the actor's own rank
+                // The acts the rebalance scales are re-priced against the actor's own rank
                 // band here, once, after the switch has resolved the flat award. Every other kind
                 // - the count-capped credits, the contract outcomes, anything a newer Company
                 // publishes - passes through unchanged.
                 amount = ProgressionManager.GetContractActXp(kind, amount);
 
-                // AddContractXp requires the round latch to still be Active, so the end-of-round
-                // ordering matters and is load-bearing (#194). Verified against the shipped
-                // decompile: StartOfRound.EndOfGame is an ITERATOR (<EndOfGame>d__322), started
-                // from inside EndOfGameClientRpc's Execute branch. Company captures the round
-                // outcome and publishes ContractCompleted/ContractFailed from a PREFIX on that
-                // same ClientRpc, and RoundLifecycle finalizes from a postfix on the iterator --
-                // which runs at StartCoroutine time, i.e. later in the same RPC body. So on every
-                // peer the outcome events land while the latch is still Active, and finalize
-                // closes it afterwards. Company's ShipLeave fallback capture is the one publish
-                // point that lands after finalize; it only fires when the ClientRpc path never
-                // ran, and it is already a fallback for a round that reported nothing.
+                // AddContractXp and AddContractRewardXp need the round latch still Active, so the
+                // end-of-round order is load-bearing. Each peer finalizes in its own
+                // EndOfGameClientRpc Execute pass: the FillEndGameStats prefix, or RoundLifecycle's
+                // postfix on the EndOfGame iterator, which runs at StartCoroutine time in the same
+                // RPC body. Company publishes ContractCompleted/ContractFailed from its
+                // StartOfRound.ShipLeave postfix, seconds before the host sends EndOfGameClientRpc;
+                // its prefix on that RPC captures the outcome only when ShipLeave did not. Contract
+                // reward XP is published from that EndOfGameClientRpc prefix on the host, before the
+                // RPC is queued: the host's own copy is handled synchronously inside the prefix, and
+                // each client's copy is queued ahead of the RPC on the same reliable, ordered
+                // per-client stream. So on every peer both land while the latch is still Active,
+                // and finalize closes it afterwards.
                 // The kind rides along so the award can be reported against the note line
-                // Company writes for that objective (#220). It never affects the payout.
-                // #1201: CrewWide is additive like ContractType/SourceLabel. An older Company
-                // declares no such property, so it reads back false and every award is reported
-                // as the player's own, exactly as before.
-                bool crewWide = TryGetProperty(__0, "CrewWide", out bool crewWideFlag) && crewWideFlag;
+                // Company writes for that objective. It never affects the payout. CrewWide is an
+                // optional property; when Company declares none it reads false and the award is
+                // reported as the player's own.
+                bool crewWide = TryGetProperty(progressionEvent, "CrewWide", out bool crewWideFlag) && crewWideFlag;
                 if (capBucket != null)
                     ProgressionManager.AddCappedContractXp(eventId, label, amount, capBucket, capMaxPerRound, kind, crewWide);
                 else
                     ProgressionManager.AddContractXp(eventId, label, amount, oncePerRound: true, kind, crewWide);
             }
 
+            /// <summary>
+            /// Contracted's side objectives. A step or a reward claim pays the player its copy
+            /// names, like any act; a completion pays every peer's own player once per objective,
+            /// under a key without the copy's player segment. They are not contract acts: no
+            /// rank-band pricing and no personal statistic.
+            /// </summary>
+            private static void AwardSideObjective(object progressionEvent, string kind, string eventId, ulong playerClientId)
+            {
+                if (!TryGetLocalClientId(out ulong localClientId)
+                    || !SideObjectiveXpPolicy.ShouldPayLocal(kind, playerClientId, localClientId))
+                    return;
+
+                Config.ProgressionSettings config = Plugin.ProgressionConfig;
+                int amount;
+                string label;
+                switch (kind)
+                {
+                    case SideObjectiveXpPolicy.SideObjectiveStepCompleted:
+                        amount = config.SideObjectiveStepXp.Value;
+                        label = SideObjectiveXpPolicy.StepLabel;
+                        break;
+                    case SideObjectiveXpPolicy.SideObjectiveCompleted:
+                        amount = config.SideObjectiveCompletedXp.Value;
+                        label = SideObjectiveXpPolicy.CompletedLabel;
+                        break;
+                    case SideObjectiveXpPolicy.SideObjectiveRewardClaimed:
+                        amount = config.SideObjectiveRewardClaimedXp.Value;
+                        label = SideObjectiveXpPolicy.RewardClaimedLabel;
+                        break;
+                    default:
+                        return;
+                }
+
+                bool crewWide = TryGetProperty(progressionEvent, "CrewWide", out bool crewWideFlag) && crewWideFlag;
+                ProgressionManager.AddContractXp(
+                    SideObjectiveXpPolicy.AwardKey(kind, eventId),
+                    label,
+                    amount,
+                    oncePerRound: true,
+                    kind,
+                    SideObjectiveXpPolicy.ReportsAsCrew(crewWide, playerClientId, localClientId));
+            }
+
+            private static void WarnEventIgnored(object progressionEvent, string reasonKey, string reason)
+            {
+                string kind = GetPropertyValue(progressionEvent, "Kind")?.ToString() ?? "unknown";
+                if (Plugin.ProgressionConfig?.DebugLogging?.Value == true)
+                {
+                    Plugin.Log?.LogDebug(
+                        $"[Y4NGZUpgrades.Progression] Ignored Contracted event {GetPropertyValue(progressionEvent, "EventId") ?? "unknown"} (kind {kind}): {reason}.");
+                }
+
+                if (!LogGate.Once("Y4NGZUpgrades.Progression.event:" + reasonKey, LogScope.Session))
+                    return;
+
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZUpgrades.Progression] Ignored a Contracted progression event of kind {kind}: {reason}; " +
+                    "Contracted objective XP from such events is ignored; check that " +
+                    $"{OptionalPluginCapabilities.PluginLabel(OptionalPluginCapabilities.ContractedGuid, "Contracted")} matches this Y4NGZUpgrades (progression event schema 1).");
+            }
+
             private static bool IsLocalPlayer(ulong playerClientId)
+            {
+                return TryGetLocalClientId(out ulong localClientId) && localClientId == playerClientId;
+            }
+
+            private static bool TryGetLocalClientId(out ulong localClientId)
             {
                 PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController
                                           ?? StartOfRound.Instance?.localPlayerController;
-                return local != null && local.actualClientId == playerClientId;
+                localClientId = local != null ? local.actualClientId : 0UL;
+                return local != null;
             }
 
             private static bool TryGetProperty<T>(object source, string name, out T value)
@@ -612,11 +734,64 @@ namespace Y4NGZUpgrades
                         .GetProperty(name, BindingFlags.Instance | BindingFlags.Public)
                         ?.GetValue(source);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    WarnOptionalThrew("Progression", "Reading Contracted progression event property " + name, ex, OptionalPluginCapabilities.ContractedGuid, "Contracted", "that property reads as missing and the event may be ignored");
                     return null;
                 }
             }
+        }
+
+        // The reflective cross-plugin Harmony patches below guard on the METHOD, not just the type:
+        // a TargetMethod() that returns null makes Harmony throw, and a sibling plugin's rename must
+        // leave one hook inactive instead. Each Prepare returns false before any AccessTools lookup
+        // when the other mod is not loaded: HarmonyX prints nothing for a patch class whose Prepare
+        // returns false, but AccessTools.Method on a null type prints an anonymous "type is null"
+        // warning. When the other mod IS loaded and a target is missing, Prepare writes one named
+        // warning per patch (WarnOptionalMissing); AccessTools also prints its own "Could not find
+        // method" warning when the type exists and the method does not.
+
+        private static bool ContractedTargetFound(string patch, string typeName, string member, string effect, Func<MethodBase> lookup)
+        {
+            if (!OptionalPluginCapabilities.Contracted)
+                return false;
+
+            if (ContractType(typeName) != null && lookup() != null)
+                return true;
+
+            WarnOptionalMissing("Progression", $"{typeName}.{member} (patch {patch})", OptionalPluginCapabilities.ContractedGuid, "Contracted", effect);
+            return false;
+        }
+
+        /// <summary>
+        /// One Warning per session per <paramref name="member"/> when an installed optional mod
+        /// lacks something this plugin reads; silent while that mod is not loaded.
+        /// </summary>
+        internal static void WarnOptionalMissing(string area, string member, string pluginGuid, string pluginName, string effect)
+        {
+            if (!OptionalPluginCapabilities.IsLoaded(pluginGuid)
+                || !LogGate.Once("Y4NGZUpgrades." + area + ".missing:" + member, LogScope.Session))
+                return;
+
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZUpgrades.{area}] {OptionalPluginCapabilities.PluginLabel(pluginGuid, pluginName)} is loaded but {member} was not found; " +
+                $"{effect} this session; check that {pluginName} version matches this Y4NGZUpgrades.");
+        }
+
+        /// <summary>
+        /// One Warning per session per <paramref name="what"/> when a call into an optional mod
+        /// throws; the full exception goes to Debug.
+        /// </summary>
+        internal static void WarnOptionalThrew(string area, string what, Exception ex, string pluginGuid, string pluginName, string effect)
+        {
+            if (!LogGate.Once("Y4NGZUpgrades." + area + ".threw:" + what, LogScope.Session))
+                return;
+
+            Exception cause = ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZUpgrades.{area}] {what} threw {cause.GetType().Name}: {cause.Message}; {effect} while it keeps failing; " +
+                $"check that {OptionalPluginCapabilities.PluginLabel(pluginGuid, pluginName)} matches this Y4NGZUpgrades.");
+            Plugin.Log?.LogDebug($"[Y4NGZUpgrades.{area}] {what} exception: {ex}");
         }
 
         [HarmonyPatch]
@@ -639,7 +814,9 @@ namespace Y4NGZUpgrades
 
             private static bool Prepare()
             {
-                return TargetMethod() != null && ActorResolver() != null;
+                const string effect = "the Breaker Restored statistic is off";
+                return ContractedTargetFound(nameof(BlackoutBreakerRestoredPatch), "MoonContractRoundStats", "RecordBlackoutBreakerRestored", effect, TargetMethod)
+                       && ContractedTargetFound(nameof(BlackoutBreakerRestoredPatch), "BlackoutBreakerActorLatch", "ResolveActorClientId", effect, ActorResolver);
             }
 
             [HarmonyPostfix]
@@ -651,8 +828,9 @@ namespace Y4NGZUpgrades
                     if (actor is ulong actorClientId)
                         EmployeeStatistics.RecordBreakerRestored(__0, actorClientId);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    WarnOptionalThrew("Progression", "BlackoutBreakerRestoredPatch postfix", ex, OptionalPluginCapabilities.ContractedGuid, "Contracted", "the Breaker Restored statistic stops counting");
                 }
             }
         }
@@ -670,7 +848,7 @@ namespace Y4NGZUpgrades
 
             private static bool Prepare()
             {
-                return TargetMethod() != null;
+                return ContractedTargetFound(nameof(WasteDisposalItemPlacementPatch), "WasteDisposalIncineratorController", "ConfirmPlaceHeldItemClientRpc", "the Items Incinerated statistic is off", TargetMethod);
             }
 
             [HarmonyPostfix]
@@ -693,7 +871,7 @@ namespace Y4NGZUpgrades
 
             private static bool Prepare()
             {
-                return TargetMethod() != null;
+                return ContractedTargetFound(nameof(WhistleblowerDamagePatch), "WhistleblowerEnemyAI", "HitEnemy", "the Whistleblower damage statistic is off", TargetMethod);
             }
 
             [HarmonyPrefix]
@@ -714,36 +892,110 @@ namespace Y4NGZUpgrades
             }
         }
 
+        private static bool IsServer()
+        {
+            return NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer;
+        }
+
+        /// <summary>
+        /// LethalCCTV's mainframe members, resolved once per session for the mainframe patches and
+        /// the host credit handler. <see cref="Route"/> is the one decision of how mainframe-hack XP
+        /// is paid on the installed LethalCCTV; both XP patches' <c>Prepare</c> read it.
+        /// </summary>
+        internal static class LethalCctvMainframe
+        {
+            private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+            private static bool _resolved;
+            private static ProgressionHostCreditRules.MainframeRoute _route;
+            private static PropertyInfo _isHackedProperty;
+
+            internal static Type SupportType { get; private set; }
+            internal static FieldInfo OverlayMainframeField { get; private set; }
+            internal static MethodBase OverlaySuccessMethod { get; private set; }
+            internal static MethodBase CompleteActionMethod { get; private set; }
+            internal static bool HasIsHacked => _isHackedProperty != null;
+
+            internal static ProgressionHostCreditRules.MainframeRoute Route
+            {
+                get
+                {
+                    Resolve();
+                    return _route;
+                }
+            }
+
+            /// <summary>Resolves every member once; quiet and Off while LethalCCTV is not loaded.</summary>
+            internal static void Resolve()
+            {
+                if (_resolved)
+                    return;
+                _resolved = true;
+                if (!OptionalPluginCapabilities.LethalCctv)
+                    return;
+
+                SupportType = Type.GetType("Y4NGZCompany.Facility.Mainframe.MainframeSupport, LethalCCTV", throwOnError: false);
+                _isHackedProperty = SupportType?.GetProperty("IsHacked", BindingFlags.Instance | BindingFlags.Public);
+                Type overlayType = Type.GetType("Y4NGZCompany.ShipSystems.Surveillance.HackingOverlay, LethalCCTV", throwOnError: false);
+                OverlayMainframeField = overlayType?.GetField("_mainframeComponent", Private);
+                OverlaySuccessMethod = overlayType?.GetMethod("TryMarkMainframeHacked", Private);
+                Type actionType = Type.GetType("Y4NGZCompany.Facility.Mainframe.MainframeAction, LethalCCTV", throwOnError: false);
+                CompleteActionMethod = actionType == null
+                    ? null
+                    : SupportType?.GetMethod("CompleteActionServer", Private, null, new[] { actionType, typeof(uint), typeof(ulong) }, null);
+
+                string overlayMissing = overlayType == null ? "HackingOverlay"
+                    : OverlayMainframeField == null ? "HackingOverlay._mainframeComponent"
+                    : OverlaySuccessMethod == null ? "HackingOverlay.TryMarkMainframeHacked"
+                    : null;
+                string completionMissing = SupportType == null ? "MainframeSupport"
+                    : CompleteActionMethod == null ? "MainframeSupport.CompleteActionServer"
+                    : _isHackedProperty == null ? "MainframeSupport.IsHacked"
+                    : null;
+                _route = ProgressionHostCreditRules.PickMainframeRoute(true, overlayMissing == null, completionMissing == null);
+                switch (_route)
+                {
+                    case ProgressionHostCreditRules.MainframeRoute.Overlay:
+                        if (completionMissing != null)
+                            ProgressionManager.LogDebug($"LethalCCTV has no {completionMissing}; mainframe-hack XP is paid through its hacking overlay.");
+                        break;
+                    case ProgressionHostCreditRules.MainframeRoute.HostCompletion:
+                        ProgressionManager.LogDebug($"LethalCCTV has no {overlayMissing}; mainframe-hack XP is paid by the host from MainframeSupport.CompleteActionServer.");
+                        break;
+                    default:
+                        WarnOptionalMissing("Progression", $"{overlayMissing} or {completionMissing}", OptionalPluginCapabilities.LethalCctvGuid, "LethalCCTV", "mainframe-hack XP is off");
+                        break;
+                }
+            }
+
+            internal static bool IsHacked(object mainframe, string reader, string effect)
+            {
+                try
+                {
+                    return _isHackedProperty != null
+                           && _isHackedProperty.GetValue(mainframe) is bool hacked
+                           && hacked;
+                }
+                catch (Exception ex)
+                {
+                    WarnOptionalThrew("Progression", reader + " IsHacked read", ex, OptionalPluginCapabilities.LethalCctvGuid, "LethalCCTV", effect);
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>LethalCCTV 1.3.2: the local hacker's overlay success callback pays the local player.</summary>
         [HarmonyPatch]
         internal static class LethalCctvMainframeHackPatch
         {
-            private static Type _hackingOverlayType;
-            private static FieldInfo _mainframeComponentField;
-            private static MethodBase _successMethod;
-
             private static bool Prepare()
             {
-                if (!OptionalPluginCapabilities.LethalCctv)
-                    return false;
-
-                _hackingOverlayType = Type.GetType(
-                    "Y4NGZCompany.ShipSystems.Surveillance.HackingOverlay, LethalCCTV",
-                    throwOnError: false);
-                if (_hackingOverlayType == null)
-                    return false;
-
-                _mainframeComponentField = _hackingOverlayType?.GetField(
-                    "_mainframeComponent",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                _successMethod = _hackingOverlayType.GetMethod(
-                    "TryMarkMainframeHacked",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                return _mainframeComponentField != null && _successMethod != null;
+                return LethalCctvMainframe.Route == ProgressionHostCreditRules.MainframeRoute.Overlay;
             }
 
             private static MethodBase TargetMethod()
             {
-                return _successMethod;
+                return LethalCctvMainframe.OverlaySuccessMethod;
             }
 
             [HarmonyPostfix]
@@ -751,42 +1003,89 @@ namespace Y4NGZUpgrades
             {
                 try
                 {
-                    UnityEngine.Object target = _mainframeComponentField?.GetValue(__instance) as UnityEngine.Object;
+                    UnityEngine.Object target = LethalCctvMainframe.OverlayMainframeField?.GetValue(__instance) as UnityEngine.Object;
                     if (target is Component component)
                     {
                         ProgressionManager.RecordMainframeHacked(component);
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    WarnOptionalThrew("Progression", "LethalCctvMainframeHackPatch postfix", ex, OptionalPluginCapabilities.LethalCctvGuid, "LethalCCTV", "mainframe-hack XP stops being awarded");
                 }
             }
         }
 
-        // MainframeSupport is optional and uses a RequireOwnership=false RPC. The client-side
-        // hacking-overlay callback above is still the progression hook, but it cannot prove that
-        // the server accepted the action. This host-side patch is the employee-statistics hook.
+        /// <summary>
+        /// LethalCCTV without the hacking overlay completes a hack on the host: the terminal Login
+        /// and the tablet's legacy hack at the mainframe both end in <c>CompleteActionServer</c>,
+        /// whose third argument is the hacker. Only Login turns <c>IsHacked</c> from false to true,
+        /// so that change is the one paid hack; the host pays itself in place and credits a client.
+        /// </summary>
+        [HarmonyPatch]
+        internal static class LethalCctvHostMainframeHackPatch
+        {
+            private const string Effect = "mainframe-hack XP stops being awarded";
+
+            private static bool Prepare()
+            {
+                return LethalCctvMainframe.Route == ProgressionHostCreditRules.MainframeRoute.HostCompletion;
+            }
+
+            private static MethodBase TargetMethod()
+            {
+                return LethalCctvMainframe.CompleteActionMethod;
+            }
+
+            [HarmonyPrefix]
+            private static void Prefix(object __instance, out bool __state)
+            {
+                __state = IsServer() && LethalCctvMainframe.IsHacked(__instance, nameof(LethalCctvHostMainframeHackPatch), Effect);
+            }
+
+            [HarmonyPostfix]
+            private static void Postfix(object __instance, ulong __2, bool __state)
+            {
+                if (__state
+                    || !IsServer()
+                    || !LethalCctvMainframe.IsHacked(__instance, nameof(LethalCctvHostMainframeHackPatch), Effect))
+                {
+                    return;
+                }
+
+                if (__instance is Component mainframe)
+                    ProgressionHostCreditNetwork.CreditMainframeHack(mainframe, __2);
+            }
+        }
+
+        // The Employee File's host-confirmed mainframe-hack statistic. MarkHackedServerRpc is
+        // RequireOwnership=false; the statistic counts only the call that turned the mainframe
+        // hacked, for the RPC's sender.
         [HarmonyPatch]
         internal static class LethalCctvConfirmedMainframeHackPatch
         {
+            private const string Effect = "the host-confirmed mainframe-hack statistic stops counting";
+
             private static MethodBase _target;
-            private static PropertyInfo _isHackedProperty;
 
             private static bool Prepare()
             {
                 if (!OptionalPluginCapabilities.LethalCctv)
                     return false;
 
-                Type mainframeType = Type.GetType(
-                    "Y4NGZCompany.Facility.Mainframe.MainframeSupport, LethalCCTV",
-                    throwOnError: false);
+                LethalCctvMainframe.Resolve();
+                Type mainframeType = LethalCctvMainframe.SupportType;
                 _target = mainframeType?.GetMethod(
                     "MarkHackedServerRpc",
                     BindingFlags.Instance | BindingFlags.Public);
-                _isHackedProperty = mainframeType?.GetProperty(
-                    "IsHacked",
-                    BindingFlags.Instance | BindingFlags.Public);
-                return _target != null && _isHackedProperty != null;
+                if (_target != null && LethalCctvMainframe.HasIsHacked)
+                    return true;
+
+                string missing = mainframeType == null ? "MainframeSupport"
+                    : _target == null ? "MainframeSupport.MarkHackedServerRpc"
+                    : "MainframeSupport.IsHacked";
+                WarnOptionalMissing("Progression", $"{missing} (patch {nameof(LethalCctvConfirmedMainframeHackPatch)})", OptionalPluginCapabilities.LethalCctvGuid, "LethalCCTV", "the host-confirmed mainframe-hack statistic is off");
+                return false;
             }
 
             private static MethodBase TargetMethod()
@@ -797,14 +1096,18 @@ namespace Y4NGZUpgrades
             [HarmonyPrefix]
             private static void Prefix(object __instance, out bool __state)
             {
-                __state = IsServer() && IsHacked(__instance);
+                __state = IsServer() && LethalCctvMainframe.IsHacked(__instance, nameof(LethalCctvConfirmedMainframeHackPatch), Effect);
             }
 
             [HarmonyPostfix]
             private static void Postfix(object __instance, ServerRpcParams __0, bool __state)
             {
-                if (__state || !IsServer() || !IsHacked(__instance))
+                if (__state
+                    || !IsServer()
+                    || !LethalCctvMainframe.IsHacked(__instance, nameof(LethalCctvConfirmedMainframeHackPatch), Effect))
+                {
                     return;
+                }
 
                 Component mainframe = __instance as Component;
                 if (mainframe == null)
@@ -813,25 +1116,6 @@ namespace Y4NGZUpgrades
                 CctvEmployeeStatisticsNetwork.RecordHostConfirmedDeviceHack(
                     __0.Receive.SenderClientId,
                     "mainframe." + NetworkObjectKey.For(mainframe));
-            }
-
-            private static bool IsServer()
-            {
-                return NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer;
-            }
-
-            private static bool IsHacked(object mainframe)
-            {
-                try
-                {
-                    return _isHackedProperty != null
-                           && _isHackedProperty.GetValue(mainframe) is bool hacked
-                           && hacked;
-                }
-                catch
-                {
-                    return false;
-                }
             }
         }
     }

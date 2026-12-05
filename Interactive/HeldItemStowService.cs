@@ -77,6 +77,11 @@ namespace Y4NGZUpgrades.Interactive
 
         private static long _nextToken = 1L;
 
+        /// <summary>Stand-in pocket/grab foley for a silent stow (#608), built on first use. See
+        /// <see cref="PocketItemSilently"/> for why it is a real clip and never null.</summary>
+        private static AudioClip _silentFoley;
+        private static bool _silentFoleyWarned;
+
         /// <summary>
         /// Stows the player's held item and returns a release token. Never returns a token that
         /// must be checked for null: a decline (nothing held, predicate says no) yields an inert
@@ -90,12 +95,16 @@ namespace Y4NGZUpgrades.Interactive
         /// <param name="disableItemActions">Suppress item input for the local player only.</param>
         /// <param name="force">Stow whatever is held instead of consulting
         /// <see cref="ShouldStow"/>.</param>
+        /// <param name="silent">Put the item away and back without its pocket/grab foley. The
+        /// grenade throw uses it (#608); every other caller keeps vanilla's slot-switch sounds,
+        /// and #473 shares one clip between the real pocket and drop on purpose.</param>
         internal static HeldItemStowHandle Begin(
             PlayerControllerB player,
             string reason,
             float safetyTimeoutSeconds = 15f,
             bool disableItemActions = false,
-            bool force = false)
+            bool force = false,
+            bool silent = false)
         {
             if (player == null)
                 return default;
@@ -109,6 +118,7 @@ namespace Y4NGZUpgrades.Interactive
 
             if (Entries.TryGetValue(player, out StowEntry entry))
             {
+                // The opening call decides Silent: it pocketed the item; restore mirrors it (#608).
                 long nested = NextToken();
                 entry.Tokens[nested] = tag;
                 entry.ExpiresAt = Mathf.Max(entry.ExpiresAt, expiresAt);
@@ -130,6 +140,7 @@ namespace Y4NGZUpgrades.Interactive
                 EquippedUsableItemQE = player.equippedUsableItemQE,
                 ExpiresAt = expiresAt,
                 Reason = tag,
+                Silent = silent,
             };
 
             if (!TryStow(player, entry))
@@ -342,7 +353,10 @@ namespace Y4NGZUpgrades.Interactive
             try
             {
                 item.playerHeldBy = player;
-                item.PocketItem();
+                if (entry.Silent)
+                    PocketItemSilently(item);
+                else
+                    item.PocketItem();
                 player.currentlyHeldObjectServer = null;
                 player.currentlyHeldObject = null;
                 player.isHoldingObject = false;
@@ -435,7 +449,10 @@ namespace Y4NGZUpgrades.Interactive
             {
                 GrabbableObject item = entry.Item;
                 item.playerHeldBy = player;
-                item.EquipItem();
+                // Assign player held-item state and write vanilla animator hold parameters BEFORE
+                // calling EquipItem(): BetterArmory's EquipItem postfix mounts its weapon shell
+                // controller, so writing vanilla hold triggers afterward lands them inside the
+                // weapon's shell controller instead of vanilla's controller.
                 player.currentlyHeldObjectServer = item;
                 player.currentlyHeldObject = item;
                 player.isHoldingObject = true;
@@ -461,12 +478,116 @@ namespace Y4NGZUpgrades.Interactive
                     animator.ResetTrigger(trigger);
                     animator.SetTrigger(trigger);
                 }
+
+                if (entry.Silent)
+                    EquipItemSilently(item);
+                else
+                    item.EquipItem();
             }
             catch (Exception e)
             {
                 Plugin.Log?.LogWarning(
                     $"[HeldItemStow] restore failed safely for '{entry.Reason}': " + e.Message);
             }
+        }
+
+        /// <summary>
+        /// <see cref="GrabbableObject.PocketItem"/> with the pocket foley swapped for a silent clip
+        /// (#608). <c>itemProperties</c> is the shared <see cref="Item"/> asset every instance of
+        /// the type reads, so the swap lasts only this synchronous call, and the saved clip goes
+        /// back only while the field still holds the silent one: anything written during the call
+        /// wins. The stand-in is never null because vanilla PocketItem and the slot-switch paths
+        /// play these fields without a null check — a leaked null would warn on every switch,
+        /// where a leaked silent clip plays nothing. Plays the foley as before when there is no
+        /// clip to swap in.
+        /// </summary>
+        private static void PocketItemSilently(GrabbableObject item)
+        {
+            Item properties = item.itemProperties;
+            AudioClip muted = properties != null ? SilentFoleyClip() : null;
+            if (muted == null)
+            {
+                item.PocketItem();
+                return;
+            }
+
+            AudioClip saved = properties.pocketSFX;
+            properties.pocketSFX = muted;
+            try
+            {
+                item.PocketItem();
+            }
+            finally
+            {
+                if (ReferenceEquals(properties.pocketSFX, muted))
+                    properties.pocketSFX = saved;
+            }
+        }
+
+        /// <summary>
+        /// <see cref="GrabbableObject.EquipItem"/> with <c>grabSFX</c> swapped the same way as
+        /// <see cref="PocketItemSilently"/>. Vanilla EquipItem plays nothing, but overrides and
+        /// other mods may; Better Armory's weapon EquipItem rewrites the foley fields mid-call,
+        /// which is why the restore compares before writing back.
+        /// </summary>
+        private static void EquipItemSilently(GrabbableObject item)
+        {
+            Item properties = item.itemProperties;
+            AudioClip muted = properties != null ? SilentFoleyClip() : null;
+            if (muted == null)
+            {
+                item.EquipItem();
+                return;
+            }
+
+            AudioClip saved = properties.grabSFX;
+            properties.grabSFX = muted;
+            try
+            {
+                item.EquipItem();
+            }
+            finally
+            {
+                if (ReferenceEquals(properties.grabSFX, muted))
+                    properties.grabSFX = saved;
+            }
+        }
+
+        /// <summary>The silent stand-in clip, rebuilt if Unity destroyed it. Null only when it
+        /// cannot be built; the one warning covers the session, since every later silent stow
+        /// falls back to its audible foley the same way.</summary>
+        private static AudioClip SilentFoleyClip()
+        {
+            if (_silentFoley != null)
+                return _silentFoley;
+
+            string failure;
+            try
+            {
+                AudioClip clip = AudioClip.Create("Y4NGZ_SilentStowFoley", 1, 1, 44100, false);
+                if (clip != null)
+                {
+                    clip.hideFlags = HideFlags.HideAndDontSave;
+                    _silentFoley = clip;
+                    return clip;
+                }
+
+                failure = "AudioClip.Create returned null";
+            }
+            catch (Exception e)
+            {
+                failure = e.Message;
+            }
+
+            if (!_silentFoleyWarned)
+            {
+                _silentFoleyWarned = true;
+                Plugin.Log?.LogWarning(
+                    "[HeldItemStow] silent stow foley unavailable; silent stows play their " +
+                    "pocket/grab sound: " + failure);
+            }
+
+            return null;
         }
 
         private static bool ItemStillOccupiesSlot(PlayerControllerB player, StowEntry entry)
@@ -518,6 +639,7 @@ namespace Y4NGZUpgrades.Interactive
             internal bool EquippedUsableItemQE;
             internal float ExpiresAt;
             internal string Reason;
+            internal bool Silent;
             internal List<InputAction> DisabledActions;
             internal readonly Dictionary<long, string> Tokens = new Dictionary<long, string>();
         }

@@ -2,6 +2,11 @@ using System;
 
 namespace Y4NGZUpgrades.Upgrades
 {
+    /// <summary>
+    /// A row's home class: its config group, its default Tree and its LGU perk-unlock counter.
+    /// The skill trees themselves are keyed by <see cref="UpgradeTree"/>, whose four class values
+    /// equal these.
+    /// </summary>
     public enum Y4NGZSkillTreeClass
     {
         Enforcer,
@@ -13,44 +18,43 @@ namespace Y4NGZUpgrades.Upgrades
     public sealed class Y4NGZSkillTreeDefinition
     {
         public Y4NGZSkillTreeDefinition(
-            Y4NGZSkillTreeClass treeClass,
+            UpgradeTree tree,
             string displayName,
             int order,
             int[] tierGateRequirements)
         {
-            TreeClass = treeClass;
+            Tree = tree;
             DisplayName = string.IsNullOrWhiteSpace(displayName)
-                ? treeClass.ToString()
+                ? tree.ToString()
                 : displayName;
             Id = Y4NGZUpgradeDefinition.NormalizeId(DisplayName);
             Order = Math.Max(0, order);
-            TierGateRequirements = tierGateRequirements ?? Array.Empty<int>();
+
+            var gates = new int[UpgradeTreeRules.TierCount];
+            if (tierGateRequirements != null)
+            {
+                for (int i = 0; i < gates.Length && i < tierGateRequirements.Length; i++)
+                    gates[i] = Math.Max(0, tierGateRequirements[i]);
+            }
+            TierGateRequirements = gates;
         }
 
-        public Y4NGZSkillTreeClass TreeClass { get; }
+        public UpgradeTree Tree { get; }
         public string Id { get; }
         public string DisplayName { get; }
         public int Order { get; }
+
+        /// <summary>Class ranks each tier needs, indexed by (tier - 1); always four entries.</summary>
         public int[] TierGateRequirements { get; }
 
         /// <summary>
-        /// Levels that must already be bought in this tree before <paramref name="tier"/> opens.
-        /// A tier the ladder does not cover throws: silently treating it as ungated would ship an
-        /// authoring mistake as a free tier.
+        /// Class ranks this tree must hold before <paramref name="tier"/> opens. The tier is
+        /// clamped to 1..4, so this never throws.
         /// </summary>
         public int GetGateRequirement(int tier)
         {
-            if (tier <= 1)
-                return 0;
-
-            int index = tier - 1;
-            if (index >= TierGateRequirements.Length)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(tier), $"Skill tree '{DisplayName}' has no gate authored for tier {tier}.");
-            }
-
-            return Math.Max(0, TierGateRequirements[index]);
+            int clamped = Math.Max(1, Math.Min(UpgradeTreeRules.TierCount, tier));
+            return TierGateRequirements[clamped - 1];
         }
     }
 }

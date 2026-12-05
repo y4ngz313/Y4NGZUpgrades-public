@@ -97,27 +97,17 @@ namespace Y4NGZUpgrades.Patches
             LightFeetDelayUntilByTurret.Clear();
         }
 
+        internal static void OnDisconnected()
+        {
+            TurretPatch.ClearAllDelays();
+        }
+
         private static void ClearDelay(Turret turret)
         {
             if (turret == null)
                 return;
 
             LightFeetDelayUntilByTurret.Remove(turret.GetInstanceID());
-        }
-    }
-
-    /// <summary>
-    /// Separate class so the class-level <c>[HarmonyPatch(typeof(Turret))]</c> above cannot leak
-    /// into this unrelated target (F-GHOST-7).
-    /// </summary>
-    [HarmonyPatch]
-    internal static class TurretPatchLifecycle
-    {
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void AfterDisconnect()
-        {
-            TurretPatch.ClearAllDelays();
         }
     }
 }

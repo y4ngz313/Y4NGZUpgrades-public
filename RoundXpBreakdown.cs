@@ -1,5 +1,3 @@
-using UnityEngine;
-
 namespace Y4NGZUpgrades
 {
     public sealed class RoundXpBreakdown
@@ -21,6 +19,8 @@ namespace Y4NGZUpgrades
         public int ClutchXp;
         /// <summary>Ship Systems battery restores (#459), flat.</summary>
         public int ShipBatteryXp;
+        /// <summary>Contracted's contract reward XP, flat: the host set it, so it is never risk-scaled.</summary>
+        public int ContractRewardXp;
         public int ContractXp;
         public int ContractXpAwarded;
         /// <summary>
@@ -40,28 +40,6 @@ namespace Y4NGZUpgrades
         public int NewRankIndex;
         public int RanksGained;
         public int CurrencyGranted;
-
-        public int PositiveRawTotal =>
-            Mathf.Max(0, ScrapPickupXp)
-            + Mathf.Max(0, ScrapDeliveredXp)
-            + Mathf.Max(0, MonsterKillXp)
-            + Mathf.Max(0, SurvivalXp)
-            + Mathf.Max(0, MainframeHackXp)
-            + Mathf.Max(0, ClutchXp)
-            + Mathf.Max(0, ShipBatteryXp)
-            + Mathf.Max(0, ContractXp)
-            + Mathf.Max(0, BodyRetrievalXp);
-
-        public int PositiveAwardedTotal =>
-            Mathf.Max(0, ScrapPickupXp)
-            + Mathf.Max(0, ScrapDeliveredXp)
-            + Mathf.Max(0, MonsterKillXp)
-            + Mathf.Max(0, SurvivalXp)
-            + Mathf.Max(0, MainframeHackXp)
-            + Mathf.Max(0, ClutchXp)
-            + Mathf.Max(0, ShipBatteryXp)
-            + Mathf.Max(0, ContractXpAwarded)
-            + Mathf.Max(0, BodyRetrievalXpAwarded);
 
         public RoundXpBreakdown Clone()
         {

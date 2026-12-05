@@ -4,14 +4,15 @@ using System.Reflection;
 using GameNetcodeStuff;
 using Y4NGZUpgrades.Gui;
 using Y4NGZUpgrades.HUD;
+using BridgeLog = Y4NGZUpgrades.UITheme.OptionalBridgeLog;
 
 namespace Y4NGZUpgrades.Interactive.Hud
 {
     /// <summary>
     /// Name-only producer bridge into Y4NGZUI's prompt composer. Each call is routed by its own
     /// resolved MethodInfo: when Y4NGZUI exposes that method it owns the call; otherwise the
-    /// persistent-prompt and post-player-menu calls fall back to <see cref="UpgradeHUDManager"/>
-    /// and the rest (theme, visibility, cursor tip, providers) degrade to a safe no-op.
+    /// post-player-menu calls fall back to <see cref="UpgradeHUDManager"/> and the rest (theme,
+    /// visibility, cursor tip, providers) degrade to a safe no-op.
     /// </summary>
     internal static class Y4ngzPromptOverlay
     {
@@ -20,8 +21,6 @@ namespace Y4NGZUpgrades.Interactive.Hud
         private static Type _externalType;
         private static MethodInfo _refreshTheme;
         private static MethodInfo _setPresentationVisible;
-        private static MethodInfo _setPersistentPrompt;
-        private static MethodInfo _clearPersistentPrompt;
         private static MethodInfo _setPostPlayerMenuPrompt;
         private static MethodInfo _setPostPlayerMenuPromptLines;
         private static MethodInfo _clearPostPlayerMenuPrompt;
@@ -62,49 +61,9 @@ namespace Y4NGZUpgrades.Interactive.Hud
         }
 
         /// <summary>
-        /// F-TECH-2: Y4NGZUI owns the composed prompt line when it is installed, but on a plain
-        /// Upgrades install every producer call used to resolve to a null MethodInfo and vanish.
-        /// The Field Mechanic hold-hacks had no other UI, so the fallback renderer in
-        /// <see cref="UpgradeHUDManager"/> takes over whenever the external overlay is absent.
-        /// </summary>
-        internal static void SetPersistentPrompt(string key, string text)
-        {
-            Resolve();
-            if (_setPersistentPrompt != null)
-            {
-                Invoke(_setPersistentPrompt, key, text);
-                return;
-            }
-
-            UpgradeHUDManager.SetPersistentPrompt(key, text);
-        }
-
-        internal static void ClearPersistentPrompt(string key)
-        {
-            Resolve();
-            if (_clearPersistentPrompt != null)
-            {
-                Invoke(_clearPersistentPrompt, key);
-                return;
-            }
-
-            UpgradeHUDManager.ClearPersistentPrompt(key);
-        }
-
-        /// <summary>
-        /// Hold-progress feedback for a persistent prompt, 0..1. Y4NGZUI has no equivalent seam,
-        /// so this always runs locally: it drives the fallback prompt's own fill when that
-        /// renderer is up, and the vanilla hold ring either way.
-        /// </summary>
-        internal static void SetPersistentPromptProgress(string key, float normalized)
-        {
-            UpgradeHUDManager.SetPersistentPromptProgress(key, normalized);
-        }
-
-        /// <summary>
-        /// The post-player-menu calls route per method, like the persistent prompt: the probe is
-        /// the MethodInfo of the call being made, not some other seam of the external type.
-        /// Without Y4NGZUI the blocks land on the fallback stack in <see cref="UpgradeHUDManager"/>.
+        /// The post-player-menu calls route per method: the probe is the MethodInfo of the call
+        /// being made, not some other seam of the external type. Without Y4NGZUI the blocks land
+        /// on the fallback stack in <see cref="UpgradeHUDManager"/>.
         /// </summary>
         internal static void SetPostPlayerMenuPrompt(string key, string text)
         {
@@ -163,22 +122,27 @@ namespace Y4NGZUpgrades.Interactive.Hud
 
             _externalType = Type.GetType(ExternalTypeName, throwOnError: false);
             if (_externalType == null)
+            {
+                BridgeLog.Missing("Y4NGZUI", "Y4ngzPromptOverlay", "the Y4NGZUI prompt composer is skipped and the built-in prompt stack draws");
                 return;
+            }
 
-            const BindingFlags flags = BindingFlags.Static | BindingFlags.Public;
-            _refreshTheme = _externalType.GetMethod("RefreshTheme", flags);
-            _setPresentationVisible = _externalType.GetMethod("SetPresentationVisible", flags);
-            _setPersistentPrompt = _externalType.GetMethod("SetPersistentPrompt", flags);
-            _clearPersistentPrompt = _externalType.GetMethod("ClearPersistentPrompt", flags);
-            _setPostPlayerMenuPrompt = _externalType.GetMethod("SetPostPlayerMenuPrompt", flags);
-            _setPostPlayerMenuPromptLines =
-                _externalType.GetMethod("SetPostPlayerMenuPromptLines", flags);
-            _clearPostPlayerMenuPrompt = _externalType.GetMethod("ClearPostPlayerMenuPrompt", flags);
-            _setCursorTipOverride = _externalType.GetMethod("SetCursorTipOverride", flags);
-            _setPlayerMenuPromptProvider =
-                _externalType.GetMethod("SetPlayerMenuPromptProvider", flags);
-            _setHeldItemPromptSuppressionProbe =
-                _externalType.GetMethod("SetHeldItemPromptSuppressionProbe", flags);
+            _refreshTheme = Member("RefreshTheme");
+            _setPresentationVisible = Member("SetPresentationVisible");
+            _setPostPlayerMenuPrompt = Member("SetPostPlayerMenuPrompt");
+            _setPostPlayerMenuPromptLines = Member("SetPostPlayerMenuPromptLines");
+            _clearPostPlayerMenuPrompt = Member("ClearPostPlayerMenuPrompt");
+            _setCursorTipOverride = Member("SetCursorTipOverride");
+            _setPlayerMenuPromptProvider = Member("SetPlayerMenuPromptProvider");
+            _setHeldItemPromptSuppressionProbe = Member("SetHeldItemPromptSuppressionProbe");
+        }
+
+        private static MethodInfo Member(string name)
+        {
+            MethodInfo method = _externalType.GetMethod(name, BindingFlags.Static | BindingFlags.Public);
+            if (method == null)
+                BridgeLog.Missing("Y4NGZUI", "Y4ngzPromptOverlay." + name, "that prompt call is skipped or drawn by the built-in prompt stack");
+            return method;
         }
 
         private static void ClearResolution()
@@ -186,8 +150,6 @@ namespace Y4NGZUpgrades.Interactive.Hud
             _externalType = null;
             _refreshTheme = null;
             _setPresentationVisible = null;
-            _setPersistentPrompt = null;
-            _clearPersistentPrompt = null;
             _setPostPlayerMenuPrompt = null;
             _setPostPlayerMenuPromptLines = null;
             _clearPostPlayerMenuPrompt = null;
@@ -201,7 +163,7 @@ namespace Y4NGZUpgrades.Interactive.Hud
             if (method == null)
                 return;
             try { method.Invoke(null, arguments); }
-            catch { }
+            catch (Exception ex) { BridgeLog.Failed("Y4ngzPromptOverlay." + method.Name, "that prompt call is skipped", ex); }
         }
 
         private static string ResolvePlayerMenuPrompt()
@@ -216,8 +178,7 @@ namespace Y4NGZUpgrades.Interactive.Hud
             if (!shipSide || player.inTerminalMenu || player.isTypingChat)
                 return null;
 
-            return "Player Menu: [" + UpgradeInput.DisplayLabel(
-                Y4NGZUpgrades.Gui.Plugin.Keybinds?.PurchaseMenu, "P") + "]";
+            return PlayerMenuHint.GetPromptText();
         }
     }
 }

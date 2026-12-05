@@ -62,42 +62,75 @@ namespace Y4NGZUpgrades
 
     internal sealed class IsolationState
     {
-        internal const float ActivationDistance = 35f;
-        internal const float ReunionDistance = 25f;
-        internal const float ArmSeconds = 8f;
-        internal const float ReunionGraceSeconds = 2f;
+        internal const float TeammateRadius = 10f;
+        internal const float HomewardConeDegrees = 60f;
+        internal const float HomewardSpeedBonus = 0.10f;
+        private const double MinHomewardSpeed = 0.1;
+        private const double MinHomeDistance = 0.5;
+        // Float velocities make an exact 60-degree heading land a hair either side of cos(60).
+        private const double ConeTolerance = 1e-6;
+        private static readonly double HomewardConeCos = Math.Cos(HomewardConeDegrees * Math.PI / 180.0);
         internal bool Active { get; private set; }
-        private float _aloneSince = -1f;
-        private float _reunionSince = -1f;
 
         internal void Reset()
         {
             Active = false;
-            _aloneSince = _reunionSince = -1f;
         }
 
-        internal void Tick(float now, bool eligible, float nearestTeammate)
+        // A living same-side teammate at or within TeammateRadius ends isolation; no arming delay.
+        internal void Tick(bool eligible, float nearestLivingTeammate)
         {
-            if (!eligible) { Reset(); return; }
-            if (!Active)
-            {
-                if (nearestTeammate < ActivationDistance) _aloneSince = -1f;
-                else if (_aloneSince < 0f) _aloneSince = now;
-                else if (now - _aloneSince >= ArmSeconds) Active = true;
-                return;
-            }
-            if (nearestTeammate >= ReunionDistance) _reunionSince = -1f;
-            else if (_reunionSince < 0f) _reunionSince = now;
-            else if (now - _reunionSince >= ReunionGraceSeconds) Reset();
+            Active = eligible && nearestLivingTeammate > TeammateRadius;
         }
+
+        // roundInactive is true while in orbit or the ship is leaving.
+        internal static bool IsEligible(int tier, bool controlled, bool dead, bool inHangarShipRoom, bool roundInactive) =>
+            tier > 0 && controlled && !dead && !inHangarShipRoom && !roundInactive;
+
+        // A teammate on the other side of the facility doors never counts as nearby.
+        internal static float SameSideDistance(float distance, bool selfInside, bool teammateInside) =>
+            selfInside == teammateInside ? distance : float.PositiveInfinity;
+
+        internal static bool IsHeadingHome(float velocityX, float velocityZ, float toHomeX, float toHomeZ)
+        {
+            double speed = Math.Sqrt((double)velocityX * velocityX + (double)velocityZ * velocityZ);
+            double distance = Math.Sqrt((double)toHomeX * toHomeX + (double)toHomeZ * toHomeZ);
+            if (speed < MinHomewardSpeed || distance < MinHomeDistance)
+                return false;
+            double cos = ((double)velocityX * toHomeX + (double)velocityZ * toHomeZ) / (speed * distance);
+            return cos >= HomewardConeCos - ConeTolerance;
+        }
+    }
+
+    internal static class BuddySystemRules
+    {
+        internal const int OutlineTier = 2;
+
+        internal static bool ShouldOutlineTeammate(int buddyTier, float distance, float range, bool inLineOfSight) =>
+            buddyTier >= OutlineTier && distance <= range && !inLineOfSight;
     }
 
     internal static class SurvivalAbilityRules
     {
-        internal const float CloakCooldown = 90f;
-        internal static float CloakDuration(int tier) => tier <= 0 ? 0f : tier == 1 ? 3f : tier == 2 ? 4.5f : 6f;
         internal static float StaminaRecoveryBonus(int tier) => tier <= 0 ? 0f : tier >= 3 ? 0.5f : 0.25f;
-        internal static int ReduceIsolatedDamage(int damage, int tier, bool active) =>
-            damage <= 0 || !active || tier < 2 ? damage : (int)Math.Round(damage * 0.85, MidpointRounding.AwayFromZero);
+        internal static float IsolatedDamageReduction(int tier, bool active) => active && tier >= 2 ? 0.15f : 0f;
+
+        // Damage reductions never stack: the largest source applies.
+        internal static float LargestDamageReduction(float a, float b, float c, float d) =>
+            Math.Max(0f, Math.Min(1f, Math.Max(Math.Max(a, b), Math.Max(c, d))));
+
+        // Mitigates in fractions of a point and carries the remainder into the next hit, so a
+        // small percentage pays out exactly over time instead of rounding to nothing.
+        internal static int ApplyDamageReduction(int damage, float reduction, ref float carry)
+        {
+            if (damage <= 0 || reduction <= 0f)
+                return damage;
+            float mitigation = damage * reduction + carry;
+            int whole = (int)Math.Floor(mitigation);
+            if (whole > damage)
+                whole = damage;
+            carry = Math.Max(0f, Math.Min(1f, mitigation - whole));
+            return Math.Max(0, damage - whole);
+        }
     }
 }

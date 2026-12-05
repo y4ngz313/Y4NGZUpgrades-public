@@ -10,8 +10,8 @@ namespace Y4NGZUpgrades.Patches
 {
     /// <summary>
     /// Broadcasts a small set of upgrade tiers to every peer so that server-side effects
-    /// (Chameleon camera detection, Scavenger fuel deposits) can resolve the tier of an
-    /// arbitrary player. Upgrade state is otherwise client-local.
+    /// (such as Chameleon camera detection) can resolve the tier of an arbitrary player.
+    /// Upgrade state is otherwise client-local.
     /// Modeled on <see cref="ExtraSlotManager"/>.
     /// </summary>
     internal static class UpgradeTierSync
@@ -20,64 +20,57 @@ namespace Y4NGZUpgrades.Patches
         private const string MSG_SET_CLIENT = "Y4NGZUpgradeTier.SetClientRpc";
         private const string MSG_REQUEST_ALL_SERVER = "Y4NGZUpgradeTier.RequestAllServerRpc";
         private const string MSG_SYNC_ALL_CLIENT = "Y4NGZUpgradeTier.SyncAllClientRpc";
-        // Raised from 3 when Sprinter sold five levels. Only a validation bound, kept so a host
-        // still relays every value an older peer publishes. Indices 10 and 11 are 0/1
-        // capabilities and sit well inside it.
+        // Raised from 3 when Sprinter sold five levels. Keep the validation bound for older peers.
+        // Index 10 carries the Field Mechanic capability level 0-2 inside it; retired slots are
+        // rejected independently and surviving indices retain their wire format.
         private const byte MaxSyncedTier = 5;
 
-        // Wire format uses the array index instead of the id string; append only. Never reorder:
-        // an older peer reads index 2 as Veteran whatever this build calls it.
+        // Wire format uses the array index instead of the id string; append only. Never reorder,
+        // remove or reuse a retired slot, even when its native perk no longer exists.
         private static readonly string[] SyncedUpgradeIds =
         {
             ChameleonUpgrade.UPGRADE_ID,
             ScavengerUpgrade.UPGRADE_ID,
-            QuotaGuardUpgrade.UPGRADE_ID,
+            "quota_guard", // Retired index 2 (#701).
             TurretHackerUpgrade.UPGRADE_ID,
             FieldOperationsUpgrade.UPGRADE_ID,
             NativeFistsUpgrade.UPGRADE_ID,
             // Appended: every one of these is consumed by a host-resolved effect, so the host has
             // to know a client's tier (F-INFRA-4, F-GHOST-1).
             LightFeetUpgrade.UPGRADE_ID,
-            // Retired slot (#435), see RetiredSprinterRankIndex: kept so index 8 onward keep their
-            // wire positions, but this build neither publishes nor reads it.
-            SprinterUpgrade.UPGRADE_ID,
+            "physical_conditioning", // Retired index 7 (#435).
             DeathboundUpgrade.UPGRADE_ID,
             InspireUpgrade.UPGRADE_ID,
-            // #435: a CAPABILITY, not a rank. The host can no longer authorise a turret hack from
-            // the synced Field Mechanic rank, because full rank 2 must be refused while unique
-            // rank 2 must be accepted, and neither peer may read the other's preference. Index 9
-            // and below keep their existing meanings; an older peer simply never sends this one,
-            // and an absent entry reads 0, which is "not authorised".
+            // #435: a CAPABILITY, not a rank: the Field Mechanic capability level 0-2
+            // (TurretHackerUpgrade.GetCapabilityLevel: 1 doors, 2 ship battery). Ship Systems
+            // authorises a battery repair from it, never from the host's own state. Index 9 and
+            // below keep their existing meanings. A peer older than #435 never sends this one and
+            // reads as 0. A peer older than #806 publishes 0-3, where 2 was the turret; 2 or more
+            // reads as the battery here, which its save also owns once updated (#806 loads full
+            // rank 2 and unique rank 1 as rank 2).
             TurretHackerUpgrade.TURRET_HACK_CAPABILITY_ID,
-            // #435: Sprinter rank 3's quiet footsteps, which the host applies to every remote
-            // footstep. The same capability rule as index 10: an older peer never sends it and
-            // reads 0, so a mixed lobby can only under-reduce, never grant the reduction to an
-            // old-ladder rank.
-            SprinterUpgrade.QUIET_FOOTSTEPS_CAPABILITY_ID,
+            "sprinter_quiet_footsteps", // Retired index 11 (#701).
             CourierDroneUpgrade.UPGRADE_ID,
+            // The host checks the Supervisor walkie sender's tier.
+            CommandNetUpgrade.UPGRADE_ID,
         };
 
-        /// <summary>
-        /// Index 7 carried the Sprinter rank on the old five-rank ladder, where the footstep
-        /// reduction was rank 4. The fresh three-rank ladder moves it to rank 3, and a bare rank
-        /// cannot say which ladder a peer is on, so the consumer reads index 11 instead. Publishing
-        /// the new rank here would be state nobody on this build reads, and an older host would
-        /// mistake it for its own ladder.
-        /// </summary>
+        // Retired slots are never published, accepted from peers or read as owned ranks.
+        private const int RetiredQuotaGuardIndex = 2;
         private const int RetiredSprinterRankIndex = 7;
+        private const int RetiredQuietFootstepsIndex = 11;
 
         // (clientId, syncedIndex) -> tier
         private static readonly Dictionary<(ulong, int), byte> tiersByClient = new Dictionary<(ulong, int), byte>();
-        private static bool handlersRegistered;
-        private static NetworkManager registeredNetworkManager;
         private static bool upgradesChangedHooked;
+        private static bool _messagesRegistered;
 
         // - Public API -
 
         public static int GetTier(ulong clientId, string upgradeId)
         {
             int index = IndexOf(upgradeId);
-            if (index < 0)
+            if (index < 0 || IsRetiredIndex(index))
                 return 0;
 
             // The local player's own tiers never need the network round-trip.
@@ -88,25 +81,12 @@ namespace Y4NGZUpgrades.Patches
             return tiersByClient.TryGetValue((clientId, index), out byte tier) ? tier : 0;
         }
 
-        public static void RegisterNetworkHandlers()
+        internal static void RegisterNetworkMessages(NetworkManager network)
         {
-            NetworkManager networkManager = NetworkManager.Singleton;
-            CustomMessagingManager mgr = networkManager?.CustomMessagingManager;
-            if (networkManager == null || mgr == null)
-                return;
-
-            // Netcode drops the CustomMessagingManager on shutdown and builds a fresh one for the
-            // next host/join, so the latch alone would leave a second lobby deaf. Comparing the
-            // manager instance re-registers exactly once per NetworkManager and never twice for
-            // the same one, which is what makes repeated ResetShip calls safe.
-            if (handlersRegistered && ReferenceEquals(registeredNetworkManager, networkManager))
-                return;
-            if (handlersRegistered)
-                UnregisterNetworkHandlers();
-
+            CustomMessagingManager mgr = network.CustomMessagingManager;
             try
             {
-                if (networkManager.IsServer)
+                if (network.IsServer)
                 {
                     mgr.RegisterNamedMessageHandler(MSG_SET_SERVER, OnSetTierServerRpc);
                     mgr.RegisterNamedMessageHandler(MSG_REQUEST_ALL_SERVER, OnRequestAllServerRpc);
@@ -115,29 +95,25 @@ namespace Y4NGZUpgrades.Patches
                 mgr.RegisterNamedMessageHandler(MSG_SET_CLIENT, OnSetTierClientRpc);
                 mgr.RegisterNamedMessageHandler(MSG_SYNC_ALL_CLIENT, OnSyncAllClientRpc);
 
-                handlersRegistered = true;
-                registeredNetworkManager = networkManager;
                 Plugin.Log?.LogInfo("UpgradeTierSync: network handlers registered.");
             }
-            catch (Exception e)
+            finally
             {
-                handlersRegistered = false;
-                registeredNetworkManager = null;
-                Plugin.Log?.LogError($"UpgradeTierSync: handler registration failed: {e}");
+                if (!upgradesChangedHooked)
+                {
+                    Y4NGZUpgradeManager.UpgradesChanged += BroadcastLocalTiers;
+                    upgradesChangedHooked = true;
+                }
             }
 
-            if (!upgradesChangedHooked)
-            {
-                Y4NGZUpgradeManager.UpgradesChanged += BroadcastLocalTiers;
-                upgradesChangedHooked = true;
-            }
+            _messagesRegistered = true;
         }
 
         public static void BroadcastLocalTiers()
         {
             try
             {
-                if (!handlersRegistered)
+                if (!_messagesRegistered)
                     return;
 
                 PlayerControllerB local = StartOfRound.Instance?.localPlayerController;
@@ -147,7 +123,7 @@ namespace Y4NGZUpgrades.Patches
 
                 for (int i = 0; i < SyncedUpgradeIds.Length; i++)
                 {
-                    if (i != RetiredSprinterRankIndex)
+                    if (!IsRetiredIndex(i))
                         SendTier(local.actualClientId, i, (byte)GetLocalTier(i));
                 }
             }
@@ -171,19 +147,17 @@ namespace Y4NGZUpgrades.Patches
         public static void Clear()
         {
             tiersByClient.Clear();
-            UnregisterNetworkHandlers();
+            _messagesRegistered = false;
         }
 
         /// <summary>
-        /// Ship reset (crew wipe) drops the cached table but must NOT drop the handlers: nothing
-        /// re-registers them mid-session, so unregistering here used to leave every consumer
-        /// reading tier 0 for the rest of the lobby. Every peer runs this same postfix, so each
-        /// one re-publishes its own tiers and the table repopulates within a round-trip.
+        /// Ship reset (crew wipe) drops the cached table but keeps the handlers registered. Every
+        /// peer runs this on ship reset, so each one re-publishes its own tiers and the table
+        /// repopulates within a round-trip.
         /// </summary>
         public static void ResetForNewCycle()
         {
             tiersByClient.Clear();
-            RegisterNetworkHandlers();
             BroadcastLocalTiers();
             RequestAllFromServer();
         }
@@ -201,24 +175,28 @@ namespace Y4NGZUpgrades.Patches
             return -1;
         }
 
+        private static bool IsRetiredIndex(int index)
+        {
+            return index == RetiredQuotaGuardIndex || index == RetiredSprinterRankIndex
+                || index == RetiredQuietFootstepsIndex;
+        }
+
         private static int GetLocalTier(int index)
         {
             switch (SyncedUpgradeIds[index])
             {
                 case ChameleonUpgrade.UPGRADE_ID: return ChameleonUpgrade.GetTier();
                 case ScavengerUpgrade.UPGRADE_ID: return ScavengerUpgrade.GetTier();
-                case QuotaGuardUpgrade.UPGRADE_ID: return QuotaGuardUpgrade.GetTier();
                 case TurretHackerUpgrade.UPGRADE_ID: return TurretHackerUpgrade.GetTier();
                 case FieldOperationsUpgrade.UPGRADE_ID: return FieldOperationsUpgrade.GetTier();
                 case NativeFistsUpgrade.UPGRADE_ID: return NativeFistsUpgrade.GetTier();
                 case LightFeetUpgrade.UPGRADE_ID: return LightFeetUpgrade.GetTier();
                 case TurretHackerUpgrade.TURRET_HACK_CAPABILITY_ID:
-                    return TurretHackerUpgrade.CanHackTurrets() ? 1 : 0;
-                case SprinterUpgrade.QUIET_FOOTSTEPS_CAPABILITY_ID:
-                    return SprinterUpgrade.HasQuietFootsteps() ? 1 : 0;
+                    return TurretHackerUpgrade.GetCapabilityLevel();
                 case DeathboundUpgrade.UPGRADE_ID: return DeathboundUpgrade.GetTier();
                 case InspireUpgrade.UPGRADE_ID: return InspireUpgrade.GetTier();
                 case CourierDroneUpgrade.UPGRADE_ID: return CourierDroneUpgrade.GetTier();
+                case CommandNetUpgrade.UPGRADE_ID: return CommandNetUpgrade.GetTier();
                 default: return 0;
             }
         }
@@ -263,8 +241,18 @@ namespace Y4NGZUpgrades.Patches
                 reader.ReadValueSafe(out ulong clientId);
                 reader.ReadValueSafe(out byte index);
                 reader.ReadValueSafe(out byte tier);
-                if (clientId != senderId || index >= SyncedUpgradeIds.Length || tier > MaxSyncedTier)
+                if (clientId != senderId)
+                {
+                    DropTierMessage("OnSetTierServerRpc", "client id differs from sender", senderId, clientId, index, tier);
                     return;
+                }
+
+                string rejection = TierRejection(index, tier);
+                if (rejection != null)
+                {
+                    DropTierMessage("OnSetTierServerRpc", rejection, senderId, clientId, index, tier);
+                    return;
+                }
 
                 tiersByClient[(clientId, index)] = tier;
                 SendSetToAllClients(clientId, index, tier);
@@ -277,17 +265,25 @@ namespace Y4NGZUpgrades.Patches
 
         private static void OnSetTierClientRpc(ulong senderId, FastBufferReader reader)
         {
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer ||
-                senderId != NetworkManager.ServerClientId)
+            if (NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer)
                 return;
+            if (senderId != NetworkManager.ServerClientId)
+            {
+                DropTierMessage("OnSetTierClientRpc", "sender is not the server", senderId, senderId, -1, -1);
+                return;
+            }
 
             try
             {
                 reader.ReadValueSafe(out ulong clientId);
                 reader.ReadValueSafe(out byte index);
                 reader.ReadValueSafe(out byte tier);
-                if (index >= SyncedUpgradeIds.Length || tier > MaxSyncedTier)
+                string rejection = TierRejection(index, tier);
+                if (rejection != null)
+                {
+                    DropTierMessage("OnSetTierClientRpc", rejection, senderId, clientId, index, tier);
                     return;
+                }
 
                 tiersByClient[(clientId, index)] = tier;
             }
@@ -326,20 +322,40 @@ namespace Y4NGZUpgrades.Patches
 
         private static void OnSyncAllClientRpc(ulong senderId, FastBufferReader reader)
         {
-            if (NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer ||
-                senderId != NetworkManager.ServerClientId)
+            if (NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer)
                 return;
+            if (senderId != NetworkManager.ServerClientId)
+            {
+                DropTierMessage("OnSyncAllClientRpc", "sender is not the server", senderId, senderId, -1, -1);
+                return;
+            }
 
             try
             {
                 reader.ReadValueSafe(out short count);
+                int skipped = 0;
                 for (int i = 0; i < count; i++)
                 {
                     reader.ReadValueSafe(out ulong clientId);
                     reader.ReadValueSafe(out byte index);
                     reader.ReadValueSafe(out byte tier);
-                    if (index < SyncedUpgradeIds.Length && tier <= MaxSyncedTier)
+                    string rejection = TierRejection(index, tier);
+                    if (rejection == null)
+                    {
                         tiersByClient[(clientId, index)] = tier;
+                        continue;
+                    }
+
+                    skipped++;
+                    Plugin.Log?.LogDebug($"[Y4NGZUpgrades.TierSync] OnSyncAllClientRpc skipped entry: {rejection}; client {clientId}, index {index}, tier {tier}.");
+                }
+
+                if (skipped > 0 && LogGate.Once("Y4NGZUpgrades.TierSync.OnSyncAllClientRpc.entries:" + senderId))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZUpgrades.TierSync] OnSyncAllClientRpc skipped {skipped} of {count} entries from client {senderId} " +
+                        "(index out of range, retired index or tier above the maximum); those peers' upgrade tiers stay at 0 for host-resolved effects; " +
+                        "check every peer runs the same Y4NGZUpgrades version.");
                 }
             }
             catch (Exception e)
@@ -348,34 +364,25 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        private static void UnregisterNetworkHandlers()
+        private static string TierRejection(int index, int tier)
         {
-            if (!handlersRegistered)
+            if (index >= SyncedUpgradeIds.Length)
+                return "index out of range";
+            if (IsRetiredIndex(index))
+                return "retired index";
+            return tier > MaxSyncedTier ? "tier above the maximum" : null;
+        }
+
+        private static void DropTierMessage(string handler, string check, ulong senderId, ulong clientId, int index, int tier)
+        {
+            if (!LogGate.Once("Y4NGZUpgrades.TierSync." + handler + "." + check + ":" + senderId + ":" + index))
                 return;
 
-            NetworkManager networkManager = registeredNetworkManager ?? NetworkManager.Singleton;
-            CustomMessagingManager mgr = networkManager?.CustomMessagingManager;
-            if (mgr != null)
-            {
-                try
-                {
-                    if (networkManager.IsServer)
-                    {
-                        mgr.UnregisterNamedMessageHandler(MSG_SET_SERVER);
-                        mgr.UnregisterNamedMessageHandler(MSG_REQUEST_ALL_SERVER);
-                    }
-
-                    mgr.UnregisterNamedMessageHandler(MSG_SET_CLIENT);
-                    mgr.UnregisterNamedMessageHandler(MSG_SYNC_ALL_CLIENT);
-                }
-                catch (Exception e)
-                {
-                    Plugin.Log?.LogWarning($"UpgradeTierSync: handler unregister failed: {e.Message}");
-                }
-            }
-
-            handlersRegistered = false;
-            registeredNetworkManager = null;
+            string upgrade = index >= 0 && index < SyncedUpgradeIds.Length ? " (" + SyncedUpgradeIds[index] + ")" : string.Empty;
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZUpgrades.TierSync] {handler} dropped a tier message: {check}; sender client {senderId}, subject client {clientId}, " +
+                $"index {index}{upgrade}, tier {tier}; that peer's upgrade tier is not applied for host-resolved effects this round; " +
+                "check every peer runs the same Y4NGZUpgrades version.");
         }
     }
 
@@ -388,7 +395,6 @@ namespace Y4NGZUpgrades.Patches
         {
             try
             {
-                UpgradeTierSync.RegisterNetworkHandlers();
                 UpgradeTierSync.BroadcastLocalTiers();
                 UpgradeTierSync.RequestAllFromServer();
             }
@@ -398,9 +404,7 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "ResetShip")]
-        [HarmonyPostfix]
-        private static void AfterResetShip()
+        internal static void OnRunReset()
         {
             try
             {
@@ -412,9 +416,7 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void AfterDisconnect()
+        internal static void OnDisconnected()
         {
             try
             {

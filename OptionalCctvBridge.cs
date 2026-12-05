@@ -20,7 +20,7 @@ namespace Y4NGZUpgrades
         private const string ObjectiveApiTypeName =
             "Y4NGZCompany.Contracts._Shared.MoonContractObjectiveMarkerApi, Y4NGZCompany";
 
-        // F-TABLET-11: the MAINFRAME tab reads these every row rebuild (~10 Hz x N cameras), and
+        // F-TABLET-11: the OPS tab reads these every row rebuild (~10 Hz x N cameras), and
         // Type.GetType + GetMethod/GetProperty are not free. Resolutions are cached; a *failed*
         // type lookup is deliberately not cached, because the CCTV plugin's assembly may not be
         // loaded yet the first time a read happens. Member lookups are cached either way: once the
@@ -47,7 +47,42 @@ namespace Y4NGZUpgrades
             if (!OptionalPluginCapabilities.LethalCctv)
                 return null;
             cache = Type.GetType(assemblyQualifiedName, throwOnError: false);
+            if (cache == null)
+                WarnOnce("type:" + assemblyQualifiedName, $"LethalCCTV is installed but {assemblyQualifiedName} was not found; the field tablet's CCTV panel reads nothing from it");
             return cache;
+        }
+
+        /// <summary>
+        /// One Warning per key for the session, for a LethalCCTV or Contracted member that is
+        /// present but not shaped as this bridge expects; the exception detail goes to Debug.
+        /// A missing plugin never reaches here.
+        /// </summary>
+        private static void WarnOnce(string key, string message, Exception detail = null)
+        {
+            if (!LogGate.Once("Y4NGZUpgrades.Cctv." + key, LogScope.Session))
+                return;
+
+            Plugin.Log?.LogWarning(
+                "[Y4NGZUpgrades.Cctv] " + message + "; check that the LethalCCTV and Contracted versions match this Upgrades build.");
+            if (detail != null)
+                Plugin.Log?.LogDebug("[Y4NGZUpgrades.Cctv] " + key + ": " + detail);
+        }
+
+        private static void WarnMember(Type type, string name, Exception detail)
+        {
+            WarnOnce(
+                "member:" + type.FullName + "." + name,
+                $"{type.FullName}.{name} was not found{(detail == null ? string.Empty : " (" + detail.GetType().Name + ")")}; the read that needs it returns nothing",
+                detail);
+        }
+
+        private static void WarnCall(Type owner, string name, Exception thrown)
+        {
+            Exception inner = thrown.GetBaseException();
+            WarnOnce(
+                "call:" + owner.FullName + "." + name,
+                $"{owner.FullName}.{name} threw {inner.GetType().Name}: {inner.Message}; the read that needs it returns nothing",
+                thrown);
         }
 
         internal static bool InstallDetectionTimeMultiplierProvider(Func<PlayerControllerB, float> provider)
@@ -76,8 +111,9 @@ namespace Y4NGZUpgrades
                     return true;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Plugin.Log?.LogDebug("[Y4NGZUpgrades.Cctv] Setting DetectionTimeMultiplierProvider threw: " + ex);
             }
 
             return false;
@@ -125,13 +161,11 @@ namespace Y4NGZUpgrades
         }
 
         /// <summary>
-        /// Review pass: reports whether the alarm operation actually reached the mainframe. This
-        /// used to return void and bail silently when <c>MainframeSupport.Active</c> was null, and
-        /// <see cref="InvokeInstance"/> swallows every exception - so the caller's try/catch could
-        /// never fire and the tablet always reported ALARM SET, eating its cooldown, even with no
-        /// mainframe on the moon. Both entry points are void members, so a null return value
-        /// carries no information; the signal is whether the support instance exists, the method
-        /// resolved, and the call completed.
+        /// Reports whether the alarm operation actually reached the mainframe: false when there is no
+        /// mainframe on the moon, the method did not resolve or the call threw, so the tablet never
+        /// reports ALARM SET for an alarm that was not raised. Both entry points are void members, so
+        /// a null return value carries no information; the signal is whether the support instance
+        /// exists, the method resolved, and the call completed.
         /// </summary>
         internal static bool ApplyAlarmOperation(byte operation, byte silenceOperation)
         {
@@ -154,7 +188,7 @@ namespace Y4NGZUpgrades
         /// <summary>
         /// F-TABLET-2: maps a CCTVCamera behaviour picked up by the SCAN-tab splice raycast back to
         /// the CameraIndex that CctvSupportApi.TryDisableCamera / IsCameraDisabled take, so the
-        /// splice can route through the same host path the MAINFRAME CAMERAS list uses. Prefers the
+        /// splice can route through the same host path the OPS CAMERAS list uses. Prefers the
         /// camera's own CameraIndex and falls back to the security registry entry.
         /// </summary>
         internal static bool TryResolveCameraId(Component camera, out int cameraId)
@@ -163,7 +197,7 @@ namespace Y4NGZUpgrades
             if (camera == null || !OptionalPluginCapabilities.LethalCctv)
                 return false;
 
-            if (ReadInstanceMember(camera, "CameraIndex") is int index)
+            if (ReadInstanceMember(camera, "CameraIndex", optional: true) is int index)
             {
                 cameraId = index;
                 return true;
@@ -202,7 +236,11 @@ namespace Y4NGZUpgrades
                 return;
 
             if (_objectiveApiType == null)
+            {
                 _objectiveApiType = Type.GetType(ObjectiveApiTypeName, throwOnError: false);
+                if (_objectiveApiType == null)
+                    WarnOnce("type:" + ObjectiveApiTypeName, $"Contracted is installed but {ObjectiveApiTypeName} was not found; Command Net shows no contract objective markers");
+            }
             object markers = InvokeStatic(_objectiveApiType, "GetActiveMarkers", null);
             if (!(markers is IEnumerable enumerable))
                 return;
@@ -254,19 +292,23 @@ namespace Y4NGZUpgrades
                 return cached;
 
             MethodInfo method = null;
+            Exception failure = null;
             try
             {
                 method = type.GetMethod(name, flags);
             }
-            catch
+            catch (Exception ex)
             {
+                failure = ex;
             }
+            if (method == null)
+                WarnMember(type, name, failure);
             MethodCache[key] = method;
             return method;
         }
 
         private static MemberInfo ResolveMember(Type type, string name, BindingFlags flags,
-            Dictionary<string, MemberInfo> cache)
+            Dictionary<string, MemberInfo> cache, bool optional = false)
         {
             if (type == null)
                 return null;
@@ -275,13 +317,17 @@ namespace Y4NGZUpgrades
                 return cached;
 
             MemberInfo member = null;
+            Exception failure = null;
             try
             {
                 member = (MemberInfo)type.GetProperty(name, flags) ?? type.GetField(name, flags);
             }
-            catch
+            catch (Exception ex)
             {
+                failure = ex;
             }
+            if (member == null && (!optional || failure != null))
+                WarnMember(type, name, failure);
             cache[key] = member;
             return member;
         }
@@ -295,8 +341,9 @@ namespace Y4NGZUpgrades
                 if (member is FieldInfo field)
                     return field.GetValue(instance);
             }
-            catch
+            catch (Exception ex)
             {
+                WarnCall(member.DeclaringType, member.Name, ex);
             }
             return null;
         }
@@ -311,15 +358,16 @@ namespace Y4NGZUpgrades
             {
                 return method.Invoke(null, arguments);
             }
-            catch
+            catch (Exception ex)
             {
+                WarnCall(method.DeclaringType, method.Name, ex);
                 return null;
             }
         }
 
         /// <summary>
-        /// Review pass: the <see cref="InvokeInstance"/> shape for a void member, where a null
-        /// return value means nothing. True only when the method resolved and the call completed.
+        /// The instance-method shape for a void member, where a null return value means nothing.
+        /// True only when the method resolved and the call completed.
         /// </summary>
         private static bool TryInvokeInstanceVoid(object instance, string name, object[] arguments)
         {
@@ -334,27 +382,10 @@ namespace Y4NGZUpgrades
                 method.Invoke(instance, arguments);
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                WarnCall(method.DeclaringType, method.Name, ex);
                 return false;
-            }
-        }
-
-        private static object InvokeInstance(object instance, string name, object[] arguments)
-        {
-            if (instance == null)
-                return null;
-            MethodInfo method = ResolveMethod(
-                instance.GetType(), name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (method == null)
-                return null;
-            try
-            {
-                return method.Invoke(instance, arguments);
-            }
-            catch
-            {
-                return null;
             }
         }
 
@@ -368,7 +399,7 @@ namespace Y4NGZUpgrades
                 null);
         }
 
-        private static object ReadInstanceMember(object instance, string name)
+        private static object ReadInstanceMember(object instance, string name, bool optional = false)
         {
             if (instance == null)
                 return null;
@@ -376,7 +407,7 @@ namespace Y4NGZUpgrades
                 ResolveMember(
                     instance.GetType(), name,
                     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                    InstanceMemberCache),
+                    InstanceMemberCache, optional),
                 instance);
         }
     }

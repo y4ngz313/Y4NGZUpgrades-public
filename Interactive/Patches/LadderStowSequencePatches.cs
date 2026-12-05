@@ -439,13 +439,9 @@ namespace Y4NGZUpgrades.Interactive.Patches
                 CancelPendingSequence("death");
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void CancelPendingOnRoundEnd() => CancelPendingSequence("round-end");
+        internal static void OnEndOfGame() => CancelPendingSequence("round-end");
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void CancelPendingOnDisconnect() => CancelPendingSequence("disconnect");
+        internal static void OnDisconnected() => CancelPendingSequence("disconnect");
 
         private static void CancelPendingSequence(string reason)
         {

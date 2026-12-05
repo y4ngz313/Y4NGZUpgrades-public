@@ -7,8 +7,8 @@ namespace Y4NGZUpgrades.Config
 {
     /// <summary>
     /// Read-only view of a BepInEx TOML config. It intentionally understands only the simple
-    /// section/key/value shape BepInEx itself writes; that is enough to migrate live values out of
-    /// the former monolithic config without binding (and therefore regenerating) obsolete keys.
+    /// section/key/value shape BepInEx itself writes; that is enough to read what a file held at
+    /// startup without binding (and therefore regenerating) keys that moved.
     /// </summary>
     internal sealed class LegacyConfigDocument
     {
@@ -122,17 +122,5 @@ namespace Y4NGZUpgrades.Config
         {
             return (section ?? string.Empty).Trim() + "\n" + (key ?? string.Empty).Trim();
         }
-    }
-
-    internal readonly struct LegacyConfigKey
-    {
-        internal LegacyConfigKey(string section, string key)
-        {
-            Section = section ?? string.Empty;
-            Key = key ?? string.Empty;
-        }
-
-        internal string Section { get; }
-        internal string Key { get; }
     }
 }

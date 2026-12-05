@@ -3,22 +3,16 @@ using System.Collections.Generic;
 using GameNetcodeStuff;
 using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
 using Y4NGZUpgrades.UITheme;
 
 namespace Y4NGZUpgrades.HUD
 {
     /// <summary>
-    /// Fallback prompt renderers for when the optional Y4NGZUI composer is absent: the single
-    /// persistent interaction prompt (hold-hacks) and the post-player-menu control stack.
+    /// Fallback renderer for the post-player-menu control stack when the optional Y4NGZUI
+    /// composer is absent.
     /// </summary>
     internal static class UpgradeHUDManager
     {
-        private const float PromptWidth = 560f;
-        private const float PromptHeight = 26f;
-        private const float PromptOffsetY = -108f;
-        private const float PromptFillWidth = 190f;
-
         // Post-player-menu stack. Placement and type match Y4NGZUI's prompt overlay (top-right
         // column, 1080-referenced units) so a profile without Y4NGZUI reads the same.
         private const int StackMaxLines = 12;
@@ -36,14 +30,6 @@ namespace Y4NGZUpgrades.HUD
         private const float StackFadeDuration = 0.55f;
         private const float StackTickInterval = 0.1f;
         private const float ReferenceHeight = 1080f;
-
-        private static GameObject _promptRoot;
-        private static TextMeshProUGUI _promptLabel;
-        private static Image _promptFill;
-        private static Sprite _whiteFillSprite;
-        private static readonly List<string> PromptOrder = new List<string>();
-        private static readonly Dictionary<string, string> PromptLines =
-            new Dictionary<string, string>(StringComparer.Ordinal);
 
         private static readonly List<string> StackKeys = new List<string>();
         private static readonly Dictionary<string, string[]> StackBlocks =
@@ -69,45 +55,14 @@ namespace Y4NGZUpgrades.HUD
 
         internal static void RefreshTheme()
         {
-            if (_promptLabel != null) _promptLabel.color = WithAlpha(UiTheme.Accent, _promptLabel.color.a);
-            if (_promptFill != null) _promptFill.color = WithAlpha(UiTheme.Accent, _promptFill.color.a);
             if (_stackRows == null) return;
             for (int i = 0; i < _stackRows.Length; i++)
                 if (_stackRows[i] != null) _stackRows[i].color = UiTheme.Accent;
         }
 
-        internal static void SetPersistentPrompt(string key, string text)
-        {
-            if (string.IsNullOrEmpty(key)) return;
-            if (string.IsNullOrEmpty(text)) { ClearPersistentPrompt(key); return; }
-            if (PromptLines.TryGetValue(key, out string current) && string.Equals(current, text, StringComparison.Ordinal))
-            {
-                EnsurePromptVisible();
-                return;
-            }
-            if (!PromptLines.ContainsKey(key)) PromptOrder.Add(key);
-            PromptLines[key] = text;
-            RefreshPersistentPrompt();
-        }
-
-        internal static void ClearPersistentPrompt(string key)
-        {
-            if (string.IsNullOrEmpty(key) || !PromptLines.Remove(key)) return;
-            PromptOrder.Remove(key);
-            if (_promptFill != null) _promptFill.fillAmount = 0f;
-            RefreshPersistentPrompt();
-        }
-
-        /// <summary>Drops every fallback prompt and destroys both renderers.</summary>
+        /// <summary>Drops every fallback block and destroys the stack renderer.</summary>
         internal static void ClearAll()
         {
-            PromptLines.Clear();
-            PromptOrder.Clear();
-            if (_promptRoot != null) UnityEngine.Object.Destroy(_promptRoot);
-            _promptRoot = null;
-            _promptLabel = null;
-            _promptFill = null;
-
             StackKeys.Clear();
             StackBlocks.Clear();
             StackLines.Clear();
@@ -120,18 +75,6 @@ namespace Y4NGZUpgrades.HUD
             _stackRoot = null;
             _stackGroup = null;
             _stackRows = null;
-        }
-
-        internal static void SetPersistentPromptProgress(string key, float normalized)
-        {
-            if (string.IsNullOrEmpty(key)) return;
-            normalized = Mathf.Clamp01(normalized);
-            if (_promptFill != null && PromptLines.ContainsKey(key)) _promptFill.fillAmount = normalized;
-            if (normalized <= 0f) return;
-            HUDManager hud = HUDManager.Instance;
-            if (hud == null) return;
-            hud.holdFillAmount = normalized;
-            if (hud.holdInteractionFillAmount != null) hud.holdInteractionFillAmount.fillAmount = normalized;
         }
 
         /// <summary>Single-line block; null or whitespace clears the key (Y4NGZUI's contract).</summary>
@@ -199,74 +142,6 @@ namespace Y4NGZUpgrades.HUD
             if (string.IsNullOrEmpty(key)) return;
             bool changed = holdOpen ? StackHoldOpenKeys.Add(key) : StackHoldOpenKeys.Remove(key);
             if (changed) RefreshStackHold();
-        }
-
-        private static void EnsurePromptVisible()
-        {
-            if (_promptRoot == null) RefreshPersistentPrompt();
-            else if (!_promptRoot.activeSelf) _promptRoot.SetActive(true);
-        }
-
-        private static void RefreshPersistentPrompt()
-        {
-            if (PromptLines.Count == 0)
-            {
-                if (_promptRoot != null) _promptRoot.SetActive(false);
-                return;
-            }
-            if (!EnsurePromptElement()) return;
-            _promptLabel.text = string.Join("\n", PromptOrder.ConvertAll(key => PromptLines[key]).ToArray());
-            _promptRoot.SetActive(true);
-        }
-
-        private static bool EnsurePromptElement()
-        {
-            if (_promptRoot != null && _promptLabel != null && _promptFill != null) return true;
-            Canvas canvas = HUDManager.Instance?.playerScreenTexture?.canvas;
-            if (canvas == null) return false;
-            if (_promptRoot != null) UnityEngine.Object.Destroy(_promptRoot);
-
-            _promptRoot = new GameObject("UpgradePromptFallback");
-            _promptRoot.transform.SetParent(canvas.transform, false);
-            RectTransform root = _promptRoot.AddComponent<RectTransform>();
-            root.anchorMin = root.anchorMax = root.pivot = new Vector2(.5f, .5f);
-            root.sizeDelta = new Vector2(PromptWidth, PromptHeight);
-            root.anchoredPosition = new Vector2(0f, PromptOffsetY);
-
-            _promptLabel = new GameObject("Label").AddComponent<TextMeshProUGUI>();
-            _promptLabel.transform.SetParent(_promptRoot.transform, false);
-            if (HUDManager.Instance.clockNumber != null) _promptLabel.font = HUDManager.Instance.clockNumber.font;
-            _promptLabel.fontSize = 13f;
-            _promptLabel.alignment = TextAlignmentOptions.Center;
-            _promptLabel.enableWordWrapping = true;
-            _promptLabel.raycastTarget = false;
-            RectTransform label = _promptLabel.rectTransform;
-            label.anchorMin = Vector2.zero; label.anchorMax = Vector2.one;
-            label.offsetMin = new Vector2(0f, 6f); label.offsetMax = Vector2.zero;
-
-            GameObject track = new GameObject("HoldTrack");
-            track.transform.SetParent(_promptRoot.transform, false);
-            RectTransform trackRect = track.AddComponent<RectTransform>();
-            trackRect.anchorMin = trackRect.anchorMax = new Vector2(.5f, 0f);
-            trackRect.pivot = new Vector2(.5f, 0f);
-            trackRect.sizeDelta = new Vector2(PromptFillWidth, 3f);
-            Image trackImage = track.AddComponent<Image>();
-            trackImage.sprite = WhiteFillSprite;
-            trackImage.color = new Color(0f, 0f, 0f, .45f);
-
-            GameObject fill = new GameObject("HoldFill");
-            fill.transform.SetParent(track.transform, false);
-            RectTransform fillRect = fill.AddComponent<RectTransform>();
-            fillRect.anchorMin = Vector2.zero; fillRect.anchorMax = Vector2.one;
-            fillRect.offsetMin = Vector2.zero; fillRect.offsetMax = Vector2.zero;
-            _promptFill = fill.AddComponent<Image>();
-            _promptFill.sprite = WhiteFillSprite;
-            _promptFill.type = Image.Type.Filled;
-            _promptFill.fillMethod = Image.FillMethod.Horizontal;
-            _promptFill.fillOrigin = (int)Image.OriginHorizontal.Left;
-            _promptFill.raycastTarget = false;
-            RefreshTheme();
-            return true;
         }
 
         private static void StoreStackBlock(string key, string[] block)
@@ -538,14 +413,35 @@ namespace Y4NGZUpgrades.HUD
 
         private static void TryApplyStackFont()
         {
-            TMP_FontAsset font = HUDManager.Instance != null && HUDManager.Instance.clockNumber != null
-                ? HUDManager.Instance.clockNumber.font
-                : null;
+            TMP_FontAsset font = ResolveHudFont();
             if (font == null || _stackRows == null) return;
+            Material hudMaterial = Y4NGZUpgrades.Gui.TerminalFontLookup.HudMaterial(font, ResolveClockFont());
             for (int i = 0; i < _stackRows.Length; i++)
-                if (_stackRows[i] != null) _stackRows[i].font = font;
+            {
+                TextMeshProUGUI row = _stackRows[i];
+                if (row == null) continue;
+                row.font = font;
+                if (hudMaterial != null) row.fontSharedMaterial = hudMaterial;
+            }
             _stackFontApplied = true;
             _stackLayoutDirty = true;
+        }
+
+        /// <summary>The 3270 distance-field font when loaded, else the vanilla clock font (null when neither exists).</summary>
+        private static TMP_FontAsset ResolveHudFont()
+        {
+            TMP_FontAsset font = Y4NGZUpgrades.Gui.TerminalFontLookup.ResolveDistanceField();
+            if (font != null) return font;
+
+            return ResolveClockFont();
+        }
+
+        /// <summary>The vanilla clock font, whose material carries the HUD's underlay drop shadow; null when absent.</summary>
+        private static TMP_FontAsset ResolveClockFont()
+        {
+            HUDManager hud = HUDManager.Instance;
+            if (hud == null || hud.clockNumber == null) return null;
+            return hud.clockNumber.font;
         }
 
         /// <summary>
@@ -624,21 +520,6 @@ namespace Y4NGZUpgrades.HUD
             rect.localRotation = Quaternion.identity;
             rect.localScale = Vector3.one;
         }
-
-        private static Sprite WhiteFillSprite
-        {
-            get
-            {
-                if (_whiteFillSprite != null) return _whiteFillSprite;
-                Texture2D texture = new Texture2D(1, 1, TextureFormat.RGBA32, false);
-                texture.SetPixel(0, 0, Color.white);
-                texture.Apply();
-                _whiteFillSprite = Sprite.Create(texture, new Rect(0, 0, 1, 1), new Vector2(.5f, .5f));
-                return _whiteFillSprite;
-            }
-        }
-
-        private static Color WithAlpha(Color color, float alpha) { color.a = alpha; return color; }
 
         /// <summary>Drives the stack's fade and visibility from its own host, not from producers.</summary>
         private sealed class PromptStackDriver : MonoBehaviour

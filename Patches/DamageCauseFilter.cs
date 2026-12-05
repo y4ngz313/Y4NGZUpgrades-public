@@ -32,19 +32,39 @@ namespace Y4NGZUpgrades.Patches
             }
         }
 
-        /// <summary>
-        /// The wider "a creature or a hostile trap killed me" set: the melee set plus trap
-        /// and special instant-kill causes. Nine Lives' once-per-round death save
-        /// uses this. Environmental/abandonment causes (Gravity, Drowning, Abandoned,
-        /// Inertia) are deliberately excluded - they aren't "lethal hits".
-        /// </summary>
-        internal static bool IsEnemyOrTrapCause(CauseOfDeath cause, int deathAnimation)
+        /// <summary>Which vanilla entry point is about to kill the player.</summary>
+        internal enum LethalHitPath
         {
-            if (IsEnemyMeleeCause(cause))
-                return true;
+            /// <summary>Fatal numeric damage through <c>PlayerControllerB.DamagePlayer</c>.</summary>
+            NumericDamage,
+            /// <summary>A direct <c>PlayerControllerB.KillPlayer</c> call.</summary>
+            InstantKill,
+        }
 
+        /// <summary>
+        /// Nine Lives' death-save eligibility, the single rule for both lethal paths:
+        /// <list type="bullet">
+        /// <item>Abandoned and Drowning: never saved.</item>
+        /// <item>Gravity and Inertia: saved only on <see cref="LethalHitPath.NumericDamage"/> (lethal
+        /// fall, jetpack impact or cruiser crash damage); a direct KillPlayer with either cause is a
+        /// pit, out-of-world or cruiser kill and stays fatal.</item>
+        /// <item>The melee set (<see cref="IsEnemyMeleeCause"/>) plus Gunshots, Electrocution,
+        /// Kicking, Burning, Blast, Fan, Snipping, Unknown and Scratching: saved on both paths.</item>
+        /// <item>Any other value (only out-of-range or modded enum values remain): saved only when
+        /// <paramref name="deathAnimation"/> is 1, the scripted grab kills.</item>
+        /// </list>
+        /// Every excluded cause returns before the fallback, so the fallback never accepts one.
+        /// </summary>
+        internal static bool IsDeathSaveCause(CauseOfDeath cause, int deathAnimation, LethalHitPath path)
+        {
             switch (cause)
             {
+                case CauseOfDeath.Abandoned:
+                case CauseOfDeath.Drowning:
+                    return false;
+                case CauseOfDeath.Gravity:
+                case CauseOfDeath.Inertia:
+                    return path == LethalHitPath.NumericDamage;
                 case CauseOfDeath.Gunshots:
                 case CauseOfDeath.Electrocution:
                 case CauseOfDeath.Kicking:
@@ -53,12 +73,14 @@ namespace Y4NGZUpgrades.Patches
                 case CauseOfDeath.Fan:        // industrial fan trap
                 case CauseOfDeath.Snipping:   // shears / barber
                 case CauseOfDeath.Unknown:    // Ghost Girl and most modded instant kills
+                case CauseOfDeath.Scratching: // Puma
                     return true;
-                default:
-                    // Non-zero death animations are the scripted grab/attach kills
-                    // (haunted mask, creepy doll, etc.), which are enemy-driven too.
-                    return deathAnimation == 1;
             }
+
+            if (IsEnemyMeleeCause(cause))
+                return true;
+
+            return deathAnimation == 1;
         }
     }
 

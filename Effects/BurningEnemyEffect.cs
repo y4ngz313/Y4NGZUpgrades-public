@@ -8,48 +8,108 @@ namespace Y4NGZUpgrades.Effects
     internal sealed class BurningEnemyEffect : MonoBehaviour
     {
         private const int BurnHitId = -9401;
+        private const bool RigAudioEnabled = true;
+        private const float DefaultLightIntensity = 2.2f;
         private const float MinimumVisibleLightIntensity = 4.5f;
-        private const float FadeOutSeconds = 0.6f;
-        private const float DefaultRigReferenceHeight = 6f;
-        private const float MinRigScale = 0.08f;
-        private const float MaxRigScale = 2f;
+        private const float FadeOutSeconds = 1f;
+        private const float PanicBlendSeconds = 0.3f;
+        private const float BlackEmission = 0.001f;
 
-        private static readonly int BaseColorProperty = Shader.PropertyToID("_BaseColor");
-        private static readonly int ColorProperty = Shader.PropertyToID("_Color");
         private static readonly int EmissiveColorProperty = Shader.PropertyToID("_EmissiveColor");
         private static readonly int EmissionColorProperty = Shader.PropertyToID("_EmissionColor");
+        private static readonly int EmissiveExposureWeightProperty = Shader.PropertyToID("_EmissiveExposureWeight");
+
+        // A burn landing during another's fade puts two effects on one renderer; they share the
+        // pre-burn snapshot and only the last one out restores it.
+        private static readonly BurnGlowLedger<GlowSnapshot> GlowLedger = new BurnGlowLedger<GlowSnapshot>();
+        private static readonly BurnEmitterSlot[] SlotBuffer = new BurnEmitterSlot[BurnRigFit.MaxEmitters];
+        private static readonly HashSet<BurningEnemyEffect> ActiveEffects = new HashSet<BurningEnemyEffect>();
+        private static readonly BundledAudioClips FireAudio = new BundledAudioClips("y4ngz-fire-audio.bundle", "BurnAudio");
 
         private static Material _particleMaterial;
         private static Material _softParticleMaterial;
         private static bool _particleMaterialSearched;
 
         private EnemyAI _enemy;
-        private ParticleSystem _flames;
-        private ParticleSystem _smoke;
-        private Light _light;
+        private ForestGiantAI _giant;
+        private string _enemyName;
         private float _endTime;
         private float _nextDamageTick;
         private float _tickInterval;
         private int _damagePerTick;
         private int _sourcePlayerId = -1;
         private bool _stopping;
-        private Renderer[] _renderers;
-        private MaterialPropertyBlock _burnBlock;
-        private GameObject _rig;
-        private RigLight[] _rigLights;
-        private RigFollower[] _rigFollowers;
-        private AudioSource _rigAudio;
         private bool _visualsBuilt;
+        private bool _nativeTakeover;
+        private bool _visualsReleased;
+        private bool _audioStopped;
         private float _fadeEndTime;
+        private float _panicBlend;
+        private float _appliedFlameBlend;
+        private float _lightSeed;
+        private float _glowSeed;
+
+        private Renderer[] _bodyRenderers;
+        private Bounds _body;
+        private float _bodyHeight;
+
+        private ParticleSystem[] _particles;
+        private Transform[] _flameEmitters;
+        private RigFollower[] _followers;
+        private Light _light;
+        private float _lightBaseIntensity;
+        private float _lightBaseRange;
+        private float _lightRestScale = 1f;
+        private AudioSource _loopAudio;
+        private AudioSource _tailAudio;
+        private double _tailDeadline;
+
+        private GlowTarget[] _glowTargets;
+        private MaterialPropertyBlock _glowBlock;
+        private bool _glowReleased;
 
         internal bool IsStopping => _stopping;
 
+        private static bool DiagnosticsOn => Plugin.BurningDebugLogging != null && Plugin.BurningDebugLogging.Value;
+
+        private void Awake()
+        {
+            ActiveEffects.Add(this);
+        }
+
+        internal static void ClearAll()
+        {
+            foreach (BurningEnemyEffect effect in ActiveEffects)
+            {
+                if (effect == null) continue;
+                effect.StopOwnedAudio();
+                effect.gameObject.SetActive(false);
+                Destroy(effect.gameObject);
+            }
+            ActiveEffects.Clear();
+        }
+
         public void Refresh(EnemyAI enemy, int sourcePlayerId, float duration, int damagePerTick, float tickInterval)
         {
+            // A fading effect is never revived: the caller skips it and starts a fresh one.
+            if (_stopping) return;
+
             _enemy = enemy;
-            _stopping = false;
-            _sourcePlayerId = sourcePlayerId;
-            _damagePerTick = Mathf.Max(0, damagePerTick);
+            // #701: a weaker refresh (a 0-per-tick drone burst on a 1-per-tick burn) keeps the burn's
+            // damage and the source it credits; duration and interval still refresh.
+            int newDamagePerTick = Mathf.Max(0, damagePerTick);
+            if (!EnemyStatusEffects.ShouldKeepCurrentBurn(_damagePerTick, newDamagePerTick))
+            {
+                _sourcePlayerId = sourcePlayerId;
+                _damagePerTick = newDamagePerTick;
+            }
+            else if (DiagnosticsOn)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[BurnDebug] refresh '{_enemyName}' kept damagePerTick={_damagePerTick} source={_sourcePlayerId} " +
+                    $"over incoming damagePerTick={newDamagePerTick} source={sourcePlayerId}.");
+            }
+
             _tickInterval = Mathf.Max(0.1f, tickInterval);
             _endTime = Mathf.Max(_endTime, Time.time + Mathf.Max(0.1f, duration));
 
@@ -57,111 +117,109 @@ namespace Y4NGZUpgrades.Effects
                 _nextDamageTick = Time.time + Mathf.Min(_tickInterval, 0.35f);
 
             EnsureVisuals();
-            CacheRenderers();
-            ApplyBurnTint();
-
-            if (_flames != null && !_flames.isPlaying)
-                _flames.Play(withChildren: true);
-            if (_smoke != null && !_smoke.isPlaying)
-                _smoke.Play(withChildren: true);
         }
 
         private void EnsureVisuals()
         {
-            if (_visualsBuilt) return;
+            if (_visualsBuilt || _enemy == null) return;
             _visualsBuilt = true;
 
+            int lightsBefore = DiagnosticsOn ? FindObjectsOfType<Light>().Length : 0;
+            _enemyName = _enemy.gameObject.name;
+            _giant = _enemy as ForestGiantAI;
+            _lightSeed = Random.value;
+            _glowSeed = Random.value;
+
             CacheRenderers();
-
-            Vector3 center = ResolveCenter(_enemy);
-            transform.position = center;
+            MeasureBody();
             transform.SetParent(_enemy.transform, worldPositionStays: true);
+            transform.position = _body.center;
+            AcquireGlow();
 
-            // The vanilla Forest Giant rig is the intended look. The procedural embers below stay as
-            // the fallback for sessions where that prefab never becomes reachable; the choice is made
-            // once per effect because a burn only lasts a few seconds anyway.
-            if (TryBuildVanillaRig())
-                return;
+            string path;
+            int emitters = 0;
+            int anchored = 0;
+            if (IsNativeGiantBurning())
+            {
+                // Vanilla state 2 already set the giant alight; a second rig and loop would double it.
+                _nativeTakeover = true;
+                path = "native-giant";
+            }
+            else
+            {
+                // The vanilla Forest Giant rig is the intended look. The procedural embers stay as the
+                // fallback for sessions where that prefab never becomes reachable; the choice is made
+                // once per effect because a burn only lasts a few seconds anyway.
+                if (!TryBuildVanillaRig(out path, out emitters, out anchored))
+                {
+                    BuildProceduralVisuals();
+                    path = "procedural";
+                    emitters = 1;
+                }
 
-            BuildProceduralVisuals();
+                EnsureLoopAudio();
+            }
+
+            if (DiagnosticsOn)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[BurnDebug] rig '{_enemyName}' path={path} source={VanillaBurnRigAssets.RigSource ?? "none"} " +
+                    $"h={_bodyHeight:0.00} emitters={emitters} anchored={anchored} " +
+                    $"scale={BurnRigFit.FlameScale(_bodyHeight, 0f):0.000} lightsBefore={lightsBefore}");
+            }
+        }
+
+        private bool IsNativeGiantBurning()
+        {
+            return _giant != null
+                   && _giant.burningParticlesContainer != null
+                   && _giant.burningParticlesContainer.activeInHierarchy;
         }
 
         private void BuildProceduralVisuals()
         {
-            if (_flames == null)
-            {
-                GameObject flameGo = new GameObject("Y4NGZ_BurningEnemy_Embers");
-                flameGo.transform.SetParent(transform, worldPositionStays: false);
-                flameGo.transform.localPosition = Vector3.zero;
-                flameGo.transform.localRotation = Quaternion.Euler(-90f, 0f, 0f);
-                _flames = flameGo.AddComponent<ParticleSystem>();
-                ConfigureEmbers(_flames);
-            }
+            GameObject flameGo = new GameObject("Y4NGZ_BurningEnemy_Embers");
+            flameGo.transform.SetParent(transform, worldPositionStays: false);
+            flameGo.transform.localPosition = Vector3.zero;
+            flameGo.transform.localRotation = Quaternion.Euler(-90f, 0f, 0f);
+            ParticleSystem flames = flameGo.AddComponent<ParticleSystem>();
+            ConfigureEmbers(flames);
 
-            if (_smoke == null)
-            {
-                GameObject smokeGo = new GameObject("Y4NGZ_BurningEnemy_Smoke");
-                smokeGo.transform.SetParent(transform, worldPositionStays: false);
-                smokeGo.transform.localPosition = Vector3.up * 0.12f;
-                _smoke = smokeGo.AddComponent<ParticleSystem>();
-                ConfigureSmoke(_smoke);
-            }
+            GameObject smokeGo = new GameObject("Y4NGZ_BurningEnemy_Smoke");
+            smokeGo.transform.SetParent(transform, worldPositionStays: false);
+            smokeGo.transform.localPosition = Vector3.up * 0.12f;
+            ParticleSystem smoke = smokeGo.AddComponent<ParticleSystem>();
+            ConfigureSmoke(smoke);
+            _particles = new[] { flames, smoke };
 
-            if (_light == null)
-            {
-                GameObject lightGo = new GameObject("Y4NGZ_BurningEnemy_Light");
-                lightGo.transform.SetParent(transform, worldPositionStays: false);
-                lightGo.transform.localPosition = Vector3.zero;
-                _light = lightGo.AddComponent<Light>();
-                _light.type = LightType.Point;
-                _light.color = new Color(1f, 0.42f, 0.12f);
-                _light.range = 8.5f;
-                _light.intensity = ResolveVisibleLightIntensity();
-                _light.shadows = LightShadows.None;
-                _light.bounceIntensity = 0.28f;
-                BurningFireLightBudget.Register(_light);
-            }
+            GameObject lightGo = new GameObject("Y4NGZ_BurningEnemy_Light");
+            lightGo.transform.SetParent(transform, worldPositionStays: false);
+            lightGo.transform.localPosition = Vector3.zero;
+            Light light = lightGo.AddComponent<Light>();
+            light.type = LightType.Point;
+            light.color = new Color(1f, 0.42f, 0.12f);
+            light.range = 8.5f;
+            light.bounceIntensity = 0.28f;
+            AdoptLight(light, ResolveVisibleLightIntensity());
         }
 
         /// <summary>
-        /// Dresses the enemy in a scaled clone of the giant's rig. Returns false whenever the rig is
-        /// switched off or unreachable so the caller builds the procedural embers instead.
+        /// Dresses the enemy in a clone of the giant's rig. The rig's flames emit from the giant's
+        /// own body mesh, so a clone keeps pointing at the prefab's renderer and never emits on
+        /// anyone else: the giant gets its shapes retargeted, everyone else gets sphere emitters
+        /// fitted to the body. Returns false whenever the rig is unreachable or has no flame
+        /// template, so the caller builds the procedural embers instead.
         /// </summary>
-        private bool TryBuildVanillaRig()
+        private bool TryBuildVanillaRig(out string path, out int emitters, out int anchored)
         {
-            if (Plugin.BurningRigEnabled != null && !Plugin.BurningRigEnabled.Value)
-                return false;
-
+            path = null;
+            emitters = 0;
+            anchored = 0;
             GameObject rig = VanillaBurnRigAssets.CloneRig(transform);
             if (rig == null)
                 return false;
 
-            _rig = rig;
-
-            Vector3 center = transform.position;
-            float bodyHeight = 0f;
-            if (TryResolveBodyBounds(out Bounds body))
-            {
-                center = body.center;
-                bodyHeight = body.size.y;
-            }
-            else if (_enemy != null && _enemy.eye != null)
-            {
-                // No usable renderer: the eye sits near the top of the creature, so its height above
-                // the root is a workable stand-in. Without this the fit falls back to giant scale.
-                bodyHeight = Mathf.Max(0f, _enemy.eye.position.y - _enemy.transform.position.y) * 1.15f;
-            }
-
-            float scale = ResolveRigScale(bodyHeight);
-            rig.transform.position = center;
-            // bodyHeight is a world measurement, so the fit ratio is a world scale. Divide out the
-            // enemy's own scale before assigning it locally or a scaled-up creature double-counts.
-            float inherited = Mathf.Abs(transform.lossyScale.y) > 0.0001f ? transform.lossyScale.y : 1f;
-            rig.transform.localScale = Vector3.one * (scale / inherited);
-
-            // Particle systems default to Local scaling, which ignores the root we just shrank.
-            // Hierarchy makes that one localScale drive size, speed and shape together - the rig is
-            // authored at giant proportions and has to read on a Hoarding Bug too.
+            // Particle systems default to Local scaling, which ignores the transforms sized below.
             ParticleSystem[] particles = rig.GetComponentsInChildren<ParticleSystem>(true);
             for (int i = 0; i < particles.Length; i++)
             {
@@ -170,164 +228,509 @@ namespace Y4NGZUpgrades.Effects
                 main.scalingMode = ParticleSystemScalingMode.Hierarchy;
             }
 
-            CacheRigLights(rig, scale);
-            AttachRigToBones(rig);
+            Light fireLight = KeepOnlyFireLight(rig);
+            if (TryRetargetVanillaLayout(particles, out emitters))
+            {
+                path = "vanilla-layout";
+                Transform root = rig.transform;
+                Transform enemyRoot = _enemy.transform;
+                root.SetPositionAndRotation(enemyRoot.position, enemyRoot.rotation);
+                SetWorldScale(root, enemyRoot.lossyScale);
+                if (fireLight != null)
+                    AdoptLight(fireLight, fireLight.intensity);
+            }
+            else if (BuildFittedRig(rig, particles, fireLight, out emitters, out anchored))
+            {
+                path = "fitted";
+            }
+            else
+            {
+                Destroy(rig);
+                return false;
+            }
+
+            _particles = rig.GetComponentsInChildren<ParticleSystem>(true);
             rig.SetActive(true);
-            EnsureRigAudio(scale);
-            LogRigDebug(scale, bodyHeight, particles.Length);
             return true;
         }
 
         /// <summary>
-        /// Spreads the rig's flame containers over the target skeleton. The vanilla rig is limb
-        /// partitioned for a giant, so on another creature the containers are re-aimed at sampled
-        /// bones and driven in LateUpdate; reparenting them instead would inherit arbitrary bone
-        /// scale and undo the particle sizing computed above.
+        /// Only FireLight is a burn light; ParticleLight is authored off and must never reach the
+        /// budget, which would switch it on. HDRP's light data requires its Light, so a bare light
+        /// holder goes as a whole and anything else keeps a disabled, unregistered Light.
         /// </summary>
-        private void AttachRigToBones(GameObject rig)
+        private static Light KeepOnlyFireLight(GameObject rig)
         {
-            List<Transform> containers = CollectFlameContainers(rig);
-            if (containers.Count == 0) return;
-
-            List<Transform> bones = CollectBones();
-            if (bones.Count < 2) return;
-
-            _rigFollowers = new RigFollower[Mathf.Min(containers.Count, bones.Count)];
-            for (int i = 0; i < _rigFollowers.Length; i++)
+            Light[] lights = rig.GetComponentsInChildren<Light>(true);
+            Light fireLight = null;
+            for (int i = 0; i < lights.Length; i++)
             {
-                // Bone arrays run root-to-extremity, so even sampling spreads the flames over the
-                // whole body instead of clustering them all at the hips.
-                int boneIndex = Mathf.Clamp(
-                    Mathf.RoundToInt((i + 0.5f) * bones.Count / _rigFollowers.Length),
-                    0,
-                    bones.Count - 1);
-                _rigFollowers[i].Container = containers[i];
-                _rigFollowers[i].Bone = bones[boneIndex];
-            }
-        }
+                Light light = lights[i];
+                if (light == null) continue;
+                if (fireLight == null && light.gameObject.name == "FireLight")
+                {
+                    fireLight = light;
+                    continue;
+                }
 
-        private static List<Transform> CollectFlameContainers(GameObject rig)
-        {
-            List<Transform> containers = new List<Transform>();
-            Transform root = rig.transform;
-            for (int i = 0; i < root.childCount; i++)
-            {
-                Transform child = root.GetChild(i);
-                if (child != null && child.GetComponentInChildren<ParticleSystem>(true) != null)
-                    containers.Add(child);
+                GameObject holder = light.gameObject;
+                if (holder != rig && holder.transform.childCount == 0 && holder.GetComponent<ParticleSystem>() == null)
+                    DestroyImmediate(holder);
+                else
+                    light.enabled = false;
             }
 
-            return containers;
+            return fireLight;
         }
 
         /// <summary>
-        /// Skinning bones off the cached renderer set. Bundy reaches this path too - its renderers
-        /// are found by <see cref="CacheRenderers"/> rather than the empty EnemyAI arrays.
+        /// The giant path: when every renderer-shaped system finds a renderer on this enemy with
+        /// the same mesh, the authored layout already fits and only the shapes need pointing at it.
         /// </summary>
-        private List<Transform> CollectBones()
+        private bool TryRetargetVanillaLayout(ParticleSystem[] particles, out int retargeted)
         {
-            List<Transform> bones = new List<Transform>();
-            if (_renderers == null) return bones;
-
-            for (int i = 0; i < _renderers.Length; i++)
+            retargeted = 0;
+            Renderer[] targets = new Renderer[particles.Length];
+            int rendererShaped = 0;
+            for (int i = 0; i < particles.Length; i++)
             {
-                SkinnedMeshRenderer skinned = _renderers[i] as SkinnedMeshRenderer;
-                Transform[] skinnedBones = skinned != null ? skinned.bones : null;
-                if (skinnedBones == null) continue;
+                if (particles[i] == null) continue;
+                ParticleSystem.ShapeModule shape = particles[i].shape;
+                if (!shape.enabled || !IsRendererShape(shape.shapeType)) continue;
 
-                for (int b = 0; b < skinnedBones.Length; b++)
+                rendererShaped++;
+                targets[i] = FindShapeTarget(shape);
+                if (targets[i] == null)
+                    return false;
+            }
+
+            // Nothing to retarget means the layout cannot be checked against this body; fit it.
+            if (rendererShaped == 0)
+                return false;
+
+            for (int i = 0; i < particles.Length; i++)
+            {
+                if (targets[i] == null) continue;
+                ParticleSystem.ShapeModule shape = particles[i].shape;
+                if (shape.shapeType == ParticleSystemShapeType.SkinnedMeshRenderer)
+                    shape.skinnedMeshRenderer = (SkinnedMeshRenderer)targets[i];
+                else
+                    shape.meshRenderer = (MeshRenderer)targets[i];
+
+                // Authored as one-shots that vanilla's giant burn outlives; ours last the whole burn.
+                ParticleSystem.MainModule main = particles[i].main;
+                main.loop = true;
+                retargeted++;
+            }
+
+            return true;
+        }
+
+        private Renderer FindShapeTarget(ParticleSystem.ShapeModule shape)
+        {
+            bool skinned = shape.shapeType == ParticleSystemShapeType.SkinnedMeshRenderer;
+            Mesh mesh;
+            if (skinned)
+            {
+                SkinnedMeshRenderer source = shape.skinnedMeshRenderer;
+                mesh = source != null ? source.sharedMesh : null;
+            }
+            else
+            {
+                MeshRenderer source = shape.meshRenderer;
+                MeshFilter filter = source != null ? source.GetComponent<MeshFilter>() : null;
+                mesh = filter != null ? filter.sharedMesh : null;
+            }
+
+            if (mesh == null || _bodyRenderers == null)
+                return null;
+
+            for (int i = 0; i < _bodyRenderers.Length; i++)
+            {
+                Renderer renderer = _bodyRenderers[i];
+                if (renderer == null) continue;
+                if (skinned)
                 {
-                    Transform bone = skinnedBones[b];
-                    if (bone != null && !bones.Contains(bone))
-                        bones.Add(bone);
+                    if (renderer is SkinnedMeshRenderer skinnedRenderer && skinnedRenderer.sharedMesh == mesh)
+                        return skinnedRenderer;
+                }
+                else if (renderer is MeshRenderer meshRenderer)
+                {
+                    MeshFilter filter = meshRenderer.GetComponent<MeshFilter>();
+                    if (filter != null && filter.sharedMesh == mesh)
+                        return meshRenderer;
                 }
             }
 
-            return bones;
+            return null;
+        }
+
+        /// <summary>
+        /// Everyone but the giant: the rig's flame template becomes sphere emitters placed over the
+        /// body bounds and sized by height, with BrightFlash, one smoke column and FireLight, each
+        /// pinned to the nearest bone in range so the fire rides the posed limbs.
+        /// </summary>
+        private bool BuildFittedRig(GameObject rig, ParticleSystem[] particles, Light fireLight, out int emitters, out int anchored)
+        {
+            emitters = 0;
+            anchored = 0;
+            ParticleSystem flameTemplate = FindParticles(particles, "LingeringFire", prefix: false);
+            if (flameTemplate == null)
+                flameTemplate = FirstMeshShaped(particles);
+            if (flameTemplate == null)
+                return false;
+
+            ParticleSystem brightFlash = FindParticles(particles, "BrightFlash", prefix: false);
+            if (brightFlash == flameTemplate)
+                brightFlash = null;
+            ParticleSystem smoke = FindParticles(particles, "Smoke", prefix: true);
+            if (smoke == flameTemplate || smoke == brightFlash)
+                smoke = null;
+
+            // The effect object sits at the body centre; the root keeps world scale 1 so a local
+            // scale under it is a world scale.
+            Transform root = rig.transform;
+            root.localPosition = Vector3.zero;
+            root.localRotation = Quaternion.identity;
+            SetWorldScale(root, Vector3.one);
+
+            float h = _bodyHeight;
+            Vector3 center = _body.center;
+            Vector3 size = _body.size;
+            int count = BurnRigFit.PlaceEmitters(center.x, center.y, center.z, size.x, size.y, size.z, SlotBuffer);
+            float flameScale = BurnRigFit.FlameScale(h, 0f);
+            float radius = BurnRigFit.EmitterRadius(h);
+
+            Transform[] bones = CollectBones(out BurnFitPoint[] bonePoints);
+            float snapDistance = BurnRigFit.AnchorSnapDistance(h);
+            List<RigFollower> followers = new List<RigFollower>(count + 3);
+
+            // Copies come off the untouched template so every emitter starts from authored values.
+            float authoredRate = flameTemplate.emission.rateOverTimeMultiplier;
+            float authoredLifetime = flameTemplate.main.startLifetimeMultiplier;
+            ParticleSystem[] flames = new ParticleSystem[count];
+            flames[0] = flameTemplate;
+            for (int i = 1; i < count; i++)
+                flames[i] = Instantiate(flameTemplate, root);
+
+            float rate = BurnRigFit.EmitterRate(authoredRate, h, count);
+            float lifetime = authoredLifetime * BurnRigFit.LifetimeScale(h);
+            _flameEmitters = new Transform[brightFlash != null ? count + 1 : count];
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 slot = ToVector(SlotBuffer[i].Position);
+                ConfigureFittedFlame(flames[i], root, slot, flameScale, radius, rate);
+                ParticleSystem.MainModule main = flames[i].main;
+                main.startLifetimeMultiplier = lifetime;
+                _flameEmitters[i] = flames[i].transform;
+                if (TryAnchor(followers, flames[i].transform, slot, bones, bonePoints, snapDistance))
+                    anchored++;
+            }
+
+            if (brightFlash != null)
+            {
+                Vector3 slot = ToVector(SlotBuffer[FlashSlot(count)].Position);
+                float flashRate = BurnRigFit.EmitterRate(brightFlash.emission.rateOverTimeMultiplier, h, 1);
+                ConfigureFittedFlame(brightFlash, root, slot, flameScale, 0.5f * radius, flashRate);
+                _flameEmitters[count] = brightFlash.transform;
+                if (TryAnchor(followers, brightFlash.transform, slot, bones, bonePoints, snapDistance))
+                    anchored++;
+            }
+
+            if (smoke != null)
+            {
+                // The column rises off the top of the body; its authored tilt and 0.5 scale are kept.
+                Transform smokeTransform = smoke.transform;
+                Vector3 top = new Vector3(center.x, _body.max.y + 0.05f * h, center.z);
+                Vector3 authoredScale = smokeTransform.localScale;
+                smokeTransform.position = top;
+                SetWorldScale(smokeTransform, authoredScale * flameScale);
+                ParticleSystem.EmissionModule emission = smoke.emission;
+                emission.rateOverTimeMultiplier = BurnRigFit.EmitterRate(emission.rateOverTimeMultiplier, h, 1);
+                if (TryAnchor(followers, smokeTransform, top, bones, bonePoints, snapDistance))
+                    anchored++;
+            }
+
+            if (fireLight != null)
+            {
+                fireLight.transform.position = center;
+                fireLight.range = BurnRigFit.LightRange(h);
+                AdoptLight(fireLight, fireLight.intensity * BurnRigFit.LightIntensityScale(h, 0f));
+                if (TryAnchor(followers, fireLight.transform, center, bones, bonePoints, snapDistance))
+                    anchored++;
+            }
+
+            _followers = followers.Count > 0 ? followers.ToArray() : null;
+            emitters = count;
+            return true;
+        }
+
+        private static void ConfigureFittedFlame(
+            ParticleSystem ps, Transform root, Vector3 worldPosition, float worldScale, float worldRadius, float rate)
+        {
+            // Directly under the root, so the panic boost is a plain local scale.
+            Transform t = ps.transform;
+            if (t.parent != root)
+                t.SetParent(root, worldPositionStays: false);
+            t.position = worldPosition;
+            t.localScale = Vector3.one * worldScale;
+
+            ParticleSystem.MainModule main = ps.main;
+            main.loop = true;
+            main.scalingMode = ParticleSystemScalingMode.Hierarchy;
+
+            ParticleSystem.ShapeModule shape = ps.shape;
+            shape.enabled = true;
+            shape.shapeType = ParticleSystemShapeType.Sphere;
+            shape.position = Vector3.zero;
+            shape.scale = Vector3.one;
+            shape.radius = worldRadius / worldScale;
+
+            ParticleSystem.EmissionModule emission = ps.emission;
+            emission.rateOverTimeMultiplier = rate;
+        }
+
+        /// <summary>The flash covers the middle of the body: Middle, else Single, else the first Lower slot.</summary>
+        private static int FlashSlot(int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (SlotBuffer[i].Role == BurnEmitterRole.Middle || SlotBuffer[i].Role == BurnEmitterRole.Single)
+                    return i;
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                if (SlotBuffer[i].Role == BurnEmitterRole.Lower)
+                    return i;
+            }
+
+            return 0;
+        }
+
+        private static ParticleSystem FindParticles(ParticleSystem[] particles, string name, bool prefix)
+        {
+            for (int i = 0; i < particles.Length; i++)
+            {
+                ParticleSystem ps = particles[i];
+                if (ps == null) continue;
+                string objectName = ps.gameObject.name;
+                if (prefix ? objectName.StartsWith(name, System.StringComparison.Ordinal) : objectName == name)
+                    return ps;
+            }
+
+            return null;
+        }
+
+        private static ParticleSystem FirstMeshShaped(ParticleSystem[] particles)
+        {
+            for (int i = 0; i < particles.Length; i++)
+            {
+                if (particles[i] == null) continue;
+                ParticleSystemShapeType type = particles[i].shape.shapeType;
+                if (type == ParticleSystemShapeType.Mesh || IsRendererShape(type))
+                    return particles[i];
+            }
+
+            return null;
+        }
+
+        private static bool IsRendererShape(ParticleSystemShapeType type)
+        {
+            return type == ParticleSystemShapeType.SkinnedMeshRenderer || type == ParticleSystemShapeType.MeshRenderer;
+        }
+
+        /// <summary>
+        /// Pins a rig item to the nearest bone in snap range with a rotation-only offset. Followers
+        /// are driven in LateUpdate rather than reparented, which would inherit arbitrary bone scale
+        /// and leave the item outside the effect object's lifetime.
+        /// </summary>
+        private static bool TryAnchor(
+            List<RigFollower> followers, Transform target, Vector3 slot, Transform[] bones, BurnFitPoint[] bonePoints,
+            float snapDistance)
+        {
+            int index = BurnRigFit.ChooseAnchor(
+                new BurnFitPoint(slot.x, slot.y, slot.z), bonePoints, bonePoints.Length, snapDistance);
+            if (index < 0)
+                return false;
+
+            Transform bone = bones[index];
+            followers.Add(new RigFollower
+            {
+                Target = target,
+                Bone = bone,
+                Offset = Quaternion.Inverse(bone.rotation) * (slot - bone.position),
+            });
+            return true;
+        }
+
+        /// <summary>Distinct skinning bones of the cached body renderers, with their build-time positions.</summary>
+        private Transform[] CollectBones(out BurnFitPoint[] points)
+        {
+            List<Transform> bones = new List<Transform>();
+            if (_bodyRenderers != null)
+            {
+                for (int i = 0; i < _bodyRenderers.Length; i++)
+                {
+                    SkinnedMeshRenderer skinned = _bodyRenderers[i] as SkinnedMeshRenderer;
+                    Transform[] skinnedBones = skinned != null ? skinned.bones : null;
+                    if (skinnedBones == null) continue;
+
+                    for (int b = 0; b < skinnedBones.Length; b++)
+                    {
+                        Transform bone = skinnedBones[b];
+                        if (bone != null && !bones.Contains(bone))
+                            bones.Add(bone);
+                    }
+                }
+            }
+
+            points = new BurnFitPoint[bones.Count];
+            for (int i = 0; i < bones.Count; i++)
+            {
+                Vector3 position = bones[i].position;
+                points[i] = new BurnFitPoint(position.x, position.y, position.z);
+            }
+
+            return bones.ToArray();
         }
 
         /// <summary>Runs after the animator writes the pose, so the flames sit on the posed limbs.</summary>
         private void LateUpdate()
         {
-            if (_rigFollowers == null) return;
+            if (_followers == null) return;
 
-            for (int i = 0; i < _rigFollowers.Length; i++)
+            for (int i = 0; i < _followers.Length; i++)
             {
-                Transform container = _rigFollowers[i].Container;
-                Transform bone = _rigFollowers[i].Bone;
-                if (container == null || bone == null) continue;
-                container.position = bone.position;
+                Transform target = _followers[i].Target;
+                Transform bone = _followers[i].Bone;
+                if (target == null || bone == null) continue;
+                target.position = bone.position + bone.rotation * _followers[i].Offset;
             }
         }
 
-        private void CacheRigLights(GameObject rig, float scale)
+        /// <summary>The effect's one fire light: shadows off, budgeted, and the base the flicker scales.</summary>
+        private void AdoptLight(Light light, float baseIntensity)
         {
-            Light[] lights = rig.GetComponentsInChildren<Light>(true);
-            _rigLights = new RigLight[lights.Length];
-            for (int i = 0; i < lights.Length; i++)
-            {
-                Light light = lights[i];
-                if (light == null) continue;
-
-                // Shadow-casting fire lights are what makes several burning enemies hurt at once.
-                light.shadows = LightShadows.None;
-                light.range = Mathf.Max(2f, light.range * scale);
-                _rigLights[i].Light = light;
-                _rigLights[i].BaseRange = light.range;
-                _rigLights[i].BaseIntensity = light.intensity;
-                BurningFireLightBudget.Register(light);
-            }
+            // Shadow-casting fire lights are what makes several burning enemies hurt at once.
+            light.shadows = LightShadows.None;
+            light.intensity = baseIntensity;
+            _light = light;
+            _lightBaseIntensity = baseIntensity;
+            _lightBaseRange = light.range;
+            _lightRestScale = BurnRigFit.LightIntensityScale(_bodyHeight, 0f);
+            BurningFireLightBudget.Register(light);
         }
 
-        private void EnsureRigAudio(float scale)
+        private void EnsureLoopAudio()
         {
-            if (Plugin.BurningRigAudioEnabled != null && !Plugin.BurningRigAudioEnabled.Value)
+            if (_loopAudio != null || _nativeTakeover || _audioStopped || !RigAudioEnabled)
                 return;
 
-            AudioClip clip = VanillaBurnRigAssets.ResolveBurningClip();
-            if (clip == null || _rig == null)
+            AudioClip clip = FireAudio.Get("burn_body_loop");
+            if (clip == null)
                 return;
 
             // The giant carries its burning loop on a separate source on its own root, not inside the
-            // particle container, so the clone needs one built here.
-            _rigAudio = _rig.AddComponent<AudioSource>();
-            _rigAudio.clip = clip;
-            _rigAudio.loop = true;
-            _rigAudio.playOnAwake = false;
-            _rigAudio.spatialBlend = 1f;
-            _rigAudio.rolloffMode = AudioRolloffMode.Linear;
-            _rigAudio.minDistance = 1f;
-            _rigAudio.maxDistance = Mathf.Lerp(8f, 22f, Mathf.Clamp01(scale));
-            _rigAudio.volume = 0f;
-            _rigAudio.Play();
+            // particle container, so the effect builds one.
+            _loopAudio = gameObject.AddComponent<AudioSource>();
+            _loopAudio.clip = clip;
+            _loopAudio.loop = true;
+            _loopAudio.playOnAwake = false;
+            _loopAudio.spatialBlend = 1f;
+            _loopAudio.rolloffMode = AudioRolloffMode.Linear;
+            _loopAudio.minDistance = 1f;
+            _loopAudio.maxDistance = Mathf.Lerp(8f, 22f, BurnRigFit.ParticleScale(_bodyHeight));
+            _loopAudio.volume = 0f;
+            _loopAudio.Play();
         }
 
-        private static float ResolveRigScale(float bodyHeight)
+        private void StartEmberTail()
         {
-            float reference = Plugin.BurningRigReferenceHeight != null
-                ? Mathf.Max(0.5f, Plugin.BurningRigReferenceHeight.Value)
-                : DefaultRigReferenceHeight;
-            float multiplier = Plugin.BurningRigScaleMultiplier != null
-                ? Mathf.Max(0.01f, Plugin.BurningRigScaleMultiplier.Value)
-                : 1f;
-            float fit = bodyHeight > 0.05f ? bodyHeight / reference : 1f;
-            return Mathf.Clamp(fit * multiplier, MinRigScale, MaxRigScale);
+            if (_nativeTakeover || _audioStopped || !RigAudioEnabled)
+                return;
+
+            AudioClip clip = FireAudio.Get("ember_tail");
+            if (clip == null) return;
+
+            // Keep both sources on this owner, not a detached PlayClipAtPoint object. The root
+            // outlives its visuals, but enemy despawn and forced cleanup still own the full tail.
+            _tailAudio = gameObject.AddComponent<AudioSource>();
+            _tailAudio.clip = clip;
+            _tailAudio.loop = false;
+            _tailAudio.playOnAwake = false;
+            _tailAudio.spatialBlend = 1f;
+            _tailAudio.rolloffMode = AudioRolloffMode.Linear;
+            _tailAudio.minDistance = 1f;
+            _tailAudio.maxDistance = Mathf.Lerp(8f, 22f, BurnRigFit.ParticleScale(_bodyHeight));
+            _tailAudio.volume = 1f;
+            _tailAudio.Play();
+            // Playback owns its exact end. The DSP-time watchdog allows a buffer's grace and
+            // bounds a stuck source without cutting the selected four-second clip at the fade.
+            _tailDeadline = AudioSettings.dspTime + clip.length + 0.25d;
+        }
+
+        private void StopOwnedAudio()
+        {
+            _audioStopped = true;
+            if (_loopAudio != null) _loopAudio.Stop();
+            if (_tailAudio != null) _tailAudio.Stop();
         }
 
         /// <summary>
-        /// Body extents from the cached renderer set rather than <c>EnemyAI.skinnedMeshRenderers</c>,
-        /// which Bundy leaves empty - its bootstrap only assigns <c>eye</c>.
+        /// Body renderers only: enabled skinned and mesh renderers of the enemy. Particle, line and
+        /// trail renderers and the radar dot are not the body, and our own rig is excluded. Read off
+        /// the hierarchy rather than <c>EnemyAI.skinnedMeshRenderers</c>, which Bundy leaves empty.
         /// </summary>
+        private void CacheRenderers()
+        {
+            if (_enemy == null || _bodyRenderers != null) return;
+
+            int mapRadarLayer = LayerMask.NameToLayer("MapRadar");
+            Renderer[] allRenderers = _enemy.GetComponentsInChildren<Renderer>(includeInactive: false);
+            List<Renderer> body = new List<Renderer>(allRenderers.Length);
+            for (int i = 0; i < allRenderers.Length; i++)
+            {
+                Renderer renderer = allRenderers[i];
+                if (renderer == null || !renderer.enabled) continue;
+                if (!(renderer is SkinnedMeshRenderer) && !(renderer is MeshRenderer)) continue;
+                if (mapRadarLayer >= 0 && renderer.gameObject.layer == mapRadarLayer) continue;
+                if (renderer.transform.IsChildOf(transform)) continue;
+                body.Add(renderer);
+            }
+
+            _bodyRenderers = body.ToArray();
+        }
+
+        private void MeasureBody()
+        {
+            if (TryResolveBodyBounds(out Bounds bounds))
+            {
+                _body = bounds;
+                _bodyHeight = bounds.size.y;
+                return;
+            }
+
+            // No usable renderer: the eye sits near the top of the creature, so its height above
+            // the root is a workable stand-in. Without an eye the height stays unknown and the fit
+            // uses its small-creature values.
+            float height = 0f;
+            if (_enemy.eye != null)
+                height = Mathf.Max(0f, _enemy.eye.position.y - _enemy.transform.position.y) * 1.15f;
+            _bodyHeight = height;
+            _body = new Bounds(_enemy.transform.position + Vector3.up * (height * 0.5f), new Vector3(0f, height, 0f));
+        }
+
         private bool TryResolveBodyBounds(out Bounds bounds)
         {
             bounds = default;
-            if (_renderers == null || _renderers.Length == 0)
+            if (_bodyRenderers == null || _bodyRenderers.Length == 0)
                 return false;
 
             bool found = false;
-            for (int i = 0; i < _renderers.Length; i++)
+            for (int i = 0; i < _bodyRenderers.Length; i++)
             {
-                Renderer renderer = _renderers[i];
+                Renderer renderer = _bodyRenderers[i];
                 if (renderer == null || !renderer.enabled) continue;
 
                 if (!found)
@@ -343,13 +746,23 @@ namespace Y4NGZUpgrades.Effects
             return found;
         }
 
-        private void LogRigDebug(float scale, float bodyHeight, int particleCount)
+        private static void SetWorldScale(Transform target, Vector3 worldScale)
         {
-            if (Plugin.BurningDebugLogging == null || !Plugin.BurningDebugLogging.Value) return;
-            Plugin.Log?.LogInfo(
-                $"[BurnDebug] Forest Giant rig attached to '{(_enemy != null ? _enemy.gameObject.name : "<null>")}' " +
-                $"bodyHeight={bodyHeight:0.00} scale={scale:0.000} particles={particleCount} " +
-                $"lights={(_rigLights != null ? _rigLights.Length : 0)}.");
+            Vector3 inherited = target.parent != null ? target.parent.lossyScale : Vector3.one;
+            target.localScale = new Vector3(
+                DivideScale(worldScale.x, inherited.x),
+                DivideScale(worldScale.y, inherited.y),
+                DivideScale(worldScale.z, inherited.z));
+        }
+
+        private static float DivideScale(float value, float by)
+        {
+            return Mathf.Abs(by) > 0.0001f ? value / by : value;
+        }
+
+        private static Vector3 ToVector(BurnFitPoint point)
+        {
+            return new Vector3(point.X, point.Y, point.Z);
         }
 
         private static void ConfigureEmbers(ParticleSystem ps)
@@ -475,35 +888,91 @@ namespace Y4NGZUpgrades.Effects
         {
             BurningFireLightBudget.Tick();
 
+            // A despawned enemy takes its burn with it.
+            if (_enemy == null || (_enemy.NetworkObject != null && !_enemy.NetworkObject.IsSpawned))
+            {
+                StopOwnedAudio();
+                Destroy(gameObject);
+                return;
+            }
+
+            // Native fire can take over during the visual fade or the audio-only tail too.
+            CheckNativeTakeover();
+
             if (_stopping)
             {
                 AdvanceFadeOut();
                 return;
             }
 
-            if (_enemy == null || _enemy.isEnemyDead || Time.time >= _endTime)
+            // Death does not end the burn: the corpse keeps burning until the burn runs out.
+            if (Time.time >= _endTime)
             {
-                StopAndDestroy();
+                BeginFadeOut();
+                AdvanceFadeOut();
                 return;
             }
 
-            if (_light != null)
+            float panicTarget = !_enemy.isEnemyDead && BurnReaction.IsPanicking(_enemy) ? 1f : 0f;
+            _panicBlend = Mathf.MoveTowards(_panicBlend, panicTarget, Time.deltaTime / PanicBlendSeconds);
+
+            if (!_nativeTakeover)
             {
-                float flicker = 0.75f + Mathf.PerlinNoise(Time.time * 15f, GetInstanceID() * 0.01f) * 0.5f;
-                _light.intensity = ResolveVisibleLightIntensity() * flicker;
+                EnsureLoopAudio();
+                ApplyFlameScale();
+                ApplyLight();
+                // Same ramp rate the giant uses on its own burning loop.
+                if (_loopAudio != null && _loopAudio.volume < 1f)
+                    _loopAudio.volume = Mathf.Min(1f, _loopAudio.volume + Time.deltaTime * 0.5f);
             }
 
-            // Same ramp rate the giant uses on its own burning loop.
-            if (_rigAudio != null && _rigAudio.volume < 1f)
-                _rigAudio.volume = Mathf.Min(1f, _rigAudio.volume + Time.deltaTime * 0.5f);
-
-            ApplyBurnTint();
+            ApplyGlow(1f);
 
             if (IsDamageAuthority() && _damagePerTick > 0 && Time.time >= _nextDamageTick)
             {
                 _nextDamageTick = Time.time + _tickInterval;
                 ApplyDamageTick();
             }
+        }
+
+        /// <summary>Panic swells the fitted flames; the giant's own layout keeps its authored size.</summary>
+        private void ApplyFlameScale()
+        {
+            if (_flameEmitters == null || _panicBlend == _appliedFlameBlend) return;
+            _appliedFlameBlend = _panicBlend;
+
+            Vector3 scale = Vector3.one * BurnRigFit.FlameScale(_bodyHeight, _panicBlend);
+            for (int i = 0; i < _flameEmitters.Length; i++)
+            {
+                if (_flameEmitters[i] != null)
+                    _flameEmitters[i].localScale = scale;
+            }
+        }
+
+        private void ApplyLight()
+        {
+            if (_light == null) return;
+            float panic = BurnRigFit.LightIntensityScale(_bodyHeight, _panicBlend) / _lightRestScale;
+            _light.intensity = _lightBaseIntensity * panic * BurnRigFit.Flicker(Time.time, _lightSeed);
+        }
+
+        /// <summary>
+        /// Vanilla state 2 can set a giant alight while ours burns; from then on its own fire is the
+        /// look, so ours stops for the rest of the burn and the glow carries on.
+        /// </summary>
+        private void CheckNativeTakeover()
+        {
+            if (_nativeTakeover || !IsNativeGiantBurning()) return;
+            _nativeTakeover = true;
+
+            StopEmission();
+            ReleaseLight();
+            if (_light != null)
+                _light.enabled = false;
+            StopOwnedAudio();
+
+            if (DiagnosticsOn)
+                Plugin.Log?.LogInfo($"[BurnDebug] native giant fire took over '{_enemyName}'; our rig, light and audio stopped.");
         }
 
         private void ApplyDamageTick()
@@ -536,166 +1005,235 @@ namespace Y4NGZUpgrades.Effects
             return StartOfRound.Instance.allPlayerScripts[_sourcePlayerId];
         }
 
-        private void StopAndDestroy()
+        /// <summary>Natural expiry starts the ember cue alongside the one-second visual/loop fade.</summary>
+        private void BeginFadeOut()
         {
             if (_stopping) return;
             _stopping = true;
             _fadeEndTime = Time.time + FadeOutSeconds;
 
-            if (_flames != null)
-                _flames.Stop(withChildren: true, ParticleSystemStopBehavior.StopEmitting);
-            if (_smoke != null)
-                _smoke.Stop(withChildren: true, ParticleSystemStopBehavior.StopEmitting);
-
-            if (_light != null)
-            {
-                BurningFireLightBudget.Unregister(_light);
-                Destroy(_light.gameObject);
-                _light = null;
-            }
-
-            StopRig();
-            ClearBurnTint();
-            Destroy(gameObject, FadeOutSeconds);
-        }
-
-        /// <summary>Emission ends now; the live particles, light and loop ride out the same tail.</summary>
-        private void StopRig()
-        {
-            if (_rig != null)
-            {
-                ParticleSystem[] particles = _rig.GetComponentsInChildren<ParticleSystem>(true);
-                for (int i = 0; i < particles.Length; i++)
-                {
-                    if (particles[i] != null)
-                        particles[i].Stop(true, ParticleSystemStopBehavior.StopEmitting);
-                }
-            }
-
-            ReleaseRigLights();
-        }
-
-        /// <summary>Hands the rig's lights back so the budget stops re-enabling them mid-fade.</summary>
-        private void ReleaseRigLights()
-        {
-            if (_rigLights == null) return;
-            for (int i = 0; i < _rigLights.Length; i++)
-                BurningFireLightBudget.Unregister(_rigLights[i].Light);
+            StartEmberTail();
+            StopEmission();
+            // Handed back so the budget stops re-enabling it mid-fade.
+            ReleaseLight();
         }
 
         private void AdvanceFadeOut()
         {
+            if (_visualsReleased)
+            {
+                FinishTailIfReady();
+                return;
+            }
+
             float remaining = Mathf.Clamp01((_fadeEndTime - Time.time) / FadeOutSeconds);
 
-            if (_rigLights != null)
+            if (_light != null)
             {
-                for (int i = 0; i < _rigLights.Length; i++)
+                _light.range = _lightBaseRange * remaining;
+                _light.intensity = _lightBaseIntensity * remaining;
+            }
+
+            if (_loopAudio != null)
+                _loopAudio.volume = Mathf.Max(0f, _loopAudio.volume - Time.deltaTime / FadeOutSeconds);
+
+            ApplyGlow(remaining);
+            if (remaining > 0f) return;
+
+            ReleaseGlow();
+            if (_loopAudio != null) _loopAudio.Stop();
+            // Previously the whole root died here. Remove only its visual children now so no
+            // particles, light, glow or follower work lingers while the root owns the one-shot.
+            for (int i = transform.childCount - 1; i >= 0; i--)
+            {
+                GameObject child = transform.GetChild(i).gameObject;
+                child.SetActive(false);
+                Destroy(child);
+            }
+            _particles = null;
+            _flameEmitters = null;
+            _followers = null;
+            _light = null;
+            _visualsReleased = true;
+            FinishTailIfReady();
+        }
+
+        private void FinishTailIfReady()
+        {
+            if (_tailAudio != null && _tailAudio.isPlaying && AudioSettings.dspTime < _tailDeadline)
+                return;
+            StopOwnedAudio();
+            Destroy(gameObject);
+        }
+
+        private void StopEmission()
+        {
+            if (_particles == null) return;
+            for (int i = 0; i < _particles.Length; i++)
+            {
+                if (_particles[i] != null)
+                    _particles[i].Stop(true, ParticleSystemStopBehavior.StopEmitting);
+            }
+        }
+
+        private void ReleaseLight()
+        {
+            if (_light != null)
+                BurningFireLightBudget.Unregister(_light);
+        }
+
+        /// <summary>
+        /// Glow targets: body renderers with a material that can glow (HDRP _EmissiveColor, or
+        /// _EmissionColor with _EMISSION on) and does not already. The pre-burn state goes into the
+        /// shared ledger once per renderer.
+        /// </summary>
+        private void AcquireGlow()
+        {
+            if (_bodyRenderers == null) return;
+
+            List<GlowTarget> targets = new List<GlowTarget>(_bodyRenderers.Length);
+            for (int i = 0; i < _bodyRenderers.Length; i++)
+            {
+                Renderer renderer = _bodyRenderers[i];
+                if (renderer == null || !TryFindGlowMaterial(renderer, out Material material, out bool hdrp))
+                    continue;
+
+                int key = renderer.GetInstanceID();
+                GlowLedger.Acquire(key, () => CaptureGlow(renderer, material, hdrp));
+                targets.Add(new GlowTarget { Renderer = renderer, Key = key, Hdrp = hdrp });
+            }
+
+            _glowTargets = targets.ToArray();
+            _glowBlock = new MaterialPropertyBlock();
+        }
+
+        private static bool TryFindGlowMaterial(Renderer renderer, out Material material, out bool hdrp)
+        {
+            Material[] shared = renderer.sharedMaterials;
+            for (int i = 0; i < shared.Length; i++)
+            {
+                Material candidate = shared[i];
+                if (candidate == null) continue;
+
+                if (candidate.HasProperty(EmissiveColorProperty))
                 {
-                    Light light = _rigLights[i].Light;
-                    if (light == null) continue;
-                    light.range = _rigLights[i].BaseRange * remaining;
-                    light.intensity = _rigLights[i].BaseIntensity * remaining;
-                    if (remaining <= 0f)
-                        light.enabled = false;
+                    if (!IsBlack(candidate.GetColor(EmissiveColorProperty))) continue;
+                    material = candidate;
+                    hdrp = true;
+                    return true;
+                }
+
+                if (candidate.HasProperty(EmissionColorProperty) && candidate.IsKeywordEnabled("_EMISSION"))
+                {
+                    if (!IsBlack(candidate.GetColor(EmissionColorProperty))) continue;
+                    material = candidate;
+                    hdrp = false;
+                    return true;
                 }
             }
 
-            if (_rigAudio != null)
-                _rigAudio.volume = Mathf.Max(0f, _rigAudio.volume - Time.deltaTime / FadeOutSeconds);
+            material = null;
+            hdrp = false;
+            return false;
         }
 
-        private void CacheRenderers()
+        private static bool IsBlack(Color color)
         {
-            if (_enemy == null || _renderers != null) return;
+            return Mathf.Max(color.r, Mathf.Max(color.g, color.b)) < BlackEmission;
+        }
 
-            Renderer[] allRenderers = _enemy.GetComponentsInChildren<Renderer>(includeInactive: false);
-            List<Renderer> enemyRenderers = new List<Renderer>(allRenderers.Length);
-            for (int i = 0; i < allRenderers.Length; i++)
+        private static GlowSnapshot CaptureGlow(Renderer renderer, Material material, bool hdrp)
+        {
+            GlowSnapshot snapshot = new GlowSnapshot { HadBlock = renderer.HasPropertyBlock(), Hdrp = hdrp };
+            if (hdrp)
             {
-                Renderer renderer = allRenderers[i];
-                if (renderer == null) continue;
-                if (renderer.transform.IsChildOf(transform)) continue;
-                enemyRenderers.Add(renderer);
+                snapshot.Emission = material.GetColor(EmissiveColorProperty);
+                snapshot.ExposureWeight = material.HasProperty(EmissiveExposureWeightProperty)
+                    ? material.GetFloat(EmissiveExposureWeightProperty)
+                    : 1f;
+            }
+            else
+            {
+                snapshot.Emission = material.GetColor(EmissionColorProperty);
             }
 
-            _renderers = enemyRenderers.ToArray();
-            if (_burnBlock == null)
-                _burnBlock = new MaterialPropertyBlock();
+            return snapshot;
         }
 
-        private void ApplyBurnTint()
+        /// <summary>
+        /// An emissive-only ember glow through the property block; the albedo is never touched, so
+        /// the creature reads as lit by its fire rather than painted orange. Exposure weight 0 keeps
+        /// the glow display-referred, the same at noon and at night.
+        /// </summary>
+        private void ApplyGlow(float fade)
         {
-            CacheRenderers();
-            if (_renderers == null || _burnBlock == null) return;
+            if (_glowTargets == null || _glowTargets.Length == 0) return;
 
-            float flicker = 0.55f + Mathf.PerlinNoise(Time.time * 18f, GetInstanceID() * 0.017f) * 0.45f;
-            Color baseTint = Color.Lerp(
-                new Color(0.92f, 0.34f, 0.12f, 1f),
-                new Color(1f, 0.58f, 0.18f, 1f),
-                flicker);
-            Color emissionTint = new Color(1f, 0.32f + flicker * 0.24f, 0.06f, 1f) * (0.9f + flicker * 0.7f);
+            float strength = BurnRigFit.GlowIntensity * BurnRigFit.Flicker(Time.time, _glowSeed)
+                             * (1f + BurnRigFit.PanicLightBoost * _panicBlend) * fade;
+            Color glow = new Color(
+                BurnRigFit.GlowR * strength, BurnRigFit.GlowG * strength, BurnRigFit.GlowB * strength, 1f);
 
-            for (int i = 0; i < _renderers.Length; i++)
+            for (int i = 0; i < _glowTargets.Length; i++)
             {
-                Renderer renderer = _renderers[i];
+                Renderer renderer = _glowTargets[i].Renderer;
                 if (renderer == null) continue;
 
-                renderer.GetPropertyBlock(_burnBlock);
-                _burnBlock.SetColor(BaseColorProperty, baseTint);
-                _burnBlock.SetColor(ColorProperty, baseTint);
-                _burnBlock.SetColor(EmissiveColorProperty, emissionTint);
-                _burnBlock.SetColor(EmissionColorProperty, emissionTint);
-                renderer.SetPropertyBlock(_burnBlock);
+                renderer.GetPropertyBlock(_glowBlock);
+                if (_glowTargets[i].Hdrp)
+                {
+                    _glowBlock.SetColor(EmissiveColorProperty, glow);
+                    _glowBlock.SetFloat(EmissiveExposureWeightProperty, 0f);
+                }
+                else
+                {
+                    _glowBlock.SetColor(EmissionColorProperty, glow);
+                }
+
+                renderer.SetPropertyBlock(_glowBlock);
             }
         }
 
-        private void ClearBurnTint()
+        /// <summary>
+        /// Hands every glow key back once. Only the last holder of a renderer restores it: no block
+        /// before the burn clears it, otherwise the captured material values go back into the
+        /// block it has now. A destroyed renderer still releases its key.
+        /// </summary>
+        private void ReleaseGlow()
         {
-            if (_renderers == null) return;
+            if (_glowReleased || _glowTargets == null) return;
+            _glowReleased = true;
 
-            for (int i = 0; i < _renderers.Length; i++)
+            for (int i = 0; i < _glowTargets.Length; i++)
             {
-                Renderer renderer = _renderers[i];
+                if (!GlowLedger.Release(_glowTargets[i].Key, out GlowSnapshot snapshot)) continue;
+                Renderer renderer = _glowTargets[i].Renderer;
                 if (renderer == null) continue;
-                renderer.SetPropertyBlock(null);
+
+                if (!snapshot.HadBlock)
+                {
+                    renderer.SetPropertyBlock(null);
+                    continue;
+                }
+
+                renderer.GetPropertyBlock(_glowBlock);
+                if (snapshot.Hdrp)
+                {
+                    _glowBlock.SetColor(EmissiveColorProperty, snapshot.Emission);
+                    _glowBlock.SetFloat(EmissiveExposureWeightProperty, snapshot.ExposureWeight);
+                }
+                else
+                {
+                    _glowBlock.SetColor(EmissionColorProperty, snapshot.Emission);
+                }
+
+                renderer.SetPropertyBlock(_glowBlock);
             }
         }
 
         private static float ResolveVisibleLightIntensity()
         {
-            float configured = Plugin.BurningLightIntensity?.Value ?? 2.2f;
-            return Mathf.Max(MinimumVisibleLightIntensity, configured);
-        }
-
-        private static Vector3 ResolveCenter(EnemyAI enemy)
-        {
-            if (enemy == null) return Vector3.zero;
-            if (enemy.eye != null) return enemy.eye.position;
-
-            Renderer renderer = null;
-            if (enemy.skinnedMeshRenderers != null)
-            {
-                for (int i = 0; i < enemy.skinnedMeshRenderers.Length; i++)
-                {
-                    if (enemy.skinnedMeshRenderers[i] == null) continue;
-                    renderer = enemy.skinnedMeshRenderers[i];
-                    break;
-                }
-            }
-
-            if (renderer == null && enemy.meshRenderers != null)
-            {
-                for (int i = 0; i < enemy.meshRenderers.Length; i++)
-                {
-                    if (enemy.meshRenderers[i] == null) continue;
-                    renderer = enemy.meshRenderers[i];
-                    break;
-                }
-            }
-
-            return renderer != null
-                ? renderer.bounds.center
-                : enemy.transform.position + Vector3.up;
+            return Mathf.Max(MinimumVisibleLightIntensity, DefaultLightIntensity);
         }
 
         private static Material ResolveParticleMaterial()
@@ -826,12 +1364,9 @@ namespace Y4NGZUpgrades.Effects
                 if (material.HasProperty("_BaseMap"))
                     material.SetTexture("_BaseMap", texture);
             }
-            if (material.HasProperty("_Color"))
-                material.SetColor("_Color", Color.white);
+            // White is the shader default for the main colour; only the legacy tint needs setting.
             if (material.HasProperty("_TintColor"))
                 material.SetColor("_TintColor", Color.white);
-            if (material.HasProperty("_BaseColor"))
-                material.SetColor("_BaseColor", Color.white);
             material.renderQueue = 3000;
             return material;
         }
@@ -864,33 +1399,53 @@ namespace Y4NGZUpgrades.Effects
             return texture;
         }
 
-        private void OnDestroy()
+        private void OnDisable()
         {
-            if (_flames != null)
-                _flames.Stop(withChildren: true, ParticleSystemStopBehavior.StopEmitting);
-            if (_smoke != null)
-                _smoke.Stop(withChildren: true, ParticleSystemStopBehavior.StopEmitting);
-
-            // Covers the round-end/despawn path, where the enemy takes this object down without ever
-            // running StopAndDestroy.
-            if (_light != null)
-                BurningFireLightBudget.Unregister(_light);
-            ReleaseRigLights();
-
-            ClearBurnTint();
+            // Disabled/destroy-pending owners must not swallow a same-frame burn refresh.
+            _stopping = true;
+            StopOwnedAudio();
         }
 
-        private struct RigLight
+        /// <summary>
+        /// Covers despawn and forced teardown as well as the end of the owned ember tail.
+        /// </summary>
+        private void OnDestroy()
         {
-            internal Light Light;
-            internal float BaseRange;
-            internal float BaseIntensity;
+            ActiveEffects.Remove(this);
+            StopOwnedAudio();
+            ReleaseLight();
+            ReleaseGlow();
+
+            if (DiagnosticsOn)
+            {
+                int ownLights = GetComponentsInChildren<Light>(false).Length;
+                Plugin.Log?.LogInfo(
+                    $"[BurnDebug] burn ended '{_enemyName}' ownLights={ownLights} " +
+                    $"sceneLights={FindObjectsOfType<Light>().Length} glowEntries={GlowLedger.Count}");
+            }
         }
 
         private struct RigFollower
         {
-            internal Transform Container;
+            internal Transform Target;
             internal Transform Bone;
+            internal Vector3 Offset;
+        }
+
+        private struct GlowTarget
+        {
+            internal Renderer Renderer;
+            internal int Key;
+            internal bool Hdrp;
+        }
+
+        /// <summary>A renderer's pre-burn glow state: whether it had a block, and the material's values.</summary>
+        private struct GlowSnapshot
+        {
+            internal bool HadBlock;
+            internal bool Hdrp;
+            internal Color Emission;
+            internal float ExposureWeight;
         }
     }
 }

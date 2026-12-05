@@ -4,27 +4,29 @@ using System.Linq;
 
 namespace Y4NGZUpgrades.Upgrades
 {
+    /// <summary>
+    /// One registered upgrade's place in the skill trees, as the catalog pass resolved it from the
+    /// row's Tree, Requires and first-rank price (#806). Nothing here is recomputed elsewhere.
+    /// </summary>
     public sealed class Y4NGZSkillTreeNodeDefinition
     {
         public Y4NGZSkillTreeNodeDefinition(
             string upgradeId,
-            Y4NGZSkillTreeClass treeClass,
+            UpgradeTree tree,
             int tier,
-            int column,
             int row,
+            int catalogOrder,
             string iconKey,
             int gateRequirement,
             string displayName = null,
-            string prerequisiteUpgradeId = null,
             IEnumerable<string> prerequisiteUpgradeIds = null,
-            IEnumerable<string> connectionUpgradeIds = null,
             bool flatCatalog = false)
         {
             UpgradeId = Y4NGZUpgradeDefinition.NormalizeId(upgradeId);
-            TreeClass = treeClass;
-            Tier = Math.Max(1, tier);
-            Column = Math.Max(0, column);
-            Row = Math.Max(0, row);
+            Tree = tree;
+            Tier = Math.Max(1, Math.Min(UpgradeTreeRules.TierCount, tier));
+            Row = Math.Max(Tier, Math.Min(UpgradeTreeRules.TierCount, row));
+            CatalogOrder = Math.Max(0, catalogOrder);
             IconKey = string.IsNullOrWhiteSpace(iconKey)
                 ? UpgradeId
                 : Y4NGZUpgradeDefinition.NormalizeId(iconKey);
@@ -33,42 +35,43 @@ namespace Y4NGZUpgrades.Upgrades
             DisplayName = string.IsNullOrWhiteSpace(displayName)
                 ? upgradeId ?? string.Empty
                 : displayName;
-
-            List<string> prerequisites = NormalizeIds(prerequisiteUpgradeIds);
-            string singlePrerequisite = Y4NGZUpgradeDefinition.NormalizeId(prerequisiteUpgradeId);
-            if (!string.IsNullOrWhiteSpace(singlePrerequisite)
-                && !prerequisites.Contains(singlePrerequisite, StringComparer.OrdinalIgnoreCase))
-            {
-                prerequisites.Insert(0, singlePrerequisite);
-            }
-
-            List<string> connections = NormalizeIds(connectionUpgradeIds);
-            if (connections.Count == 0)
-                connections.AddRange(prerequisites);
-
-            PrerequisiteUpgradeIds = prerequisites;
-            ConnectionUpgradeIds = connections;
-            PrerequisiteUpgradeId = prerequisites.Count > 0 ? prerequisites[0] : string.Empty;
+            PrerequisiteUpgradeIds = NormalizeIds(prerequisiteUpgradeIds);
         }
 
         public string UpgradeId { get; }
-        public Y4NGZSkillTreeClass TreeClass { get; }
+
+        /// <summary>
+        /// The tree the row's Tree setting resolved to. For a <see cref="FlatCatalog"/> row it only
+        /// orders the UPGRADES page and decides which class its ranks count toward for perk unlocks.
+        /// </summary>
+        public UpgradeTree Tree { get; }
+
+        /// <summary>The tier its first-rank price sets, 1 to 4.</summary>
         public int Tier { get; }
-        public int Column { get; }
+
+        /// <summary>
+        /// The row the tree draws it in, 1 to 4: its tier, or deeper when an upgrade it requires
+        /// is drawn deeper. Equal to <see cref="Tier"/> for a <see cref="FlatCatalog"/> row.
+        /// </summary>
         public int Row { get; }
+
+        /// <summary>The row's index in the catalog table; ties within a tier sort by it.</summary>
+        public int CatalogOrder { get; }
+
         public string IconKey { get; }
+
+        /// <summary>Class ranks its tree must hold before an unowned rank can be bought; 0 for none.</summary>
         public int GateRequirement { get; }
 
         /// <summary>
-        /// This node lives in the flat Augments catalog instead of its class tree (#435): no
-        /// branch lines, no class-investment gate, and it contributes nothing to class
-        /// investment. Its authored tier stays put - that is price and placement metadata.
+        /// This node lives in the flat UPGRADES catalog instead of a tree (#435): no class gate, no
+        /// requirements, and it adds nothing to class investment.
         /// </summary>
         public bool FlatCatalog { get; }
         public string DisplayName { get; }
-        public string PrerequisiteUpgradeId { get; }
+
+        /// <summary>The requirements that count (the effective Requires), in listed order.</summary>
         public IReadOnlyList<string> PrerequisiteUpgradeIds { get; }
-        public IReadOnlyList<string> ConnectionUpgradeIds { get; }
 
         private static List<string> NormalizeIds(IEnumerable<string> ids)
         {

@@ -211,6 +211,37 @@ namespace Y4NGZUpgrades.Patches
     }
 
     /// <summary>
+    /// F-FIST-17: who applies one authoritative fist hit on an enemy. Shaped like vanilla
+    /// <c>EnemyAI.HitEnemyOnLocalClient</c>: the attacker applies its own copy credited to itself,
+    /// and <c>EnemyAI.HitEnemyClientRpc</c> - which skips the peer whose <c>playerClientId</c>
+    /// equals <c>playerWhoHit</c> and credits <c>allPlayerScripts[playerWhoHit]</c> everywhere
+    /// else - carries the attacker's slot. Slots are <c>PlayerControllerB.playerClientId</c>
+    /// values, the index into <c>StartOfRound.allPlayerScripts</c>.
+    /// </summary>
+    internal readonly struct NativeFistHitRoute
+    {
+        /// <summary>The host punched: the RPC skips the host, so it calls HitEnemy itself.</summary>
+        internal readonly bool HostAppliesDirectly;
+        /// <summary>A client punched: the RPC skips that client, so the host confirms the hit to it.</summary>
+        internal readonly bool ConfirmToAttacker;
+        /// <summary>The <c>playerWhoHit</c> sent with HitEnemyClientRpc: always the attacker's slot.</summary>
+        internal readonly int RpcPlayerWhoHit;
+
+        private NativeFistHitRoute(bool hostAppliesDirectly, bool confirmToAttacker, int rpcPlayerWhoHit)
+        {
+            HostAppliesDirectly = hostAppliesDirectly;
+            ConfirmToAttacker = confirmToAttacker;
+            RpcPlayerWhoHit = rpcPlayerWhoHit;
+        }
+
+        internal static NativeFistHitRoute For(int attackerSlot, int hostSlot)
+        {
+            bool attackerIsHost = attackerSlot == hostSlot;
+            return new NativeFistHitRoute(attackerIsHost, !attackerIsHost, attackerSlot);
+        }
+    }
+
+    /// <summary>
     /// Per-attacker, per-target sub-shovel-unit accumulator. F-FIST-6: the remainder used to be
     /// keyed by target alone, so two level-1 players punching the same enemy pooled their
     /// remainders and a punch could be credited to a deposit someone else made. The attacker id is
