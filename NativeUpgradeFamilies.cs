@@ -315,7 +315,7 @@ namespace Y4NGZUpgrades
                 new[] { "lgu_deeper_pockets" },
                 new NativeUpgradeVariant(
                     "Expanded Hotbar",
-                    "Description: Adds hotbar slots to the standard four.\nLevel 1: Five hotbar slots.\nLevel 2: Six hotbar slots.\nLevel 3: Seven hotbar slots.",
+                    "Description: Adds extra hotbar slots.\nLevel 1: 5 hotbar slots\nLevel 2: 6 hotbar slots\nLevel 3: 7 hotbar slots",
                     new[] { 1, 2, 3 }))
         };
 

@@ -38,6 +38,7 @@ internal static partial class UI
     // falls back to the older lookup below.
     public static TMP_FontAsset GetTerminalFont()
     {
+        using var timing = PlayerMenuTiming.Step("runtime font resolve");
         TMP_FontAsset distanceField = TerminalFontLookup.ResolveDistanceField();
         if (distanceField != null) return distanceField;
 

@@ -50,6 +50,18 @@ namespace Y4NGZUpgrades.Gui
             for (int i = 0; i < NameLines.Length; i++)
                 NameSpacings[i] = SkillTreeLayout.NameSpacing(NameLines[i], width);
         }
+
+        internal SkillTreeNodeBox(SkillTreeLayoutNode node, double x, double y, double width, double height, string[] names)
+        {
+            Id = node.Id;
+            X = x;
+            Y = y;
+            Width = width;
+            Height = height;
+            Row = node.Row;
+            NameLines = names;
+            NameSpacings = new double[names.Length];
+        }
     }
 
     public enum SkillTreeLineKind { Stem, Bus, Drop, SameRow, Extra }
@@ -798,8 +810,52 @@ namespace Y4NGZUpgrades.Gui
             }
         }
 
+        /// <summary>Subtract every card from every segment, including half the stroke so diagonal ink clears its edges.</summary>
+        internal static SkillTreeLine[] ClipLines(IReadOnlyList<SkillTreeLine> lines, IReadOnlyList<TagRect> cards)
+        {
+            var result = new List<SkillTreeLine>();
+            var cuts = new List<(double Start, double End)>();
+            foreach (SkillTreeLine line in lines)
+            {
+                cuts.Clear();
+                double dx = line.X1 - line.X0, dy = line.Y1 - line.Y0;
+                foreach (TagRect card in cards)
+                {
+                    double start = 0, end = 1, pad = LineWidth / 2;
+                    if (ClipAxis(line.X0, dx, card.Left - pad, card.Left + card.Width + pad, ref start, ref end)
+                        && ClipAxis(line.Y0, dy, card.Top - pad, card.Top + card.Height + pad, ref start, ref end))
+                        cuts.Add((start, end));
+                }
+                cuts.Sort((a, b) => a.Start.CompareTo(b.Start));
+                double cursor = 0;
+                foreach (var cut in cuts)
+                {
+                    Add(cursor, cut.Start);
+                    cursor = Math.Max(cursor, cut.End);
+                }
+                Add(cursor, 1);
+                void Add(double start, double end)
+                {
+                    if (end - start <= 0.000001) return;
+                    result.Add(new SkillTreeLine(line.RequirementId, line.DependentId, line.Kind,
+                        line.X0 + dx * start, line.Y0 + dy * start, line.X0 + dx * end, line.Y0 + dy * end));
+                }
+            }
+            return result.ToArray();
+        }
+
+        private static bool ClipAxis(double origin, double delta, double low, double high, ref double start, ref double end)
+        {
+            if (Math.Abs(delta) < 0.000001) return origin > low && origin < high;
+            double a = (low - origin) / delta, b = (high - origin) / delta;
+            start = Math.Max(start, Math.Min(a, b));
+            end = Math.Min(end, Math.Max(a, b));
+            return start < end;
+        }
+
         /// <summary>Union each opacity layer before drawing; diagonal Extra segments stay separate.</summary>
-        public static LineLayers LineRects(SkillTreeLayoutResult layout, Func<string, bool> requirementOwned)
+        public static LineLayers LineRects(SkillTreeLayoutResult layout, Func<string, bool> requirementOwned,
+            double width = LineWidth)
         {
             var lit = new List<TagRect>();
             var dim = new List<TagRect>();
@@ -814,8 +870,8 @@ namespace Y4NGZUpgrades.Gui
                     continue;
                 }
                 TagRect rectangle = line.X0 == line.X1
-                    ? new TagRect(line.X0 - LineWidth / 2, Math.Min(line.Y0, line.Y1), LineWidth, Math.Abs(line.Y1 - line.Y0))
-                    : new TagRect(Math.Min(line.X0, line.X1), line.Y0 - LineWidth / 2, Math.Abs(line.X1 - line.X0), LineWidth);
+                    ? new TagRect(line.X0 - width / 2, Math.Min(line.Y0, line.Y1), width, Math.Abs(line.Y1 - line.Y0))
+                    : new TagRect(Math.Min(line.X0, line.X1), line.Y0 - width / 2, Math.Abs(line.X1 - line.X0), width);
                 if (rectangle.Width > 0 && rectangle.Height > 0) (owned ? lit : dim).Add(rectangle);
             }
             return new LineLayers(UnionRects(lit), UnionRects(dim), litExtra.ToArray(), dimExtra.ToArray());

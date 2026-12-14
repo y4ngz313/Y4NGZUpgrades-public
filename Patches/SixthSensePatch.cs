@@ -46,6 +46,7 @@ namespace Y4NGZUpgrades.Patches
         private static readonly string[] ObjectiveNeedles =
         {
             "mainframe",
+            "locker",
             "stash",
             "company",
             "bomb",
@@ -55,6 +56,18 @@ namespace Y4NGZUpgrades.Patches
             "blackout",
             "survey"
         };
+
+        internal static bool MatchesObjectiveTypeName(string typeName)
+        {
+            if (string.IsNullOrEmpty(typeName))
+                return false;
+            for (int i = 0; i < ObjectiveNeedles.Length; i++)
+            {
+                if (typeName.IndexOf(ObjectiveNeedles[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
+        }
 
         private static readonly Dictionary<int, GameObject> ActiveOutlines = new Dictionary<int, GameObject>();
         private static readonly Dictionary<int, RenderableTargetCacheEntry> RenderableTargetCache = new Dictionary<int, RenderableTargetCacheEntry>();
@@ -513,21 +526,7 @@ namespace Y4NGZUpgrades.Patches
             if (type.Namespace == null || !type.Namespace.StartsWith(CompanyAssemblyName + ".", StringComparison.Ordinal))
                 return false;
 
-            string typeName = type.Name;
-            if (string.IsNullOrEmpty(typeName))
-            {
-                return false;
-            }
-
-            for (int i = 0; i < ObjectiveNeedles.Length; i++)
-            {
-                if (typeName.IndexOf(ObjectiveNeedles[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return MatchesObjectiveTypeName(type.Name);
         }
 
         private static bool ResolveObjectiveTarget(Component component, out GameObject root, out Vector3 center)

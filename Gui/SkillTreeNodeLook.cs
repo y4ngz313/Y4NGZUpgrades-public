@@ -129,8 +129,32 @@ namespace Y4NGZUpgrades.Gui
         }
     }
 
+    internal readonly struct TierTreeMarks
+    {
+        internal readonly TagRect Chip, Check, Lock, Link;
+        internal TierTreeMarks(float width)
+        {
+            Chip = new TagRect(width / 2 + 16, 0, 20, 21);
+            Check = new TagRect(width / 2 + 22, 3, 14, 14);
+            Lock = new TagRect(width / 2 + 25, 2, 11, 16);
+            Link = new TagRect(width / 2 - 42, 5, 12, 12);
+        }
+    }
+
     internal static class SkillTreeNodeLooks
     {
+        internal static SkillTreeNodeLook TierTree(in SkillTreeNodeLookInput input, in SkillTreeNodeLook look)
+        {
+            bool requires = input.RequirementMissing && input.OwnedRanks == 0;
+            bool maxed = input.OwnedRanks >= input.MaxRanks;
+            bool gated = input.RankGated && input.OwnedRanks == 0;
+            return new SkillTreeNodeLook(look.State, look.PlateFill,
+                gated ? new LookTint(LookRole.Accent, 0.95f) : look.Frame, gated ? 1f : look.NodeAlpha,
+                gated ? new LookTint(LookRole.Accent, 1f) : look.Icon,
+                true, true, look.GoldPips, maxed, requires, requires,
+                !maxed && !requires, look.ChipRole, SkillTreeSmallBadge.None);
+        }
+
         public const float DimNodeAlpha = 0.55f;
 
         public static SkillTreeNodeLook Classify(in SkillTreeNodeLookInput input)
@@ -180,8 +204,9 @@ namespace Y4NGZUpgrades.Gui
                 : state == SkillTreeNodeState.Part ? new LookShade(LookRole.Accent, 0.12f, 0.96f)
                 : new LookShade(LookRole.BgInput, 0.45f, 0.94f);
 
-            LookTint frame = state == SkillTreeNodeState.Owned ? new LookTint(LookRole.Gold, 0.90f)
-                : state == SkillTreeNodeState.CannotAfford ? new LookTint(LookRole.Accent, 0.45f)
+            // Maxed keeps the open-node outline: the light (Gold) outline is the keyboard focus ring's alone. A maxed node reads by its
+            // stronger fill, its check and its filled pips.
+            LookTint frame = state == SkillTreeNodeState.CannotAfford ? new LookTint(LookRole.Accent, 0.45f)
                 : teaser ? new LookTint(LookRole.Locked, 0.50f)
                 : new LookTint(LookRole.Accent, 0.95f);
 

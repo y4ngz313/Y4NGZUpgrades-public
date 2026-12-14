@@ -114,6 +114,8 @@ public partial class PurchaseMenu
             string capturedKey = key;
             button.onClick.AddListener(() =>
             {
+                if (!_invokingFocusedButton)
+                    SetActiveInputDevice(PlayerMenuInputDevice.Mouse);
                 FocusByKey(capturedKey, scrollIntoView: false);
                 if (!_invokingFocusedButton)
                     HideFocusRing();
@@ -154,42 +156,23 @@ public partial class PurchaseMenu
         _pendingFocusKey = key;
     }
 
-    private static int FindFocusTarget(string key)
-    {
-        for (int i = 0; i < _focusTargets.Count; i++)
-        {
-            if (string.Equals(_focusTargets[i].Key, key, StringComparison.Ordinal))
-                return i;
-        }
-        return -1;
-    }
-
-    /// <summary>
-    /// Plays the purchase flash on the target registered under <paramref name="focusKey"/>. Called
-    /// after the purchase's rebuild has registered its targets again.
-    /// </summary>
-    private static void FlashPurchased(string focusKey)
-    {
-        if (string.IsNullOrEmpty(focusKey)) return;
-        int index = FindFocusTarget(focusKey);
-        if (index >= 0)
-            PlayerMenuBinder.FirePurchased(_focusTargets[index].Animator);
-    }
-
     private static void SetFocusIndex(int index, bool scrollIntoView)
     {
         if (index < 0 || index >= _focusTargets.Count)
         {
             _focusIndex = -1;
             HideFocusRing();
+            WriteFooterHint();
             return;
         }
 
         _focusIndex = index;
         FocusTarget target = _focusTargets[index];
-        ShowFocusRing(target);
+        if (_activeInputDevice == PlayerMenuInputDevice.Keyboard || _invokingFocusedButton)
+            ShowFocusRing(target);
         if (scrollIntoView)
             ScrollFocusIntoView(target);
+        WriteFooterHint();
     }
 
     private static void ShowFocusRing(FocusTarget target)
@@ -261,15 +244,53 @@ public partial class PurchaseMenu
             return;
         }
 
-        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuInspector)) { ToggleInspectorFocus(); return; }
-        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuPreviousSection)) { CycleSection(-1); return; }
-        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuNextSection)) { CycleSection(1); return; }
-        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuUp)) { MoveFocus(0, -1); return; }
-        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuDown)) { MoveFocus(0, 1); return; }
-        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuLeft)) { MoveFocus(-1, 0); return; }
-        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuRight)) { MoveFocus(1, 0); return; }
+        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuInspector))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
+            ToggleInspectorFocus();
+            return;
+        }
+        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuPreviousSection))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
+            CycleSection(-1);
+            return;
+        }
+        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuNextSection))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
+            CycleSection(1);
+            return;
+        }
+        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuUp))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
+            MoveFocus(0, -1);
+            return;
+        }
+        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuDown))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
+            MoveFocus(0, 1);
+            return;
+        }
+        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuLeft))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
+            MoveFocus(-1, 0);
+            return;
+        }
+        if (UpgradeInput.WasPressed(keybinds?.PlayerMenuRight))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
+            MoveFocus(1, 0);
+            return;
+        }
         if (UpgradeInput.WasPressed(keybinds?.PlayerMenuSelect))
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Keyboard);
             ActivateFocusedTarget();
+        }
     }
 
     /// <summary>
@@ -303,15 +324,31 @@ public partial class PurchaseMenu
     // The first registered target of the top row, or of the bottom row when <paramref name="last"/>.
     private static int FindFirstTargetOfEdgeRow(bool last)
     {
-        int edgeRow = _focusTargets[0].Row;
-        for (int i = 1; i < _focusTargets.Count; i++)
+        bool restrictPane = string.Equals(location, nameof(showEmployeeFile), StringComparison.Ordinal);
+        int start = -1;
+        for (int i = 0; i < _focusTargets.Count; i++)
         {
+            if (restrictPane && IsInspectorFocusKey(_focusTargets[i].Key))
+                continue;
+            start = i;
+            break;
+        }
+        if (start < 0)
+            start = 0;
+
+        int edgeRow = _focusTargets[start].Row;
+        for (int i = start + 1; i < _focusTargets.Count; i++)
+        {
+            if (restrictPane && IsInspectorFocusKey(_focusTargets[i].Key))
+                continue;
             int row = _focusTargets[i].Row;
             if (last ? row > edgeRow : row < edgeRow)
                 edgeRow = row;
         }
         for (int i = 0; i < _focusTargets.Count; i++)
         {
+            if (restrictPane && IsInspectorFocusKey(_focusTargets[i].Key))
+                continue;
             if (_focusTargets[i].Row == edgeRow)
                 return i;
         }
@@ -359,9 +396,13 @@ public partial class PurchaseMenu
         int wrapRow = int.MinValue;
         bool hasTarget = false;
         bool hasWrap = false;
+        bool restrictPane = string.Equals(location, nameof(showEmployeeFile), StringComparison.Ordinal);
+        bool currentInInspector = IsInspectorFocusKey(current.Key);
 
         for (int i = 0; i < _focusTargets.Count; i++)
         {
+            if (restrictPane && IsInspectorFocusKey(_focusTargets[i].Key) != currentInInspector)
+                continue;
             int row = _focusTargets[i].Row;
             if (row == current.Row) continue;
 
@@ -392,6 +433,8 @@ public partial class PurchaseMenu
         int bestDistance = int.MaxValue;
         for (int i = 0; i < _focusTargets.Count; i++)
         {
+            if (restrictPane && IsInspectorFocusKey(_focusTargets[i].Key) != currentInInspector)
+                continue;
             if (_focusTargets[i].Row != targetRow) continue;
 
             int distance = Mathf.Abs(_focusTargets[i].Col - current.Col);
@@ -403,30 +446,6 @@ public partial class PurchaseMenu
         }
 
         return best;
-    }
-
-    private static void ActivateFocusedTarget()
-    {
-        if (_focusIndex < 0 || _focusIndex >= _focusTargets.Count) return;
-
-        Button button = _focusTargets[_focusIndex].Button;
-        if (button == null || !button.interactable || !button.isActiveAndEnabled)
-        {
-            MenuAudio.PlayDeny();
-            return;
-        }
-
-        // Reuse the button's normal handler while preserving keyboard input as
-        // the only modality that displays the accessibility focus ring.
-        _invokingFocusedButton = true;
-        try
-        {
-            button.onClick.Invoke();
-        }
-        finally
-        {
-            _invokingFocusedButton = false;
-        }
     }
 
     private static void RegisterInspectorAction(Button button, string id)
@@ -445,37 +464,20 @@ public partial class PurchaseMenu
         _focusIndex = key == null ? -1 : FindFocusTarget(key);
     }
 
-    private static bool IsInspectorFocusKey(string key) =>
-        key.StartsWith("inspector:", StringComparison.Ordinal);
-
-    private static void ToggleInspectorFocus()
-    {
-        if (_focusIndex >= 0 && _focusIndex < _focusTargets.Count &&
-            IsInspectorFocusKey(_focusTargets[_focusIndex].Key))
-        {
-            int index = FindFocusTarget(_contentFocusKey);
-            if (index < 0) index = _focusTargets.FindIndex(x => !IsInspectorFocusKey(x.Key));
-            if (index >= 0) SetFocusIndex(index, true);
-            return;
-        }
-        int inspector = _focusTargets.FindIndex(x => IsInspectorFocusKey(x.Key));
-        if (inspector < 0) return;
-        if (_focusIndex >= 0 && _focusIndex < _focusTargets.Count) _contentFocusKey = _focusTargets[_focusIndex].Key;
-        SetFocusIndex(inspector, false);
-    }
-
     /// <summary>
-    /// The Panel's scale: the Menu Scale setting, shrunk so the live Panel (wider under Y4NGZUI's Immersive theme) keeps 20 units of
-    /// margin on each side of the canvas (contract rule 7).
+    /// The selected menu size times Menu Scale, fitted to the live width with 20 canvas units of margin.
+    /// Immersive already applies the size through its constant-pixel canvas scaler.
     /// </summary>
     internal static float FittedMenuScale(RectTransform canvasRect, RectTransform panel)
     {
-        if (canvasRect == null || panel == null) return MenuScale;
+        float factor = Y4NGZUpgrades.UITheme.OptionalPlayerMenuSizing.Instance.Factor;
+        if (canvasRect == null || panel == null) return factor * MenuScale;
+        Y4NGZUpgrades.UITheme.OptionalPlayerMenuSizing.Instance.ApplyWidth(panel);
         Vector2 canvas = canvasRect.rect.size;
         Vector2 size = panel.rect.size;
-        if (canvas.x <= 0f || canvas.y <= 0f || size.x <= 0f || size.y <= 0f) return MenuScale;
-        float fit = Mathf.Min((canvas.x - 40f) / size.x, (canvas.y - 40f) / size.y);
-        return Mathf.Min(MenuScale, Mathf.Max(0.1f, fit));
+        CanvasScaler scaler = canvasRect.GetComponent<CanvasScaler>();
+        return PlayerMenuScale.Fit(canvas.x, canvas.y, size.x, size.y, MenuScale, factor,
+            scaler != null && scaler.uiScaleMode == CanvasScaler.ScaleMode.ConstantPixelSize);
     }
 
     private static float ScrollPosition(ScrollRect scroll)

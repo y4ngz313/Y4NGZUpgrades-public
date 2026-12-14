@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using GameNetcodeStuff;
 using HarmonyLib;
 using Unity.Collections;
@@ -47,6 +48,7 @@ namespace Y4NGZUpgrades
             "the host sent no skill-tree settings within 12 s (it is probably running an older build).");
 
         private static bool _subscribed;
+        private static readonly HashSet<ulong> LoggedSingleTreeClients = new HashSet<ulong>();
 
         // The host encodes each settings object once, however many clients ask for it.
         private static UpgradeTreeSettings _encodedFor;
@@ -67,6 +69,7 @@ namespace Y4NGZUpgrades
             if (messages == null || !Latch.TryArm(messages, network.ShutdownInProgress))
                 return;
 
+            LoggedSingleTreeClients.Clear();
             bool server = network.IsServer;
             try
             {
@@ -130,6 +133,7 @@ namespace Y4NGZUpgrades
         internal static void Reset()
         {
             Latch.Disarm();
+            LoggedSingleTreeClients.Clear();
             Client.Leave();
         }
 
@@ -163,6 +167,9 @@ namespace Y4NGZUpgrades
             if (network == null || !network.IsServer)
                 return;
 
+            if (UpgradeTreeSettingsSource.Active?.Layout == Gui.LguUpgradeLayout.SingleTree
+                && LoggedSingleTreeClients.Add(senderId))
+                Plugin.Log?.LogInfo($"[UpgradeTreeSync] Sending layout SingleTree and wire v1 settings to client {senderId}; client version is unknown.");
             SendSnapshot(network, senderId, toAll: false);
         }
 

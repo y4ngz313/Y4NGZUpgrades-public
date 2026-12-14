@@ -155,6 +155,7 @@ namespace Y4NGZUpgrades
 
                 SaveDataLifecycle.ResetFiredCrewHostSave(key);
                 CrewRunNetwork.OnHostFiredCrew();
+                HostSaveIdentity.BroadcastIdentityToClients();
             }
         }
 

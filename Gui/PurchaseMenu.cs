@@ -115,8 +115,7 @@ public partial class PurchaseMenu
     {
         if (_themeHookInstalled) return;
         _themeHookInstalled = true;
-        // Never unsubscribed: the handler is inert while the menu is closed, and
-        // a static subscription cannot outlive the assembly.
+        // A static subscription cannot outlive the assembly. Hidden shells rebuild only for a new preset.
         UiTheme.ThemeChanged += OnUiThemeChanged;
     }
 
@@ -124,7 +123,7 @@ public partial class PurchaseMenu
     {
         if (_catalogHookInstalled) return;
         _catalogHookInstalled = true;
-        // Same contract as the theme hook: never unsubscribed, inert while the menu is closed.
+        // Hidden shells retain the pending redraw until reveal; a static subscription has assembly lifetime.
         Y4NGZUpgradeManager.UpgradesChanged += OnUpgradeCatalogChanged;
     }
 
@@ -151,14 +150,15 @@ public partial class PurchaseMenu
     /// <summary>Repaints once for every catalog change raised since the last frame. MenuController.LateUpdate.</summary>
     internal static void FlushCatalogRedraw()
     {
-        if (!_catalogRedrawPending) return;
+        // An award can change a disabled action into a purchase without touching the catalog.
+        if (!_catalogRedrawPending && (!_inspectorWallet.HasValue || _inspectorWallet.Value == SafeCurrency())) return;
+        _inspectorWallet = null;
         _catalogRedrawPending = false;
         if (_root == null || _purchasing || _rebuildingForTheme || _rebuildingForCatalog) return;
 
         _rebuildingForCatalog = true;
         _catalogRedrawFallback = true;
         // Rows, names, tiers or requirements may have moved: every tree lays out again on its next draw.
-        _treeLayouts.Clear();
         try
         {
             RebuildModeRail();
@@ -214,51 +214,63 @@ public partial class PurchaseMenu
     private static void NotifyRankChanged() { _rankRefreshTick++; }
 
     // -
-    //  FOOTER HINT STRINGS
+    //  FOOTER HINT COMPOSER (#2226 D11)
     // -
-    // One plain legend for every view (#655): the movement keys, select and
-    // close, plus TAB where the view has an inspector to jump to. Q/E still
-    // cycles the rail sections but is not advertised. The bracketed tokens are
-    // the keybind slots SetFooterHint resolves; ASCII only - the 3270 SDF atlas
-    // is not guaranteed to carry arrows.
-    private const string HintDefault =
-        "[W/S] [A/D] MOVE   [ENTER] SELECT   [ESC] CLOSE";
-    private const string HintDetails =
-        "[W/S] [A/D] MOVE   [ENTER] SELECT   [TAB] DETAILS   [ESC] CLOSE";
-    // Used where nothing is focusable: a skill-tree section with no data
-    // registers no focus targets at all, so only closing does anything.
-    private const string HintMinimal = "[ESC] CLOSE";
-    // Appended while the view's scroll rect holds more than its viewport:
-    // MenuScrollRect takes the mouse wheel there.
-    private const string HintScroll = "   [WHEEL] SCROLL";
-
-    private static string _footerHintRequest;
+    // Driven by PlayerMenuFooterHints from live IngameKeybinds labels, active input device
+    // (mouse-first on open/cursor activity, keyboard on navigation keypresses), active tab, and
+    // focused target state. ASCII only - the 3270 SDF atlas is not guaranteed to carry arrows.
+    private static PlayerMenuInputDevice _activeInputDevice = PlayerMenuInputDevice.Mouse;
+    private static PlayerMenuFooterPage _footerPage = PlayerMenuFooterPage.EmployeeFile;
     private static ScrollRect _footerScroll;
     private static bool _footerScrolls;
-    // Set by the tile-grid overload: the view decided whether it scrolls, there is no ScrollRect to watch.
+    // Set by the tile-grid overload: the view decided whether its primary pane scrolls without a ScrollRect.
     private static bool _footerScrollFixed;
+    private static string _lastFooterText;
 
-    /// <summary>
-    /// Sets the footer legend. <paramref name="scroll"/> is the view's content
-    /// scroll rect, if any: the legend gains [WHEEL] SCROLL whenever that
-    /// content is taller than its viewport (<see cref="RefreshFooterScroll"/>).
-    /// </summary>
-    private static void SetFooterHint(string hint, ScrollRect scroll = null)
+    internal static void ResetInputDeviceForOpen()
     {
-        _footerHintRequest = hint ?? HintDefault;
-        _footerScroll = scroll;
-        _footerScrollFixed = false;
-        _footerScrolls = ContentOverflows(scroll);
+        _activeInputDevice = PlayerMenuInputDevice.Mouse;
+        _lastFooterText = null;
+    }
+
+    internal static void SetActiveInputDevice(PlayerMenuInputDevice device)
+    {
+        if (_activeInputDevice == device)
+            return;
+        _activeInputDevice = device;
         WriteFooterHint();
     }
 
-    /// <summary>The legend for content that scrolls without a ScrollRect (the UPGRADES tile grid).</summary>
-    private static void SetFooterHint(string hint, bool scrolls)
+    internal static void ObserveMouseActivity()
     {
-        _footerHintRequest = hint ?? HintDefault;
+        var mouse = UnityEngine.InputSystem.Mouse.current;
+        if (mouse == null)
+            return;
+        if (mouse.delta.ReadValue().sqrMagnitude > 2f
+            || mouse.leftButton.wasPressedThisFrame
+            || mouse.rightButton.wasPressedThisFrame
+            || mouse.middleButton.wasPressedThisFrame
+            || mouse.scroll.ReadValue().sqrMagnitude > 0.01f)
+        {
+            SetActiveInputDevice(PlayerMenuInputDevice.Mouse);
+        }
+    }
+
+    private static void SetFooterPage(PlayerMenuFooterPage page, ScrollRect scroll = null)
+    {
+        _footerPage = page;
+        _footerScroll = scroll;
+        _footerScrollFixed = false;
+        _footerScrolls = ComputeAnyVisibleScrolls(ContentOverflows(scroll));
+        WriteFooterHint();
+    }
+
+    private static void SetFooterPage(PlayerMenuFooterPage page, bool primaryScrolls)
+    {
+        _footerPage = page;
         _footerScroll = null;
         _footerScrollFixed = true;
-        _footerScrolls = scrolls;
+        _footerScrolls = ComputeAnyVisibleScrolls(primaryScrolls);
         WriteFooterHint();
     }
 
@@ -269,36 +281,64 @@ public partial class PurchaseMenu
     /// </summary>
     internal static void RefreshFooterScroll()
     {
-        if (_footerScrollFixed)
-            return;
-        bool scrolls = ContentOverflows(_footerScroll);
+        bool primary = _footerScrollFixed ? _footerScrollsPrimary : ContentOverflows(_footerScroll);
+        bool scrolls = ComputeAnyVisibleScrolls(primary);
         if (scrolls == _footerScrolls)
             return;
         _footerScrolls = scrolls;
         WriteFooterHint();
     }
 
+    private static bool _footerScrollsPrimary;
+
+    private static bool ComputeAnyVisibleScrolls(bool primaryScrolls)
+    {
+        _footerScrollsPrimary = primaryScrolls;
+        if (primaryScrolls)
+            return true;
+        if (_inspector == null)
+            return false;
+        if (_inspector.DescScroll != null
+            && _inspector.DescScroll.gameObject.activeInHierarchy
+            && ContentOverflows(_inspector.DescScroll))
+            return true;
+        if (_inspector.EmployeeFileScroll != null
+            && _inspector.EmployeeFileScroll.gameObject.activeInHierarchy
+            && ContentOverflows(_inspector.EmployeeFileScroll))
+            return true;
+        return false;
+    }
+
+    private static PlayerMenuKeyLabels CurrentKeyLabels()
+    {
+        IngameKeybinds keybinds = Plugin.Keybinds;
+        return new PlayerMenuKeyLabels(
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuUp, "W"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuDown, "S"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuLeft, "A"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuRight, "D"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuPreviousSection, "Q"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuNextSection, "E"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuSelect, "ENTER"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuInspector, "TAB"),
+            UpgradeInput.DisplayLabel(keybinds?.PlayerMenuClose, "ESC"));
+    }
+
     private static void WriteFooterHint()
     {
-        if (_footerHint == null || _footerHintRequest == null)
+        if (_footerHint == null)
             return;
 
-        IngameKeybinds keybinds = Plugin.Keybinds;
-        string resolved = _footerScrolls ? _footerHintRequest + HintScroll : _footerHintRequest;
-        resolved = resolved.Replace("[W/S]", "[" + UpgradeInput.DisplayPair(
-            keybinds?.PlayerMenuUp, "W", keybinds?.PlayerMenuDown, "S") + "]");
-        resolved = resolved.Replace("[A/D]", "[" + UpgradeInput.DisplayPair(
-            keybinds?.PlayerMenuLeft, "A", keybinds?.PlayerMenuRight, "D") + "]");
-        resolved = resolved.Replace("[ENTER]", "[" + UpgradeInput.DisplayLabel(
-            keybinds?.PlayerMenuSelect, "ENTER") + "]");
-        resolved = resolved.Replace("[ESC]", "[" + UpgradeInput.DisplayLabel(
-            keybinds?.PlayerMenuClose, "ESC") + "]");
-        resolved = resolved.Replace("[TAB]", "[" + UpgradeInput.DisplayLabel(
-            keybinds?.PlayerMenuInspector, "TAB") + "]");
-        // Keys read in the accent, the words between them in Body. Only the colour
-        // changes; the strings above stay the literal binding contract.
+        PlayerMenuFooterState state = BuildCurrentFooterState();
+        PlayerMenuKeyLabels keys = CurrentKeyLabels();
+        string resolved = PlayerMenuFooterHints.Compose(in state, in keys);
         string keyHex = "#" + ColorUtility.ToHtmlStringRGBA(Palette.Accent);
-        _footerHint.text = FooterKeyPattern.Replace(resolved, "<color=" + keyHex + ">$0</color>");
+        string formatted = FooterKeyPattern.Replace(resolved, "<color=" + keyHex + ">$0</color>");
+        if (string.Equals(_lastFooterText, formatted, StringComparison.Ordinal))
+            return;
+        _lastFooterText = formatted;
+        _footerHint.text = formatted;
+        MarkHudSurfaceDirty();
     }
 
     private static readonly Regex FooterKeyPattern = new Regex(@"\[[^\]]*\]", RegexOptions.CultureInvariant);
@@ -350,7 +390,8 @@ public partial class PurchaseMenu
             // #435: LGU-only mode with Late Game Upgrades integrated hides every native row, so
             // the PERKS page would open empty; Augments carries the whole catalog instead.
             IsAvailable = () => LguCatalogLayout.ClassTreesAvailable(
-                Y4NGZUpgradeManager.CurrentPolicy.NativeCatalogHidden)
+                Y4NGZUpgradeManager.CurrentPolicy.NativeCatalogHidden,
+                UpgradeTreeSettingsSource.Active?.Layout ?? LguCatalogLayout.DefaultLayout)
         },
         // #435: only while the registered catalog holds flat rows - the SeparateCatalog layout,
         // or LGU-only mode with Late Game Upgrades integrated. No provider, an integration
@@ -549,28 +590,21 @@ public partial class PurchaseMenu
         return field != null && field.isFocused;
     }
 
-    private readonly struct PerformanceCluster
-    {
-        internal readonly string Title;
-        internal readonly PerformanceStat[] Stats;
-
-        internal PerformanceCluster(string title, PerformanceStat[] stats)
-        {
-            Title = title;
-            Stats = stats;
-        }
-    }
-
     private static (int owned, int total) GetSkillTreeCollectionCount(UpgradeTree tree)
     {
-        IReadOnlyList<Y4NGZSkillTreeNodeDefinition> nodes = Y4NGZUpgradeManager.GetSkillTreeNodes(tree);
-        int total = nodes?.Count ?? 0;
+        bool single = UpgradeTreeSettingsSource.Active?.Layout == LguUpgradeLayout.SingleTree;
+        IReadOnlyList<Y4NGZSkillTreeNodeDefinition> nodes = Y4NGZUpgradeManager.GetSkillTreeNodes(single ? UpgradeTree.Single : tree);
+        int total = 0;
         int owned = 0;
         if (nodes != null)
         {
             for (int i = 0; i < nodes.Count; i++)
             {
-                if (nodes[i] != null && Y4NGZUpgradeManager.GetLevel(nodes[i].UpgradeId) > 0)
+                if (nodes[i] == null || (single && (!UpgradeCatalogTable.TryGet(nodes[i].UpgradeId, out var entry)
+                    || (UpgradeTree)entry.TreeClass != tree)))
+                    continue;
+                total++;
+                if (Y4NGZUpgradeManager.GetLevel(nodes[i].UpgradeId) > 0)
                     owned++;
             }
         }
@@ -593,10 +627,9 @@ public partial class PurchaseMenu
                 continue;
 
             total++;
-            string name = !string.IsNullOrEmpty(unlockable.unlockableName)
-                ? unlockable.unlockableName
-                : "Suit " + i;
-            if (unlockable.alreadyUnlocked || (data.suits?.Contains(name) ?? false))
+            string name = SuitCatalogEntry.FormatSuitName(unlockable.unlockableName, i);
+            if (ProgressionSuitRules.IsSuitOwned(
+                    unlockable.alreadyUnlocked, unlockable.hasBeenUnlockedByPlayer, data.suits, name))
                 owned++;
         }
         return (owned, total);
@@ -666,7 +699,8 @@ public partial class PurchaseMenu
     {
         IReadOnlyList<Y4NGZSkillTreeNodeDefinition> flatNodes = Y4NGZUpgradeManager.GetFlatCatalogNodes();
         UpgradeCatalogView view = LguCatalogLayout.Resolve(
-            requested, Y4NGZUpgradeManager.CurrentPolicy.NativeCatalogHidden, flatNodes.Count);
+            requested, Y4NGZUpgradeManager.CurrentPolicy.NativeCatalogHidden, flatNodes.Count,
+            UpgradeTreeSettingsSource.Active?.Layout ?? LguCatalogLayout.DefaultLayout);
         // A fallback is a different screen from the one asked for, so it opens at the top.
         if (view != requested)
             resetScroll = true;
@@ -761,6 +795,8 @@ public partial class PurchaseMenu
         internal bool GateLocked;
         internal bool PrerequisiteLocked;
         internal int RanksNeeded;
+        internal int GateInvestment;
+        internal int GateRequirement;
     }
 
     private static SkillTreeLockState GetSkillTreeLockState(
@@ -768,11 +804,15 @@ public partial class PurchaseMenu
         int currentLevel)
     {
         SkillTreeLockState state = new SkillTreeLockState();
+        // The public inspector can also show an upgrade outside the active tree.
+        if (node == null) return state;
         UpgradeLock locks = Y4NGZUpgradeManager.GetUpgradeLock(node, currentLevel);
         state.GateLocked = (locks & UpgradeLock.Gate) != 0;
         state.PrerequisiteLocked = (locks & UpgradeLock.Requires) != 0;
+        state.GateInvestment = Y4NGZUpgradeManager.GetTreeGateInvestment(node);
+        state.GateRequirement = node.GateRequirement;
         if (state.GateLocked)
-            state.RanksNeeded = Math.Max(1, node.GateRequirement - Y4NGZUpgradeManager.GetTreeInvestment(node.Tree));
+            state.RanksNeeded = Math.Max(1, state.GateRequirement - state.GateInvestment);
         return state;
     }
 
@@ -797,7 +837,8 @@ public partial class PurchaseMenu
             }
         }
 
-        return SkillTreeTierPresentation.LockText(locks, SkillTreeDisplayName(node.Tree), state.RanksNeeded, missing);
+        string rankSource = node.Tree == UpgradeTree.Single ? "LOWER-TIER" : SkillTreeDisplayName(node.Tree);
+        return SkillTreeTierPresentation.LockText(locks, rankSource, state.RanksNeeded, missing);
     }
 
     private static Texture2D LoadUpgradeIconTexture(string iconKey)

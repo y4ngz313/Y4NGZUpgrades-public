@@ -72,6 +72,22 @@ namespace Y4NGZUpgrades
         private static readonly Lazy<MethodInfo> StopPresentation =
             Method(PresentationApiTypeName, "StopPresentationForHeldItemStow", new[] { typeof(PlayerControllerB) });
 
+        private static readonly Lazy<Func<PlayerControllerB, GrabbableObject, bool>> SuppressHeldItemWorldMesh =
+            new Lazy<Func<PlayerControllerB, GrabbableObject, bool>>(() =>
+            {
+                Type type = FindType(PresentationApiTypeName);
+                MethodInfo method = type?.GetMethod(
+                    "ShouldSuppressHeldItemWorldMesh",
+                    BindingFlags.Public | BindingFlags.Static,
+                    null,
+                    new[] { typeof(PlayerControllerB), typeof(GrabbableObject) },
+                    null);
+                return method?.ReturnType == typeof(bool)
+                    ? (Func<PlayerControllerB, GrabbableObject, bool>)Delegate.CreateDelegate(
+                        typeof(Func<PlayerControllerB, GrabbableObject, bool>), method)
+                    : null;
+            });
+
         internal static void StopPresentationForHeldItemStow(PlayerControllerB player)
         {
             MethodInfo method = Resolve(StopPresentation, "StopPresentationForHeldItemStow");
@@ -80,6 +96,19 @@ namespace Y4NGZUpgrades
 
             try { method.Invoke(null, new object[] { player }); }
             catch (Exception ex) { Warn("StopPresentationForHeldItemStow", ex); }
+        }
+
+        internal static bool ShouldSuppressHeldItemWorldMesh(PlayerControllerB player, GrabbableObject item)
+        {
+            if (player == null || item == null)
+                return false;
+
+            try { return SuppressHeldItemWorldMesh.Value?.Invoke(player, item) ?? false; }
+            catch (Exception ex)
+            {
+                Warn("ShouldSuppressHeldItemWorldMesh", ex);
+                return false;
+            }
         }
 
         // -- Incoming firearm resistance (upgrade descriptions) ---------------------------------

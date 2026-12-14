@@ -8,22 +8,7 @@ using Y4NGZUpgrades.Config;
 
 namespace Y4NGZUpgrades.Upgrades
 {
-    /// <summary>
-    /// Binds prices inside each upgrade's class-first sections in Y4NGZUpgrades.cfg: players edit
-    /// one plainly named integer for each purchase step.
-    /// </summary>
-    internal readonly struct EffectiveUpgradePrices
-    {
-        internal EffectiveUpgradePrices(int unlockPrice, int[] tierPrices)
-        {
-            UnlockPrice = Math.Max(0, unlockPrice);
-            TierPrices = tierPrices ?? Array.Empty<int>();
-        }
-
-        internal int UnlockPrice { get; }
-        internal int[] TierPrices { get; }
-    }
-
+    /// <summary>Binds one plainly named price key per purchase step in each upgrade's class-first section.</summary>
     internal sealed class PerUpgradeConfig
     {
         private const string SkillTreeSection = "Skill Tree";

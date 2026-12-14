@@ -149,6 +149,20 @@ namespace Y4NGZUpgrades.Upgrades
             UpgradeTreeSettings settings = selectSettings(rows)
                 ?? throw new InvalidOperationException("The catalog pass got no skill-tree settings.");
 
+            if (settings.Layout == LguUpgradeLayout.SingleTree)
+            {
+                var offered = new List<UpgradeCatalogTable.Entry>();
+                var levels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (UpgradeCatalogTable.Entry entry in rows.Registered)
+                {
+                    if (!SingleUpgradeTree.TryGet(entry.Id, out _))
+                        continue;
+                    offered.Add(entry);
+                    levels.Add(entry.Id, rows.LevelsOf(entry.Id));
+                }
+                rows = new UpgradeTreePassRows(offered, levels);
+            }
+
             // The layout is one snapshot too (#701): it decides whether imported rows join the
             // class trees or sit on the UPGRADES page.
             bool separate = LguCatalogLayout.UsesFlatCatalog(settings.Layout, facts.Policy.NativeCatalogHidden);
@@ -180,6 +194,8 @@ namespace Y4NGZUpgrades.Upgrades
         /// <summary>A row the settings do not carry (an older host's snapshot) uses the shipped defaults.</summary>
         internal static UpgradeRowSettings RowFor(UpgradeCatalogTable.Entry entry, UpgradeTreeSettings settings)
         {
+            if (settings.Layout == LguUpgradeLayout.SingleTree && SingleUpgradeTree.TryGet(entry.Id, out var single))
+                return SingleUpgradeTree.Settings(single, entry.MaxTier);
             return settings.Rows.TryGetValue(entry.Id, out UpgradeRowSettings row) && row != null
                 ? row
                 : DefaultRow(entry);

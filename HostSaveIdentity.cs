@@ -9,18 +9,6 @@ using Y4NGZUpgrades.Upgrades;
 
 namespace Y4NGZUpgrades
 {
-    internal enum HostSaveScope
-    {
-        /// <summary>Hosting or solo: the local save identity is authoritative.</summary>
-        UseLocalSave = 0,
-
-        /// <summary>Joined a remote host whose save identity is known.</summary>
-        UseHostKey = 1,
-
-        /// <summary>Joined a remote host, identity not yet delivered: persist nothing.</summary>
-        Pending = 2
-    }
-
     /// <summary>
     /// Scopes every Y4NGZUpgrades persistent store to the HOST's save identity while joined to a
     /// remote lobby.
@@ -41,28 +29,16 @@ namespace Y4NGZUpgrades
     /// </summary>
     internal static class HostSaveIdentity
     {
-        private const float RequestRetrySeconds = 1.5f;
-
-        /// <summary>
-        /// Only ever consumed when the host never answers at all (vanilla host, or a host running a
-        /// build without this channel). A host that answers "no identity yet" - which happens while
-        /// a brand-new save file has not been written to disk - keeps the client Pending forever
-        /// rather than silently falling back onto the client's own save.
-        /// </summary>
-        private const float NoReplyGraceSeconds = 12f;
-
         /// <summary>
         /// The identity reply's delivery. The crew-run snapshot shares it, so a snapshot sent just
         /// before a reply arrives first.
         /// </summary>
         internal const NetworkDelivery IdentityDelivery = NetworkDelivery.ReliableFragmentedSequenced;
 
+        private static readonly HostSaveHandshakeState Handshake = new HostSaveHandshakeState();
+
         private static string hostIdentity;
         private static string hostSaveKey;
-        private static bool hostSpeaksProtocol;
-        private static float nextRequestAt;
-        private static float graceExpiresAt;
-        private static bool fallbackLogged;
         private static bool resolving;
         private static bool mutatingStores;
 
@@ -99,54 +75,68 @@ namespace Y4NGZUpgrades
                 // LguPerkGrantRules.SettingsMatchSave refuses a perk grant on that pair.
                 if (hostSaveKey != null || hostIdentity != null)
                     ClearIdentity("no longer joined to a remote host");
+                else if (Handshake.GraceExpiresAt > 0f || Handshake.RequestAttempts > 0)
+                    Handshake.Reset();
                 return HostSaveScope.UseLocalSave;
             }
 
             if (hostSaveKey != null)
             {
+                if (Handshake.ReverifyRequested
+                    && Handshake.ConsumeReverifyIfReady(IsClientReadyToExchange(out NetworkManager reverifyNetwork)))
+                {
+                    SendIdentityRequest(reverifyNetwork);
+                }
+
                 key = hostSaveKey;
                 return HostSaveScope.UseHostKey;
             }
 
-            if (graceExpiresAt <= 0f)
-                graceExpiresAt = Time.unscaledTime + NoReplyGraceSeconds;
+            bool readyToExchange = IsClientReadyToExchange(out NetworkManager networkManager);
+            HostSaveScope scope = Handshake.EvaluatePending(
+                Time.unscaledTime,
+                readyToExchange,
+                out bool shouldSendRequest,
+                out bool shouldTriggerFallback);
 
-            RequestIdentityIfDue();
+            if (shouldSendRequest)
+                SendIdentityRequest(networkManager);
 
             // A host that has answered at least once is running this channel: keep waiting for a
             // real identity rather than writing host-session progress into the client's own save.
-            if (!hostSpeaksProtocol && Time.unscaledTime >= graceExpiresAt)
+            if (shouldTriggerFallback)
             {
-                if (!fallbackLogged)
+                Plugin.Log?.LogWarning(
+                    "[HostSaveIdentity] Host never sent a save identity; falling back to this " +
+                    "client's own save scope (host is probably running an older build).");
+
+                // The fallback is a store-scope change like any other. Without this
+                // the stores stay pointed at nothing - StartOfRound.Start already tried and
+                // failed - and every upgrade reads level 0 for the whole lobby. The latch makes
+                // the re-entrant SaveKey calls the re-point makes observe the decision above.
+                mutatingStores = true;
+                try
                 {
-                    fallbackLogged = true;
-                    Plugin.Log?.LogWarning(
-                        "[HostSaveIdentity] Host never sent a save identity; falling back to this " +
-                        "client's own save scope (host is probably running an older build).");
-
-                    // The fallback is a store-scope change like any other. Without this
-                    // the stores stay pointed at nothing - StartOfRound.Start already tried and
-                    // failed - and every upgrade reads level 0 for the whole lobby. The latch makes
-                    // the re-entrant SaveKey calls the re-point makes observe the decision above.
-                    mutatingStores = true;
-                    try
-                    {
-                        RepointLiveStores();
-                    }
-                    finally
-                    {
-                        mutatingStores = false;
-                    }
+                    RepointLiveStores();
                 }
-
-                return HostSaveScope.UseLocalSave;
+                finally
+                {
+                    mutatingStores = false;
+                }
             }
 
-            return HostSaveScope.Pending;
+            return scope;
         }
 
         internal static void RegisterNetworkMessages(NetworkManager network)
         {
+            // A fresh CustomMessagingManager means a new lobby session; drop any stale wait or
+            // left-over host key from a missed Disconnect before arming this lobby's handlers.
+            if (hostSaveKey != null || hostIdentity != null)
+                ClearIdentity("new lobby messaging manager");
+            else
+                Handshake.Reset();
+
             CustomMessagingManager mgr = network.CustomMessagingManager;
             if (network.IsServer)
                 mgr.RegisterNamedMessageHandler(SaveIdentityNames.HostSaveRequestMessage, OnRequestIdentityServerRpc);
@@ -158,8 +148,50 @@ namespace Y4NGZUpgrades
 
         internal static void RequestIdentityFromHost()
         {
-            nextRequestAt = 0f;
-            RequestIdentityIfDue();
+            if (!IsJoinedRemoteClient())
+                return;
+
+            if (hostSaveKey != null)
+                Handshake.RequestReverify();
+            else
+                Handshake.ForceNextRequestDue();
+
+            Resolve(out _);
+        }
+
+        internal static void BroadcastIdentityToClients()
+        {
+            NetworkManager networkManager = NetworkManager.Singleton;
+            if (networkManager == null
+                || !networkManager.IsServer
+                || !networkManager.IsListening
+                || networkManager.ShutdownInProgress)
+            {
+                return;
+            }
+
+            NamedMessageSetup.EnsureRegistered();
+            foreach (ulong clientId in networkManager.ConnectedClientsIds)
+            {
+                if (clientId != NetworkManager.ServerClientId)
+                    SendIdentityToClient(networkManager, clientId);
+            }
+        }
+
+        internal static void PushIdentityToJoiningClient(ulong clientId)
+        {
+            NetworkManager networkManager = NetworkManager.Singleton;
+            if (networkManager == null
+                || !networkManager.IsServer
+                || !networkManager.IsListening
+                || networkManager.ShutdownInProgress
+                || clientId == NetworkManager.ServerClientId)
+            {
+                return;
+            }
+
+            NamedMessageSetup.EnsureRegistered();
+            SendIdentityToClient(networkManager, clientId);
         }
 
         internal static void Clear()
@@ -198,21 +230,36 @@ namespace Y4NGZUpgrades
         {
             NetworkManager networkManager = NetworkManager.Singleton;
             return networkManager != null
-                   && networkManager.IsListening
-                   && networkManager.IsClient
-                   && !networkManager.IsServer;
+                   && HostSaveHandshakeState.IsJoinedRemoteClient(
+                       hasNetwork: true,
+                       isListening: networkManager.IsListening,
+                       shutdownInProgress: networkManager.ShutdownInProgress,
+                       isClient: networkManager.IsClient,
+                       isServer: networkManager.IsServer);
         }
 
-        private static void RequestIdentityIfDue()
+        private static bool IsClientReadyToExchange(out NetworkManager networkManager)
         {
-            if (Time.unscaledTime < nextRequestAt)
-                return;
+            networkManager = NetworkManager.Singleton;
+            if (networkManager == null
+                || !networkManager.IsListening
+                || networkManager.ShutdownInProgress
+                || networkManager.IsServer
+                || !networkManager.IsConnectedClient
+                || networkManager.CustomMessagingManager == null)
+            {
+                return false;
+            }
 
-            nextRequestAt = Time.unscaledTime + RequestRetrySeconds;
+            // Never transmit a request before this client's reply and crew-run handlers exist on
+            // the live CustomMessagingManager; otherwise Netcode drops the host's immediate reply.
+            return NamedMessageSetup.EnsureRegistered();
+        }
 
-            NetworkManager networkManager = NetworkManager.Singleton;
+        private static void SendIdentityRequest(NetworkManager networkManager)
+        {
             CustomMessagingManager mgr = networkManager?.CustomMessagingManager;
-            if (mgr == null || networkManager.IsServer || !networkManager.IsConnectedClient)
+            if (mgr == null || networkManager.IsServer || !networkManager.IsConnectedClient || networkManager.ShutdownInProgress)
                 return;
 
             try
@@ -232,7 +279,16 @@ namespace Y4NGZUpgrades
         private static void OnRequestIdentityServerRpc(ulong senderId, FastBufferReader reader)
         {
             NetworkManager networkManager = NetworkManager.Singleton;
-            if (networkManager == null || !networkManager.IsServer)
+            if (networkManager == null || !networkManager.IsServer || networkManager.ShutdownInProgress)
+                return;
+
+            SendIdentityToClient(networkManager, senderId);
+        }
+
+        private static void SendIdentityToClient(NetworkManager networkManager, ulong targetClientId)
+        {
+            CustomMessagingManager messages = networkManager?.CustomMessagingManager;
+            if (messages == null || !networkManager.IsServer || networkManager.ShutdownInProgress)
                 return;
 
             try
@@ -245,25 +301,27 @@ namespace Y4NGZUpgrades
                 // The crew run goes first, on the same delivery, so the client holds it before this
                 // reply applies the identity. It catches its own failures, so this reply always goes.
                 if (identity.Length > 0)
-                    Patches.CrewRunNetwork.SendSnapshotTo(senderId, identity);
+                    Patches.CrewRunNetwork.SendSnapshotTo(targetClientId, identity);
 
                 using var writer = new FastBufferWriter(128, Allocator.Temp);
                 writer.WriteValueSafe(new FixedString64Bytes(identity));
-                networkManager.CustomMessagingManager.SendNamedMessage(
-                    SaveIdentityNames.HostSaveIdentityMessage, senderId, writer,
+                messages.SendNamedMessage(
+                    SaveIdentityNames.HostSaveIdentityMessage, targetClientId, writer,
                     IdentityDelivery);
             }
             catch (Exception e)
             {
-                if (LogGate.Once("Y4NGZUpgrades.HostSaveIdentity.reply:" + senderId, LogScope.Round))
-                    Plugin.Log?.LogWarning($"[HostSaveIdentity] OnRequestIdentityServerRpc failed: {e}");
+                if (LogGate.Once("Y4NGZUpgrades.HostSaveIdentity.reply:" + targetClientId, LogScope.Round))
+                    Plugin.Log?.LogWarning($"[HostSaveIdentity] SendIdentityToClient failed: {e}");
             }
         }
 
         private static void OnIdentityClientRpc(ulong senderId, FastBufferReader reader)
         {
             NetworkManager networkManager = NetworkManager.Singleton;
-            if (networkManager == null || networkManager.IsServer
+            if (networkManager == null
+                || networkManager.IsServer
+                || networkManager.ShutdownInProgress
                 || senderId != NetworkManager.ServerClientId)
             {
                 return;
@@ -272,18 +330,19 @@ namespace Y4NGZUpgrades
             try
             {
                 reader.ReadValueSafe(out FixedString64Bytes payload);
-                hostSpeaksProtocol = true;
+                Handshake.MarkHostSpokeProtocol();
 
                 string identity = payload.ToString()?.Trim();
                 if (string.IsNullOrEmpty(identity))
                 {
                     // Host has no save identity yet (fresh file not written). Keep retrying; one
                     // Warning per round once the host has had NoReplyGraceSeconds to produce one.
-                    if (graceExpiresAt > 0f && Time.unscaledTime >= graceExpiresAt
+                    if (Handshake.GraceExpiresAt > 0f
+                        && Time.unscaledTime >= Handshake.GraceExpiresAt
                         && LogGate.Once("Y4NGZUpgrades.HostSaveIdentity.empty:" + senderId, LogScope.Round))
                     {
                         Plugin.Log?.LogWarning(
-                            $"[Y4NGZUpgrades.HostSaveIdentity] Host (client {senderId}) still answers with an empty save identity after {NoReplyGraceSeconds}s; " +
+                            $"[Y4NGZUpgrades.HostSaveIdentity] Host (client {senderId}) still answers with an empty save identity after {HostSaveHandshakeState.NoReplyGraceSeconds}s; " +
                             "this client keeps asking and keeps its stores unpointed rather than falling back to its own save, " +
                             "so per-save progression and upgrades stay unloaded; check that the host has a save loaded and runs a current build.");
                     }
@@ -341,7 +400,7 @@ namespace Y4NGZUpgrades
 
                 hostIdentity = identity;
                 hostSaveKey = SaveIdentityNames.HostKeyPrefix + identity;
-                fallbackLogged = false;
+                Handshake.MarkIdentityApplied();
 
                 Plugin.Log?.LogInfo(
                     $"[HostSaveIdentity] joined-host identity={identity}, store={hostSaveKey}");
@@ -372,10 +431,7 @@ namespace Y4NGZUpgrades
 
                 hostIdentity = null;
                 hostSaveKey = null;
-                hostSpeaksProtocol = false;
-                nextRequestAt = 0f;
-                graceExpiresAt = 0f;
-                fallbackLogged = false;
+                Handshake.Reset();
 
                 // Drop the host-scoped snapshots so the next read re-loads the local save.
                 RepointLiveStores();
@@ -404,6 +460,8 @@ namespace Y4NGZUpgrades
             // zeros. SwitchToCurrentSave raises UpgradesChanged on a real scope change, but a
             // re-point that lands on the same key must re-publish too, so say it explicitly here.
             TryRun(Patches.UpgradeTierSync.BroadcastLocalTiers, "upgrade tier re-broadcast");
+            TryRun(ProgressionRankSync.PublishLocalRank, "progression rank re-broadcast");
+            TryRun(ProgressionSuitSync.OnStoresRepointed, "suit sync re-point");
             // BetterArmory's ammo reserve re-points off this event.
             TryRun(SaveIdentityApi.RaiseStoresRepointed, "cross-plugin store re-point");
         }
@@ -479,12 +537,28 @@ namespace Y4NGZUpgrades
         {
             try
             {
+                HostSaveIdentity.BroadcastIdentityToClients();
                 HostSaveIdentity.RequestIdentityFromHost();
             }
             catch (Exception e)
             {
                 if (LogGate.Once("Y4NGZUpgrades.HostSaveIdentity.runReset", LogScope.Round))
                     Plugin.Log?.LogWarning($"[HostSaveIdentity] AfterResetShip: {e}");
+            }
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), "OnClientConnect")]
+        [HarmonyPostfix]
+        private static void AfterOnClientConnect(ulong clientId)
+        {
+            try
+            {
+                HostSaveIdentity.PushIdentityToJoiningClient(clientId);
+            }
+            catch (Exception e)
+            {
+                if (LogGate.Once("Y4NGZUpgrades.HostSaveIdentity.clientConnect", LogScope.Round))
+                    Plugin.Log?.LogWarning($"[HostSaveIdentity] AfterOnClientConnect: {e}");
             }
         }
 

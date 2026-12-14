@@ -2,7 +2,7 @@ using System.Collections.Generic;
 
 namespace Y4NGZUpgrades.Gui;
 
-/// <summary>Which page an upgrade's side panel was opened from (#806 A9).</summary>
+/// <summary>Which page an upgrade's side panel was opened from.</summary>
 internal enum InspectorNodeKind
 {
     /// <summary>The separate-mode UPGRADES page, or an upgrade with no tree node.</summary>
@@ -13,16 +13,18 @@ internal enum InspectorNodeKind
     ClassTree,
 }
 
-/// <summary>What the inspector's purchase button says (#806 A9): the one label decision, kept Unity-free.</summary>
+/// <summary>What the inspector's purchase button says, kept Unity-free.</summary>
 internal enum InspectorPurchaseState
 {
-    /// <summary>The last rank is owned: <c>OWNED</c>.</summary>
+    /// <summary>The last rank is owned: <c>MAXED</c>.</summary>
     Owned,
     /// <summary>A client still waits for the host's settings.</summary>
     WaitingForHost,
-    /// <summary>A class-tree node whose gate or requirement is shut: <c>LOCKED</c>. The REQUIRES block names a missing perk; the tree's row plate shows the class-rank gate.</summary>
+    /// <summary>A node whose gate or requirement is shut.</summary>
     Locked,
-    /// <summary>The next rank can be bought, affordable or not: <c>BUY RANK n - price</c>.</summary>
+    /// <summary>The gate is open but the wallet is short.</summary>
+    Shortfall,
+    /// <summary>The next rank is available at the quoted price.</summary>
     Buy,
 }
 
@@ -39,40 +41,33 @@ internal readonly struct InspectorRequirement
     }
 }
 
-/// <summary>One REQUIRES row: the text on the left, the word or count on the right, and whether it is met.</summary>
+/// <summary>One requirement line and whether it is met.</summary>
 internal readonly struct InspectorRequirementRow
 {
     internal readonly string Name;
-    internal readonly string State;
     internal readonly bool Met;
 
-    internal InspectorRequirementRow(string name, string state, bool met)
+    internal InspectorRequirementRow(string name, bool met)
     {
         Name = name;
-        State = state;
         Met = met;
     }
 }
 
 /// <summary>
-/// The upgrade side panel's status line and REQUIRES rows (A9 "Side panel"), Unity-free so the checks
-/// pin the text. A requirement is met at one owned rank, the rule <c>GetUpgradeLock</c> uses.
+/// The upgrade side panel's requirements and purchase labels. A prerequisite is met at one owned rank.
 /// </summary>
 internal static class InspectorRequirements
 {
-    internal const string OwnedWord = "OWNED";
-    internal const string NotOwnedWord = "NOT OWNED";
-
-    internal const string LockedLabel = "LOCKED";
-    internal const string OwnedLabel = "OWNED";
+    internal const string OwnedLabel = "MAXED";
     internal const string WaitingLabel = "WAITING FOR HOST SETTINGS";
 
     /// <summary>
     /// The button's state. Maxed wins, then the wait for the host, then a shut gate or requirement on a node
-    /// that has a tree entry (a row with none has no lock to show), else the buy button.
+    /// that has a tree entry (a row with none has no lock to show), then the wallet check.
     /// </summary>
     internal static InspectorPurchaseState PurchaseState(bool maxed, bool waitingForHost, bool gateLocked,
-        bool requirementLocked, bool hasTreeNode)
+        bool requirementLocked, bool hasTreeNode, int missingTokens = 0)
     {
         if (maxed)
             return InspectorPurchaseState.Owned;
@@ -80,11 +75,12 @@ internal static class InspectorRequirements
             return InspectorPurchaseState.WaitingForHost;
         if ((gateLocked || requirementLocked) && hasTreeNode)
             return InspectorPurchaseState.Locked;
-        return InspectorPurchaseState.Buy;
+        return missingTokens > 0 ? InspectorPurchaseState.Shortfall : InspectorPurchaseState.Buy;
     }
 
     /// <summary>The button's label; <paramref name="price"/> is the formatted price of rank <paramref name="nextRank"/>.</summary>
-    internal static string PurchaseLabel(InspectorPurchaseState state, int nextRank, string price)
+    internal static string PurchaseLabel(InspectorPurchaseState state, int nextRank, string price,
+        int missingTokens = 0, string requirement = null)
     {
         switch (state)
         {
@@ -93,26 +89,26 @@ internal static class InspectorRequirements
             case InspectorPurchaseState.WaitingForHost:
                 return WaitingLabel;
             case InspectorPurchaseState.Locked:
-                return LockedLabel;
+                return string.IsNullOrWhiteSpace(requirement) || requirement.Length > 28
+                    ? "CHECK REQUIREMENTS" : requirement;
+            case InspectorPurchaseState.Shortfall:
+                return "NEED " + missingTokens + (missingTokens == 1 ? " MORE TOKEN" : " MORE TOKENS");
             default:
+                if (price == "FREE")
+                    return nextRank == 1 ? "UNLOCK FREE" : "RANK " + nextRank + " - FREE";
                 return "BUY RANK " + nextRank + " - " + price;
         }
     }
 
-    /// <summary><c>RANK n / m   GENERAL</c> on a GENERAL node, else <c>RANK n / m</c>.</summary>
-    internal static string StatusLine(InspectorNodeKind kind, int rank, int maxRank)
-    {
-        string line = "RANK " + rank + " / " + maxRank;
-        return kind == InspectorNodeKind.General ? line + "   GENERAL" : line;
-    }
-
     /// <summary>
-    /// The rows of the REQUIRES block: one per required upgrade, owned or not. Empty (no block) when the node
-    /// requires nothing, and always empty for UPGRADES and GENERAL nodes.
+    /// One line per prerequisite and one for a locked tier. Flat catalogs have neither.
     /// </summary>
     internal static IReadOnlyList<InspectorRequirementRow> Rows(
         InspectorNodeKind kind,
-        IReadOnlyList<InspectorRequirement> requirements)
+        IReadOnlyList<InspectorRequirement> requirements,
+        int gateRequirement = 0,
+        int lowerTierRanks = 0,
+        bool combinedTree = true)
     {
         var rows = new List<InspectorRequirementRow>();
         if (kind != InspectorNodeKind.ClassTree)
@@ -124,10 +120,17 @@ internal static class InspectorRequirements
             {
                 bool owned = requirements[i].OwnedRanks > 0;
                 rows.Add(new InspectorRequirementRow(
-                    requirements[i].Name.ToUpperInvariant(), owned ? OwnedWord : NotOwnedWord, owned));
+                    "NEEDS " + requirements[i].Name.ToUpperInvariant(), owned));
             }
         }
 
+        if (gateRequirement > lowerTierRanks)
+        {
+            string progress = lowerTierRanks + "/" + gateRequirement;
+            rows.Add(new InspectorRequirementRow(combinedTree
+                ? "NEEDS " + gateRequirement + " RANKS IN LOWER TIERS (" + progress + ")"
+                : "CLASS RANKS " + progress, false));
+        }
         return rows;
     }
 }

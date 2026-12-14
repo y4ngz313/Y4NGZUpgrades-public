@@ -41,12 +41,15 @@ namespace Y4NGZUpgrades
     {
         public const string Guid = "com.y4ngz.upgrades";
         public const string Name = "Y4NGZUpgrades";
-        public const string Version = "1.2.4";
+        public const string Version = "1.2.6";
 
         internal static Plugin Instance { get; private set; }
         internal static ManualLogSource Log { get; private set; }
         internal static ProgressionSettings ProgressionConfig { get; private set; }
         internal static bool PurchasesCostTokens => ProgressionConfig?.PurchasesCostTokens?.Value != false;
+        internal static float EffectiveBaseSprintStaminaMultiplier =>
+            BaseSprintStaminaRules.ClampMultiplier(
+                ProgressionConfig?.BaseSprintStaminaMultiplier?.Value ?? BaseSprintStaminaRules.DefaultMultiplier);
 
         /// <summary>
         /// Which catalog supplies the effects the native tree and Late Game Upgrades both offer
@@ -60,6 +63,10 @@ namespace Y4NGZUpgrades
                 return Enum.IsDefined(typeof(LguUpgradeMode), mode) ? mode : LguUpgradeMode.NativePreferred;
             }
         }
+
+        internal static LguCatalogPreset LguCatalogPreset =>
+            LguCatalogPresetRules.Normalize(
+                ProgressionConfig?.LguCatalogPreset?.Value ?? LguCatalogPresetRules.Default);
 
         /// <summary>
         /// Late Game Upgrades installed and integrated into the player menu (#493), fixed at
@@ -168,6 +175,7 @@ namespace Y4NGZUpgrades
             }
             Y4NGZConfigFiles.CompleteMigration();
             EffectiveConfigInventory.Write(Y4NGZConfigFiles.All);
+            ProgressionOrbitNameTags.InitializeHudSettingsBridge();
             ProgressionXpBarUi.Initialize(sessionHost);
             Y4NGZUpgradeManager.Load();
             LguPerkUnlock.Initialize();
@@ -294,6 +302,7 @@ namespace Y4NGZUpgrades
                 Y4NGZUpgrades.Patches.FieldOperationsTabletPatch.Shutdown);
             RunShutdownStep("extra slots", Y4NGZUpgrades.Patches.ExtraSlotManager.Shutdown);
             RunShutdownStep("player menu", Y4NGZUpgrades.Gui.Plugin.Shutdown);
+            RunShutdownStep("HUD settings bridge", UITheme.OptionalHudSettingsBridge.Shutdown);
             RunShutdownStep("interactive systems", Y4NGZUpgrades.Interactive.Plugin.Shutdown);
             // Before UnpatchSelf so the bridge removes its own Late Game Upgrades hooks and stops
             // its settle coroutine while its state is still addressable.

@@ -30,6 +30,7 @@ public partial class PurchaseMenu
     // One RailItem per visible section, parallel to _visibleSections. readonly, so the reflective
     // sweep leaves it alone; ReleaseViews and BuildModeRail own emptying it.
     private static readonly List<RailItemView> _railItems = new List<RailItemView>();
+    private static readonly List<SectionDef> _railSections = new List<SectionDef>();
 
     // The rail section (or non-rail view) on screen, so SectionSwitch plays on a real switch and not
     // on the rebuild a purchase, a tab or a filter makes inside the same section.
@@ -42,46 +43,49 @@ public partial class PurchaseMenu
 
     private const string MenuUnavailableTitle = "Y4NGZ menu unavailable";
 
-    public static void initMenu()
+    public static void initMenu() => TryOpen(out _, out _);
+
+    internal static bool TryOpen(out bool prewarmed, out double attachMilliseconds)
     {
-        if (_root != null) return;
-        // A missing or incomplete bundle keeps the menu closed: no root, cursor and input untouched,
-        // no code-drawn fallback. The bundle logged the full reason once.
-        if (!PlayerMenuBundle.TryEnsureLoaded(out _))
-        {
-            HUDManager.Instance?.DisplayTip(MenuUnavailableTitle,
-                PlayerMenuBundle.BundleName + " is missing or incomplete. See the BepInEx log.", isWarning: true);
-            return;
-        }
-        Plugin.ExtendedLogging("Building Y4NGZ Menu from " + PlayerMenuBundle.BundleName);
-
-        InstallThemeHook();
-        InstallCatalogHook();
-        // MenuController's reflective teardown only clears Unity-object statics, so a close
-        // taken from the Augments catalog would otherwise leave this set for the next open.
-        _augmentsActive = false;
-        _cosmeticState = CosmeticStateService.Capture();
-        BuildShell();
-        // Before the controller starts the open, so the theme's intro can replace the stock fade.
-        BindHudSurface(_root);
-        // A theme's bind may widen the Panel: the shell is laid out for it before the first section is drawn.
-        ApplyPanelWidth();
-        MenuController controller = _root.AddComponent<MenuController>();
-        controller.Init(_root, _shell.RootAnimator, _shell.Panel, new[]
-        {
-            _shell.EmployeeFileViewGroup, _shell.ListViewGroup, _shell.DetailViewGroup,
-            _shell.TradeViewGroup, _shell.PlayerLevelViewGroup,
-        });
-
-        OpenCursor();
+        prewarmed = false;
+        attachMilliseconds = 0;
+        if (_root != null && MenuController.IsOpen) return false;
         try
         {
-            showEmployeeFile();
-        }
-        finally
-        {
-            // Open fires last, once the first section is built (contract: instantiate order, step 8).
+            if (!PlayerMenuPrewarm.CompleteForOpen(out prewarmed)) return false;
+            _augmentsActive = false;
+            if (!_rebuildingForTheme)
+                ResetInputDeviceForOpen();
+            RevealPreparedShell();
+            _shell.Panel.localScale = Vector3.one * FittedMenuScale(_shell.Rect, _shell.Panel);
+            RefreshPreparedAppearance();
+            long attachStarted = PlayerMenuTiming.Start();
+            BindHudSurface(_root);
+            attachMilliseconds = PlayerMenuTiming.Elapsed(attachStarted);
+            ApplyPanelWidth();
+            PlayerMenuBinder.SetReduceMotion(_shell.RootAnimator, Plugin.ReduceMenuMotion?.Value ?? false);
+            MenuController controller = _root.AddComponent<MenuController>();
+            controller.Init(_root, _shell.RootAnimator, _shell.Panel, new[]
+            {
+                _shell.EmployeeFileViewGroup, _shell.ListViewGroup, _shell.DetailViewGroup,
+                _shell.TradeViewGroup, _shell.PlayerLevelViewGroup,
+            });
+
+            OpenCursor();
+            _shownSectionMarker = null;
+            if (!_rebuildingForTheme) ClearKeyboardFocus();
+            ShowEmployeeFile(capture: false);
+            // Open fires last, once the first section is built.
             controller.PlayOpen();
+            return true;
+        }
+        catch
+        {
+            PlayerMenuPrewarm.AbortOpen();
+            if (!PlayerMenuBundle.Failed) throw;
+            HUDManager.Instance?.DisplayTip(MenuUnavailableTitle,
+                PlayerMenuBundle.BundleName + " is missing or incomplete. See the BepInEx log.", isWarning: true);
+            return false;
         }
     }
 
@@ -92,12 +96,19 @@ public partial class PurchaseMenu
     // and open flag the rebuilt menu just set.
     private static void OnUiThemeChanged(HudColorPreset preset)
     {
-        if (_root == null || _rebuildingForTheme) return;
+        SnapTierBarrier();
+        if (_root == null || _rebuildingForTheme || !PlayerMenuPrewarm.ThemeDiffers()) return;
+        if (!MenuController.IsOpen)
+        {
+            PlayerMenuPrewarm.Invalidate();
+            return;
+        }
 
         Action restore = _activeView;
         _rebuildingForTheme = true;
         try
         {
+            PlayerMenuPrewarm.Forget();
             GameObject stale = _root;
             _root = null;
             if (stale != null)
@@ -109,8 +120,7 @@ public partial class PurchaseMenu
                 Object.Destroy(stale);
             }
 
-            initMenu();
-            restore?.Invoke();
+            if (TryOpen(out _, out _)) restore?.Invoke();
         }
         catch (Exception e)
         {
@@ -132,6 +142,7 @@ public partial class PurchaseMenu
     /// </summary>
     internal static void ReleaseViews()
     {
+        ClearSuitPictureSlots();
         _shell = null;
         _inspector = null;
         _employeeFileUi = null;
@@ -143,10 +154,10 @@ public partial class PurchaseMenu
         _listRowPool = null;
         _cosmeticCardPool = null;
         _railItems.Clear();
+        _railSections.Clear();
         _shownSectionMarker = null;
         _popup = null;
         _popupModal = false;
-        _tooltip = null;
         _themePicker = null;
         _themeRows = null;
         ReleaseSkillTreeViews();
@@ -159,22 +170,22 @@ public partial class PurchaseMenu
     internal static bool IsShellRoot(GameObject root) =>
         _shell != null && root != null && ReferenceEquals(_shell.Root, root);
 
-    // Contract "Instantiate order for P1b", steps 2-5: the shell with ReduceMotion and the fitted
-    // Panel scale, the header in place, the rail, then the inspector and the Employee File centre.
+    // The shell binds under its hidden staging parent before any page, controller or motion starts.
     private static void BuildShell()
     {
-        ShellView shell = PlayerMenuBinder.InstantiateShell();
+        using var timing = PlayerMenuTiming.Step("hidden shell");
+        ShellView shell = PlayerMenuBinder.InstantiateShell(_prewarmRoot.transform);
         try
         {
             _shell = shell;
+            PrepareTierRowPlates();
             _root = shell.Root;
             _shownSectionMarker = null;
-            PlayerMenuBinder.SetReduceMotion(shell.RootAnimator, Plugin.ReduceMenuMotion?.Value ?? false);
-            shell.RootGroup.interactable = true;
-            shell.RootGroup.blocksRaycasts = true;
-            shell.Panel.localScale = Vector3.one * FittedMenuScale(shell.Rect, shell.Panel);
+            shell.RootGroup.interactable = false;
+            shell.RootGroup.blocksRaycasts = false;
             // Tells a HUD theme that this shell lays its columns out for a wider Panel (PlayerMenuReflow.Marker).
             new GameObject(PlayerMenuReflow.Marker, typeof(RectTransform)).transform.SetParent(shell.Panel, false);
+            shell.Panel.localScale = Vector3.one * FittedMenuScale(shell.Rect, shell.Panel);
             _reflowWidth = PlayerMenuReflow.AuthoredWidth;
 
             _listView = shell.ListView.gameObject;
@@ -192,43 +203,51 @@ public partial class PurchaseMenu
             _employeeFileButton = shell.EmployeeFileCell;
             _modeRail = shell.ModeRail.gameObject;
 
-            BindHeader(shell);
-            SetFooterHint(HintDefault);
-            BuildModeRail();
-
-            _inspector = PlayerMenuBinder.Instantiate(PlayerMenuPaths.Inspector.Address, shell.DetailView,
-                t => new InspectorView(t));
-            Stretch(_inspector.Rect);
-            _employeeFileUi = PlayerMenuBinder.Instantiate(PlayerMenuPaths.EmployeeFile.Address, shell.EmployeeFileView,
-                t => new EmployeeFileView(t));
-            Stretch(_employeeFileUi.Rect);
-
-            Transform shellRoot = shell.Root.transform;
-            _treeNodeLargePool = new PlayerMenuPool<TreeNodeLargeView>(PlayerMenuPaths.TreeNodeLarge.Address, shellRoot,
-                t => new TreeNodeLargeView(t));
-            _treeNodeSmallPool = new PlayerMenuPool<TreeNodeSmallView>(PlayerMenuPaths.TreeNodeSmall.Address, shellRoot,
-                t => new TreeNodeSmallView(t));
-            _treeTabPool = new PlayerMenuPool<TreeTabView>(PlayerMenuPaths.TreeTab.Address, shellRoot,
-                t => new TreeTabView(t));
-            _dimLines = new TemplateList<TreeLineView>(shell.DimLineTemplate);
-            _litLines = new TemplateList<TreeLineView>(shell.LitLineTemplate);
-            _listRowPool = new PlayerMenuPool<ListRowView>(PlayerMenuPaths.ListRow.Address, shellRoot,
-                t => new ListRowView(t));
-            _cosmeticCardPool = new PlayerMenuPool<CosmeticCardView>(PlayerMenuPaths.CosmeticCard.Address, shellRoot,
-                t => new CosmeticCardView(t));
-            // The UPGRADES viewport's wheel scrolls the tile grid, which has no ScrollRect (#806 P2).
-            shell.UpgradesViewport.gameObject.AddComponent<PlayerMenuWheelRelay>().Scrolled = OnTileGridWheel;
-
-            RenderInspectorPlaceholder("EMPLOYEE PREVIEW", "Select a perk, suit, cosmetic, emote, or crew trade.");
+            shell.FocusTag.gameObject.SetActive(false);
+            HideTooltip();
+            SetFooterPage(PlayerMenuFooterPage.EmployeeFile);
+            _prewarmRoot.SetActive(true);
         }
         catch
         {
-            // A half-bound shell must not hold the _root guard closed for the next open.
             ReleaseViews();
             _root = null;
             if (shell.Root != null) Object.Destroy(shell.Root);
             throw;
         }
+    }
+
+    private static void BuildInspector()
+    {
+        _inspector = PlayerMenuBinder.Instantiate(PlayerMenuPaths.Inspector.Address, _shell.DetailView,
+            t => new InspectorView(t));
+        Stretch(_inspector.Rect);
+    }
+
+    private static void BuildEmployeeFile()
+    {
+        _employeeFileUi = PlayerMenuBinder.Instantiate(PlayerMenuPaths.EmployeeFile.Address, _shell.EmployeeFileView,
+            t => new EmployeeFileView(t));
+        Stretch(_employeeFileUi.Rect);
+    }
+
+    private static void BuildPools()
+    {
+        Transform shellRoot = _shell.Root.transform;
+        _treeNodeLargePool = new PlayerMenuPool<TreeNodeLargeView>(PlayerMenuPaths.TreeNodeLarge.Address, shellRoot,
+            t => new TreeNodeLargeView(t));
+        _treeNodeSmallPool = new PlayerMenuPool<TreeNodeSmallView>(PlayerMenuPaths.TreeNodeSmall.Address, shellRoot,
+            t => new TreeNodeSmallView(t));
+        _treeTabPool = new PlayerMenuPool<TreeTabView>(PlayerMenuPaths.TreeTab.Address, shellRoot,
+            t => new TreeTabView(t));
+        _dimLines = new TemplateList<TreeLineView>(_shell.DimLineTemplate);
+        _litLines = new TemplateList<TreeLineView>(_shell.LitLineTemplate);
+        _listRowPool = new PlayerMenuPool<ListRowView>(PlayerMenuPaths.ListRow.Address, shellRoot,
+            t => new ListRowView(t));
+        _cosmeticCardPool = new PlayerMenuPool<CosmeticCardView>(PlayerMenuPaths.CosmeticCard.Address, shellRoot,
+            NewCosmeticCard);
+        // The UPGRADES viewport's wheel scrolls the tile grid, which has no ScrollRect.
+        _shell.UpgradesViewport.gameObject.AddComponent<PlayerMenuWheelRelay>().Scrolled = OnTileGridWheel;
     }
 
     private static void Stretch(RectTransform rect)
@@ -243,8 +262,6 @@ public partial class PurchaseMenu
     // - Header: the cells are bound in place; nothing is instantiated there -
     private static void BindHeader(ShellView shell)
     {
-        string playerName = StartOfRound.Instance?.localPlayerController?.playerUsername ?? "EMPLOYEE";
-
         _employeeFileButton.onClick.AddListener(() =>
         {
             MenuAudio.PlayNav();
@@ -256,7 +273,6 @@ public partial class PurchaseMenu
         });
         _employeeFileButton.interactable = true;
         shell.FileTitle.text = "EMPLOYEE FILE";
-        shell.PlayerName.text = "PLAYER: " + playerName.ToUpperInvariant();
 
         shell.CloseBtn.onClick.AddListener(() =>
         {
@@ -264,13 +280,14 @@ public partial class PurchaseMenu
             _root?.GetComponent<MenuController>()?.CloseMenu();
         });
 
-        // Y4NGZUI picks the theme on its own settings page, so the button exists only for another
-        // preset owner (#1523).
-        bool themePicker = ThemePickerOffered;
-        shell.ThemeButton.gameObject.SetActive(themePicker);
-        if (themePicker)
-            shell.ThemeButton.onClick.AddListener(ToggleThemeDropdown);
+        shell.ThemeButton.onClick.AddListener(ToggleThemeDropdown);
+    }
 
+    private static void RefreshHeaderState()
+    {
+        string playerName = StartOfRound.Instance?.localPlayerController?.playerUsername ?? "EMPLOYEE";
+        _shell.PlayerName.text = "PLAYER: " + playerName.ToUpperInvariant();
+        _shell.ThemeButton.gameObject.SetActive(ThemePickerOffered);
         RefreshCurrencyDisplay();
         RefreshRankDisplay();
     }
@@ -313,6 +330,11 @@ public partial class PurchaseMenu
     private static void BuildModeRail()
     {
         RefreshVisibleSections();
+        // Palette changes discard the prepared shell; size changes use the rail's layout group.
+        bool same = _railItems.Count == _visibleSections.Count && _railSections.Count == _visibleSections.Count;
+        for (int i = 0; same && i < _railItems.Count; i++)
+            same = _railItems[i].Root != null && ReferenceEquals(_railSections[i], _visibleSections[i]);
+        if (same) return;
         for (int i = 0; i < _railItems.Count; i++)
         {
             GameObject old = _railItems[i].Root;
@@ -322,6 +344,7 @@ public partial class PurchaseMenu
             Object.Destroy(old);
         }
         _railItems.Clear();
+        _railSections.Clear();
         if (_shell == null || _shell.ModeRail == null) return;
 
         for (int i = 0; i < _visibleSections.Count; i++)
@@ -337,6 +360,7 @@ public partial class PurchaseMenu
             int captured = i;
             item.RootButton.onClick.AddListener(() => ShowSection(captured));
             _railItems.Add(item);
+            _railSections.Add(section);
         }
     }
 
@@ -361,6 +385,9 @@ public partial class PurchaseMenu
         CloseThemeDropdown();
         HideTooltip();
         MarkHudSurfaceDirty();
+        // Suit cards render pictures only while the player-level view shows them.
+        if (view != _playerLevelView)
+            ClearSuitPictureSlots();
         if (_employeeFileView != null)
             _employeeFileView.SetActive(view == _employeeFileView);
         if (_listView != null)
@@ -381,7 +408,7 @@ public partial class PurchaseMenu
         if (!ReferenceEquals(marker, _shownSectionMarker))
         {
             _shownSectionMarker = marker;
-            if (_shell != null)
+            if (_shell != null && MenuController.IsOpen)
                 PlayerMenuBinder.FireSectionSwitch(_shell.RootAnimator);
         }
 
@@ -427,15 +454,13 @@ public partial class PurchaseMenu
     }
 
     // - Popup layer: notice card -
-    // A refused purchase is a modal notice (Danger); a tier unlock is a non-modal one (Accent) that
-    // leaves after TierNoticeSeconds of real time or with the next menu key, which still does its job.
-    private const float TierNoticeSeconds = 2.5f;
+    // Refusals are modal; auto-granted perks leave after real time or the next menu key.
+    private const float PerkNoticeSeconds = 2.5f;
     private static PopupView _popup;
     private static Color _popupScrimColor;
     private static bool _popupModal;
     private static float _noticeUntil;
     private static int _noticeShownFrame = -1;
-    private static int _perkNoticeShownFrame = -1;
 
     private static bool PopupShown => _popup != null && _popup.Root != null && _popup.Root.activeSelf;
 
@@ -449,33 +474,15 @@ public partial class PurchaseMenu
         BindPopup(popup, "PURCHASE REFUSED", body, Palette.Danger, modal: true);
     }
 
-    private static void ShowTierUnlockPopup(int tier, string treeName)
-    {
-        PopupView popup = EnsurePopup();
-        if (popup == null) return;
-        string tree = string.IsNullOrEmpty(treeName) ? "SKILL" : treeName.ToUpperInvariant();
-        // The purchase callback can grant a perk before its post-purchase repaint discovers
-        // a newly unlocked tier. Keep both messages on the same card for this frame.
-        if (!_popupModal && PopupShown && _perkNoticeShownFrame == Time.frameCount)
-        {
-            popup.Body.text += "\nTIER " + tier + " UNLOCKED - " + tree + " TREE";
-            return;
-        }
-        BindPopup(popup, "TIER " + tier + " UNLOCKED", tree + " TREE", Palette.Accent, modal: false);
-        _noticeUntil = Time.unscaledTime + TierNoticeSeconds;
-        _noticeShownFrame = Time.frameCount;
-    }
-
     /// <summary>Shows an auto-granted native perk through the existing non-modal notice.</summary>
     internal static void ShowPerkUnlockPopup(string name)
     {
-        if (ModalPopupOpen) return;
+        if (!MenuController.IsOpen || ModalPopupOpen) return;
         PopupView popup = EnsurePopup();
         if (popup == null) return;
         BindPopup(popup, "PERK UNLOCKED", name, Palette.Accent, modal: false);
-        _noticeUntil = Time.unscaledTime + TierNoticeSeconds;
+        _noticeUntil = Time.unscaledTime + PerkNoticeSeconds;
         _noticeShownFrame = Time.frameCount;
-        _perkNoticeShownFrame = Time.frameCount;
     }
 
     /// <summary>Closes an open modal notice with the menu click. True when one was open.</summary>
@@ -565,74 +572,18 @@ public partial class PurchaseMenu
         return true;
     }
 
-    // - Popup layer: hover caption -
-    // Beside the item, inside the centre column, clamped so it never covers the inspector.
-    private const float TooltipGap = 8f;
-    private static TooltipView _tooltip;
-    private static readonly Vector3[] CornerBuffer = new Vector3[4];
-
-    private static void ShowTooltip(RectTransform anchor, string title, string body)
-    {
-        if (anchor == null || _shell == null || _shell.PopupLayer == null) return;
-        if (_tooltip == null)
-        {
-            _tooltip = PlayerMenuBinder.Instantiate(PlayerMenuPaths.Tooltip.Address, _shell.PopupLayer,
-                t => new TooltipView(t));
-            // New graphics under the menu root: the theme sees them on its next refresh.
-            MarkHudSurfaceDirty();
-        }
-
-        _tooltip.Title.text = title ?? string.Empty;
-        _tooltip.Body.text = body ?? string.Empty;
-        GameObject root = _tooltip.Root;
-        root.transform.SetAsLastSibling();
-        if (!root.activeSelf) root.SetActive(true);
-        // The caption sizes itself to its text; measure it before placing it.
-        LayoutRebuilder.ForceRebuildLayoutImmediate(_tooltip.Rect);
-        PlaceTooltip(_tooltip.Rect, anchor, _shell.PopupLayer);
-    }
-
+    // - Popup layer: floating hover tooltips retired (#2226 D11) -
+    // FocusTag and PopupLayer/Tooltip stay permanently inactive; the right-hand InspectorPanel owns detail copy.
     internal static void HideTooltip()
     {
-        if (_tooltip == null || _tooltip.Root == null || !_tooltip.Root.activeSelf) return;
-        _tooltip.Root.SetActive(false);
-    }
-
-    private static void PlaceTooltip(RectTransform tip, RectTransform anchor, RectTransform layer)
-    {
-        Rect layerRect = layer.rect;
-        Rect item = RectInLayer(anchor, layer);
-        RectTransform columnRt = _activeSectionView != null ? _activeSectionView.transform as RectTransform : null;
-        Rect column = columnRt != null ? RectInLayer(columnRt, layer) : layerRect;
-
-        float left = column.xMin;
-        float right = column.xMax;
-        if (_shell.DetailView != null)
-        {
-            Rect detail = RectInLayer(_shell.DetailView, layer);
-            if (detail.xMin < right) right = detail.xMin;
-        }
-
-        // Right of the item when it fits, otherwise left of it, always inside [left, right].
-        Vector2 size = tip.rect.size;
-        float x = item.xMax + TooltipGap;
-        if (x + size.x > right)
-            x = item.xMin - TooltipGap - size.x;
-        x = Mathf.Clamp(x, left, Mathf.Max(left, right - size.x));
-
-        float top = Mathf.Min(item.yMax, column.yMax);
-        if (top - size.y < column.yMin)
-            top = Mathf.Min(column.yMin + size.y, column.yMax);
-
-        // The caption hangs from its top-left corner, anchored to the layer's top-left.
-        tip.anchoredPosition = new Vector2(x - layerRect.xMin, top - layerRect.yMax);
-    }
-
-    private static Rect RectInLayer(RectTransform target, RectTransform layer)
-    {
-        target.GetWorldCorners(CornerBuffer);
-        Vector3 a = layer.InverseTransformPoint(CornerBuffer[0]);
-        Vector3 b = layer.InverseTransformPoint(CornerBuffer[2]);
-        return Rect.MinMaxRect(Mathf.Min(a.x, b.x), Mathf.Min(a.y, b.y), Mathf.Max(a.x, b.x), Mathf.Max(a.y, b.y));
+        if (_shell == null)
+            return;
+        if (_shell.FocusTag != null && _shell.FocusTag.gameObject.activeSelf)
+            _shell.FocusTag.gameObject.SetActive(false);
+        if (_shell.PopupLayer == null)
+            return;
+        Transform tip = _shell.PopupLayer.Find("Tooltip");
+        if (tip != null && tip.gameObject.activeSelf)
+            tip.gameObject.SetActive(false);
     }
 }

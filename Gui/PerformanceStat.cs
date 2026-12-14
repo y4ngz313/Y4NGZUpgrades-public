@@ -25,3 +25,15 @@ internal readonly struct PerformanceStat
         PlainText = plainText;
     }
 }
+
+internal readonly struct PerformanceCluster
+{
+    internal readonly string Title;
+    internal readonly PerformanceStat[] Stats;
+
+    internal PerformanceCluster(string title, PerformanceStat[] stats)
+    {
+        Title = title;
+        Stats = stats;
+    }
+}

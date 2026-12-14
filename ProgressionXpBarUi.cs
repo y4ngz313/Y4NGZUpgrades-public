@@ -25,6 +25,8 @@ namespace Y4NGZUpgrades
         private const float RankUpBeatSeconds = 0.4f;
         private const string OwnedLevellingAudioName = "Y4NGZ_ProgressionLevellingAudio";
         private const string OwnedUiAudioName = "Y4NGZ_ProgressionUiAudio";
+        // Puts the tokens-granted clip at the menu sound set's loudness, -35.4 LUFS against the -35.6 target.
+        private const float TokensGrantedGain = 0.85f;
 
         private static AudioSource _ownedLevellingAudio;
         private static AudioSource _ownedUiAudio;
@@ -1146,6 +1148,10 @@ namespace Y4NGZUpgrades
             if (_marksGrantedClip == null)
                 return;
 
+            float volume = Gui.MenuAudio.Scaled(TokensGrantedGain);
+            if (volume <= 0.001f)
+                return;
+
             GameObject obj = new GameObject("Y4NGZ_TokensGrantedSfx");
             UnityEngine.Object.DontDestroyOnLoad(obj);
 
@@ -1153,7 +1159,7 @@ namespace Y4NGZUpgrades
             source.playOnAwake = false;
             source.loop = false;
             source.spatialBlend = 0f;
-            source.volume = 0.85f;
+            source.volume = volume;
             source.pitch = Mathf.Clamp(1f + (Mathf.Max(1, rankUpNumber) - 1) * 0.075f, 1f, 1.55f);
             source.clip = _marksGrantedClip;
             if (hud != null && hud.UIAudio != null)

@@ -57,8 +57,8 @@ namespace Y4NGZUpgrades.Upgrades
         }
 
         /// <summary>
-        /// Ranks owned in registered LGU rows whose node sits in this class's tree, in either layout:
-        /// the resolved tree of a row in the class trees, the Tree setting of a row on the UPGRADES
+        /// Ranks owned in registered LGU rows for this class. SingleTree uses the row's home class;
+        /// otherwise the resolved tree of a row in the class trees, the Tree setting of a row on the UPGRADES
         /// page. A row whose Tree is GENERAL counts toward no class.
         /// </summary>
         internal static int CountLguRanks(Y4NGZSkillTreeClass treeClass, ILguPerkGrantCatalog catalog)
@@ -72,7 +72,7 @@ namespace Y4NGZUpgrades.Upgrades
                 if (!entry.IsImported)
                     continue;
                 Y4NGZSkillTreeNodeDefinition node = catalog.NodeOf(entry.Id);
-                if (node != null && node.Tree == tree)
+                if (node != null && (node.Tree == UpgradeTree.Single ? entry.TreeClass == treeClass : node.Tree == tree))
                     ranks += catalog.LevelOf(entry.Id);
             }
             return ranks;
@@ -104,7 +104,9 @@ namespace Y4NGZUpgrades.Upgrades
                     continue;
 
                 Y4NGZSkillTreeNodeDefinition node = catalog.NodeOf(entry.Id);
-                if (node == null || node.FlatCatalog || node.Tree != tree || node.Tier >= lowestTier)
+                if (node == null || node.FlatCatalog
+                    || (node.Tree == UpgradeTree.Single ? entry.TreeClass != treeClass : node.Tree != tree)
+                    || node.Tier >= lowestTier)
                     continue;
 
                 Y4NGZUpgradeDefinition definition = catalog.DefinitionOf(entry.Id);

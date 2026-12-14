@@ -88,6 +88,7 @@ namespace Y4NGZUpgrades
 
             Disconnected += HostSaveIdentityPatch.OnDisconnected;
             Disconnected += ProgressionOrbitNameTags.OnDisconnected;
+            Disconnected += ProgressionSuitSync.OnDisconnected;
             Disconnected += EndRoundOnDisconnect;
             Disconnected += Patches.CctvEmployeeStatisticsNetwork.OnDisconnected;
             Disconnected += Patches.CommandNetPatch.OnDisconnected;
@@ -120,6 +121,7 @@ namespace Y4NGZUpgrades
             Disconnected += TokenCoins.TokenCoinNet.OnDisconnected;
             Disconnected += TokenCoins.TokenCoinDropOff.Clear;
             Disconnected += NamedMessageSetup.OnDisconnected;
+            Disconnected += Gui.PlayerMenuPrewarm.Cancel;
 
             ShipReadyToLand += LogGate.ClearRound;
             ShipReadyToLand += CloseRoundOnShipReadyToLand;
@@ -129,6 +131,9 @@ namespace Y4NGZUpgrades
             ShipLeft += Patches.PlayerControllerBPatch.OnShipLeft;
 
             RunReset += HostSaveIdentityPatch.OnRunReset;
+            RunReset += ProgressionOrbitNameTags.OnRunReset;
+            RunReset += ProgressionSuitSync.OnRunReset;
+            RunReset += Patches.MergedUpgradePatches.OnRunReset;
             RunReset += Patches.NativeFistsPatch.OnRunReset;
             RunReset += Patches.ShadowStepPatch.OnRunReset;
             RunReset += Patches.UpgradeTierSyncPatch.OnRunReset;

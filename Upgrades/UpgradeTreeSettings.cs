@@ -224,7 +224,8 @@ namespace Y4NGZUpgrades.Upgrades
                         }
 
                         byte treeByte = reader.ReadByte();
-                        if (treeByte > (byte)UpgradeTree.General)
+                        if (treeByte > (byte)UpgradeTree.General
+                            && !(layoutByte == (byte)LguUpgradeLayout.SingleTree && treeByte == (byte)UpgradeTree.Single))
                         {
                             error = $"{id} has undefined tree {treeByte}";
                             return false;

@@ -22,8 +22,6 @@ public partial class PurchaseMenu
     private const string ClassFocusPrefix = "class:";
     // The UPGRADES page heading; an overflowing GENERAL borrows the page with GENERAL's own heading.
     private const string UpgradesHeadingCaption = "NO RANK GATE, NO REQUIREMENTS, SORTED BY PRICE";
-    // FocusTag/Label sits 14 px in from either end of the tag.
-    private const float FocusTagPadding = 28f;
 
     // How W/A/S/D walk the page on screen; Navigation.MoveFocus asks TryMoveTreeFocus first.
     private enum TreeKeyRule
@@ -59,57 +57,20 @@ public partial class PurchaseMenu
         new Dictionary<string, string>(StringComparer.Ordinal);
     // The active class tab's focus key, set when the tabs are bound.
     private static string _activeClassFocusKey;
+    private static UpgradesSubTab _activeUpgradesSubTab = UpgradesSubTab.Enforcer;
 
-    // One solve per tree, run again only when its inputs (ids, names, catalog order, tiers, rows, requirements)
-    // change, so reopening the menu or repainting after a purchase lays nothing out; a new menu width (ReflowK)
-    // only draws the same solve wider.
-    // readonly and free of views, so the close sweep keeps it; a catalog change clears it (FlushCatalogRedraw).
-    private static readonly Dictionary<UpgradeTree, TreeLayoutEntry> _treeLayouts =
-        new Dictionary<UpgradeTree, TreeLayoutEntry>();
-
-    private sealed class TreeLayoutEntry
-    {
-        internal readonly SkillTreeLayoutNode[] Inputs;
-        internal readonly SkillTreeLayoutResult Layout;
-        internal readonly SkillTreeNav Nav;
-        // Each node's focus name tag, placed the first time the node is focused; the entry dies with the layout cache.
-        internal readonly TagPlacement[] Tags;
-
-        internal TreeLayoutEntry(SkillTreeLayoutNode[] inputs, SkillTreeLayoutResult layout, SkillTreeNav nav)
-        {
-            Inputs = inputs;
-            Layout = layout;
-            Nav = nav;
-            Tags = new TagPlacement[layout.Nodes.Count];
-        }
-    }
-
-    private struct TagPlacement
-    {
-        internal bool Placed;
-        /// <summary>False when no candidate fit inside the tree area.</summary>
-        internal bool Fits;
-        internal TagRect Rect;
-    }
-
-    // Hover and focus of one bound node or tile; a pooled view's relay points at its latest binding.
+    // Hover of one bound node or tile; a pooled view's relay points at its latest binding.
     private sealed class TreeNodeBinding
     {
         internal TreeNodeView View;
         internal Color Frame;
         internal Color FrameHover;
-        // Set on a small or gate-locked node, whose name is not drawn on it: focus shows the name tag.
-        internal string TagName;
-        internal TreeLayoutEntry Entry;
-        internal int NodeIndex;
 
         internal void SetHovered(bool hovered)
         {
             View.Frame.color = hovered ? FrameHover : Frame;
             MarkHudSurfaceDirty();
         }
-
-        internal void SetFocused(bool focused) => ShowFocusTag(this, focused);
     }
 
     // - PERKS page -
@@ -130,7 +91,7 @@ public partial class PurchaseMenu
         // The full hint is set only once there is a tree to walk: both early
         // returns below register zero node targets, so advertising W/S/A/D
         // there would promise bindings that do nothing.
-        SetFooterHint(HintMinimal);
+        SetFooterPage(PlayerMenuFooterPage.Minimal);
         RefreshCurrencyDisplay();
         ClearFocusTargets();
         ClearContent();
@@ -168,8 +129,12 @@ public partial class PurchaseMenu
             .GetSkillTreeNodes(activeTree.Tree)
             .ToList();
 
-        ShowCatalogPage(treeArea: true, tabs: true, upgrades: false);
-        BuildSkillTreeNavigation(trees, activeTree);
+        bool single = activeTree.Tree == UpgradeTree.Single;
+        ShowCatalogPage(treeArea: true, tabs: !single, upgrades: false);
+        if (!single)
+            BuildSkillTreeNavigation(trees, activeTree);
+        else
+            _activeClassFocusKey = null;
         if (nodes.Count == 0)
         {
             ShowTreeChrome(rowPlates: false, generalHeading: false);
@@ -185,8 +150,6 @@ public partial class PurchaseMenu
             firstNodeId = RenderGeneralTiles(nodes, upgradesById, out scrolls);
         else
             firstNodeId = RenderDrawnTree(activeTree, nodes, upgradesById);
-        SetFooterHint(HintDetails, scrolls);
-
         Y4NGZSkillTreeNodeDefinition selectedNode = SelectSkillTreeNodeForRender(nodes, previousNodeId);
         if (selectedNode == null && _tabPinnedForSelectionId != null)
             selectedNode = ShownOnTabs(trees, previousNodeId);
@@ -206,7 +169,7 @@ public partial class PurchaseMenu
 
         RetargetVanishedFocus(firstNodeId);
         CommitFocusTargets();
-        _pendingTierUnlocks.Clear();
+        SetFooterPage(PlayerMenuFooterPage.Perks, scrolls);
     }
 
     // The class tabs, pooled; each tab's label fits its width (SkillTreeTabFit).
@@ -307,19 +270,30 @@ public partial class PurchaseMenu
     private static string RenderDrawnTree(Y4NGZSkillTreeDefinition tree, List<Y4NGZSkillTreeNodeDefinition> nodes,
         Dictionary<string, Y4NGZUpgradeNode> upgradesById)
     {
-        TreeLayoutEntry entry = LayoutFor(tree.Tree, nodes);
-        SkillTreeLayoutResult layout = entry.Layout;
-        ShowTreeChrome(rowPlates: true, generalHeading: false);
-        BindRowPlates(tree);
-        BindTreeLines(layout);
+        TierBarrierLayout presentation = LayoutFor(tree, nodes);
+        SkillTreeLayoutResult layout = presentation.Layout;
+        BeginTierBarrier(presentation);
+        bool single = tree.Tree == UpgradeTree.Single;
+        ShowTreeChrome(rowPlates: true, generalHeading: single);
+        if (single)
+        {
+            _shell.GeneralHeading.name = SingleTreeLayout.NoteName;
+            _shell.GeneralHeading.text = SingleTreeLayout.Note;
+            _shell.GeneralHeading.fontSize = 18;
+            _shell.GeneralHeading.characterSpacing = 0;
+            _shell.GeneralHeading.color = Palette.Dim;
+            SetTreePart(_shell.GeneralHeading.rectTransform,
+                (float)(SkillTreeLayout.SpreadX(446, ReflowK) - SkillTreeLayout.TreeLeft), 12, 732 * ReflowK, 24);
+        }
+        BindRowPlates(presentation, single);
         _treeKeyRule = TreeKeyRule.Cone;
-        _treeNav = entry.Nav;
+        _treeNav = new SkillTreeNav(layout.NavPoints);
 
         int wallet = SafeCurrency();
         for (int i = 0; i < nodes.Count; i++)
         {
             Y4NGZSkillTreeNodeDefinition node = nodes[i];
-            // The cache matched these inputs in this order, so box i is node i.
+            // Layout boxes retain the catalog input order.
             SkillTreeNodeBox box = layout.Nodes[i];
             upgradesById.TryGetValue(node.UpgradeId, out Y4NGZUpgradeNode upgrade);
             SkillTreeNodeLook look = DescribeTreeNode(node, upgrade, wallet, box.Row, box.Large, gridTile: false);
@@ -330,33 +304,31 @@ public partial class PurchaseMenu
             if (box.Large)
             {
                 TreeNodeLargeView view = _treeNodeLargePool.Rent(_shell.TreeNodes);
-                binding = BindTreeNode(view, node, upgrade, look, topLeft, (float)box.Width, (float)box.Height);
+                binding = BindTreeNode(view, node, upgrade, look, topLeft, (float)box.Width, (float)box.Height, tierTree: true);
                 BindLargeMarks(view, look, box.NameLines, (float)box.Width, price);
+                BindTierTreeMarks(view, look, box.NameLines, single);
+                BindPerkEmphasis(view, node, presentation, i, price);
             }
             else
             {
                 TreeNodeSmallView view = _treeNodeSmallPool.Rent(_shell.TreeNodes);
-                binding = BindTreeNode(view, node, upgrade, look, topLeft, (float)box.Width, (float)box.Height);
+                binding = BindTreeNode(view, node, upgrade, look, topLeft, (float)box.Width, (float)box.Height, tierTree: true);
                 BindSmallMarks(view, look, price);
             }
 
-            Action<bool> onFocusChanged = null;
-            if (!box.Large || look.ShowLock)
-            {
-                binding.TagName = node.DisplayName.ToUpperInvariant();
-                binding.Entry = entry;
-                binding.NodeIndex = i;
-                onFocusChanged = binding.SetFocused;
-            }
+            BindTierNode(binding.View);
 
             // Rows top to bottom, columns by the solved x: the generic walk's cells (the inspector's W/S back here).
+            int navRow = single && SingleUpgradeTree.TryGet(node.UpgradeId, out var slot)
+                ? slot.Row : UpgradeTreeRules.TierCount - box.Row;
             RegisterFocusTarget(NodeFocusKey(node.UpgradeId), binding.View.Rect, binding.View.RootButton,
-                UpgradeTreeRules.TierCount - box.Row, (int)Math.Round(layout.NavPoints[i].X), null, onFocusChanged);
+                navRow, (int)Math.Round(layout.NavPoints[i].X), null);
         }
+        ApplyTierBarrier();
         return nodes[0].UpgradeId;
     }
 
-    private static TreeLayoutEntry LayoutFor(UpgradeTree tree, List<Y4NGZSkillTreeNodeDefinition> nodes)
+    private static TierBarrierLayout LayoutFor(Y4NGZSkillTreeDefinition tree, List<Y4NGZSkillTreeNodeDefinition> nodes)
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < nodes.Count; i++)
@@ -377,37 +349,9 @@ public partial class PurchaseMenu
                 node.Row, requires);
         }
 
-        double spread = ReflowK;
-        bool solved = _treeLayouts.TryGetValue(tree, out TreeLayoutEntry cached) && SameLayoutInputs(cached.Inputs, inputs);
-        if (solved && cached.Layout.Spread == spread)
-            return cached;
-
-        SkillTreeLayoutResult layout = (solved ? cached.Layout : SkillTreeLayout.Compute(inputs)).WithSpread(spread);
-        var entry = new TreeLayoutEntry(inputs, layout, solved ? cached.Nav : new SkillTreeNav(layout.NavPoints));
-        _treeLayouts[tree] = entry;
-        return entry;
-    }
-
-    private static bool SameLayoutInputs(SkillTreeLayoutNode[] a, SkillTreeLayoutNode[] b)
-    {
-        if (a.Length != b.Length)
-            return false;
-        for (int i = 0; i < a.Length; i++)
-        {
-            SkillTreeLayoutNode x = a[i];
-            SkillTreeLayoutNode y = b[i];
-            if (!string.Equals(x.Id, y.Id, StringComparison.Ordinal)
-                || !string.Equals(x.Name, y.Name, StringComparison.Ordinal)
-                || x.CatalogOrder != y.CatalogOrder || x.Tier != y.Tier || x.Row != y.Row
-                || x.Requires.Count != y.Requires.Count)
-                return false;
-            for (int r = 0; r < x.Requires.Count; r++)
-            {
-                if (!string.Equals(x.Requires[r], y.Requires[r], StringComparison.Ordinal))
-                    return false;
-            }
-        }
-        return true;
+        return new TierBarrierLayout(inputs, tree.Tree == UpgradeTree.Single, ReflowK,
+            tier => tree.Tree == UpgradeTree.Single ? Y4NGZUpgradeManager.GetTreeInvestmentBelowTier(tree.Tree, tier)
+                : Y4NGZUpgradeManager.GetTreeInvestment(tree.Tree), tree.GetGateRequirement);
     }
 
     // GENERAL: centred rows of large tiles under the heading, sorted by price; a GENERAL too tall for the
@@ -420,7 +364,7 @@ public partial class PurchaseMenu
         if (UpgradeTileGrid.GeneralOverflows(ordered.Count, width, k))
         {
             ShowCatalogPage(treeArea: false, tabs: true, upgrades: true);
-            scrolls = RenderTileGrid(ordered, upgradesById, width, general: true);
+            scrolls = RenderTileGrid(ordered, upgradesById, width, belowTabs: true, useGeneralHeading: true);
             return ordered[0].UpgradeId;
         }
 
@@ -444,11 +388,10 @@ public partial class PurchaseMenu
         return ordered[0].UpgradeId;
     }
 
-    // - UPGRADES page (#435, #806) -
-    // The SeparateCatalog layout, and LGU-only mode with Late Game Upgrades installed, sell every imported
-    // Late Game Upgrades row here: one scrolling grid of large tiles sorted by price, with no tabs, no rank
-    // gate and no requirements. Those rows register with gate 0 and no connections, and GetSkillTreeNodes
-    // already excludes them. ShowUpgradeCatalog only calls this with at least one row.
+    // - UPGRADES page (#435, #806, #2226 D12) -
+    // The SeparateCatalog layout, and LGU-only mode with Late Game Upgrades installed, sell imported Late
+    // Game Upgrades rows here: class and OWNED sub-tabs across _shell.TreeTabs above a price-sorted tile
+    // grid, hiding any empty sub-tab when 0 entries match. ShowUpgradeCatalog only calls this with >= 1 row.
     private static void RenderUpgradesGrid(List<Y4NGZSkillTreeNodeDefinition> nodes, bool resetScroll)
     {
         string previousNodeId = !string.IsNullOrEmpty(_selectedSkillTreeNodeId)
@@ -468,12 +411,30 @@ public partial class PurchaseMenu
             _tileGridOffset = 0f;
 
         Dictionary<string, Y4NGZUpgradeNode> upgradesById = UpgradesById(false);
-        ShowCatalogPage(treeArea: false, tabs: false, upgrades: true);
-        List<Y4NGZSkillTreeNodeDefinition> ordered = OrderTiles(nodes, upgradesById, out float width);
-        bool scrolls = RenderTileGrid(ordered, upgradesById, width, general: false);
-        SetFooterHint(HintDetails, scrolls);
+        Func<Y4NGZSkillTreeNodeDefinition, int> ownedLevelOf = node =>
+            upgradesById.TryGetValue(node.UpgradeId, out Y4NGZUpgradeNode up)
+                ? up.GetCurrentLevel()
+                : Y4NGZUpgradeManager.GetLevel(node.UpgradeId);
 
-        Y4NGZSkillTreeNodeDefinition selectedNode = SelectSkillTreeNodeForRender(nodes, previousNodeId);
+        List<UpgradesSubTab> availableTabs = UpgradesCatalogTabs.AvailableTabs(
+            nodes, EffectiveUpgradesTabTree, ownedLevelOf);
+        _activeUpgradesSubTab = UpgradesCatalogTabs.ResolveActiveTab(availableTabs, _activeUpgradesSubTab);
+
+        List<Y4NGZSkillTreeNodeDefinition> tabNodes = availableTabs.Count > 0
+            ? UpgradesCatalogTabs.FilterNodes(nodes, _activeUpgradesSubTab, EffectiveUpgradesTabTree, ownedLevelOf)
+            : nodes;
+        if (tabNodes.Count == 0)
+            tabNodes = nodes;
+
+        bool showTabs = availableTabs.Count > 0;
+        ShowCatalogPage(treeArea: false, tabs: showTabs, upgrades: true);
+        if (showTabs)
+            BuildUpgradesSubTabs(availableTabs, _activeUpgradesSubTab);
+
+        List<Y4NGZSkillTreeNodeDefinition> ordered = OrderTiles(tabNodes, upgradesById, out float width);
+        bool scrolls = RenderTileGrid(ordered, upgradesById, width, belowTabs: showTabs, useGeneralHeading: false);
+
+        Y4NGZSkillTreeNodeDefinition selectedNode = SelectSkillTreeNodeForRender(tabNodes, previousNodeId);
         if (selectedNode == null && SelectionVanished(previousNodeId))
             selectedNode = ordered[0];
         if (selectedNode != null)
@@ -485,27 +446,68 @@ public partial class PurchaseMenu
         {
             currentSelection = null;
             _selectedSkillTreeNodeId = null;
-            RenderInspectorPlaceholder("UPGRADES",
+            RenderInspectorPlaceholder(
+                showTabs ? "UPGRADES - " + UpgradesCatalogTabs.DisplayName(_activeUpgradesSubTab) : "UPGRADES",
                 "Imported upgrades from Late Game Upgrades. Select one to read its file.");
         }
 
         RetargetVanishedFocus(ordered[0].UpgradeId);
         CommitFocusTargets();
-        _pendingTierUnlocks.Clear();
+        SetFooterPage(PlayerMenuFooterPage.Upgrades, scrolls);
+    }
+
+    private static UpgradeTree EffectiveUpgradesTabTree(Y4NGZSkillTreeNodeDefinition node)
+    {
+        if (node == null)
+            return UpgradeTree.Enforcer;
+        UpgradeTree home = UpgradeCatalogTable.TryGet(node.UpgradeId, out UpgradeCatalogTable.Entry entry)
+            ? UpgradeTreeRules.FromClass(entry.TreeClass)
+            : node.Tree;
+        return UpgradesCatalogTabs.ClassifyTree(node.Tree, home);
+    }
+
+    private static void BuildUpgradesSubTabs(List<UpgradesSubTab> tabs, UpgradesSubTab activeTab)
+    {
+        for (int i = 0; i < tabs.Count; i++)
+        {
+            UpgradesSubTab captured = tabs[i];
+            string caption = UpgradesCatalogTabs.DisplayName(captured);
+            bool active = captured == activeTab;
+            TreeTabView tab = _treeTabPool.Rent(_shell.TreeTabs);
+            BindTabLook(tab, "TreeTab_Upgrades_" + caption, caption, active, () =>
+            {
+                MenuAudio.PlayClick();
+                _activeUpgradesSubTab = captured;
+                _selectedSkillTreeNodeId = null;
+                currentSelection = null;
+                showAugments(resetScroll: true);
+            });
+            if (!active)
+                tab.RoundedBorder.color = Palette.Alpha(Palette.Accent, 0.32f);
+            tab.Label.fontStyle = active ? FontStyles.Bold : FontStyles.Normal;
+            tab.Label.enableAutoSizing = false;
+            tab.Label.fontSize = SkillTreeTabFit.LargeLabelSize;
+            float widthAt26 = tab.Label.GetPreferredValues(tab.Label.text).x;
+            tab.Label.fontSize = SkillTreeTabFit.LabelSize(tabs.Count, widthAt26, ReflowK);
+            string classKey = ClassFocusPrefix + "upgrades:" + captured;
+            if (active)
+                _activeClassFocusKey = classKey;
+            RegisterFocusTarget(classKey, tab.Rect, tab.RootButton, -1, i, null);
+        }
     }
 
     // The UPGRADES page's grid: tiles in the scrolled content, the scrollbar, grid keys. True when it scrolls.
-    // An overflowing GENERAL (general) moves the page's top from the tree top (236) to the bottom of the tab
-    // strip (288): heading strip 288-324 with GENERAL's heading, viewport and scrollbar track 324-912.
+    // Whenever _shell.TreeTabs sits above the grid (belowTabs), the page's top moves from the tree top (236)
+    // to the bottom of the tab strip (288): heading strip 288-324, viewport and scrollbar track 324-912.
     private static bool RenderTileGrid(List<Y4NGZSkillTreeNodeDefinition> ordered,
-        Dictionary<string, Y4NGZUpgradeNode> upgradesById, float width, bool general)
+        Dictionary<string, Y4NGZUpgradeNode> upgradesById, float width, bool belowTabs, bool useGeneralHeading)
     {
         UpgradeTileGrid.GridLayout grid = UpgradeTileGrid.Layout(ordered.Count, width,
-            general ? UpgradeTileGrid.GeneralViewTop : UpgradeTileGrid.ViewTop, UpgradeTileGrid.ViewBottom, ReflowK);
+            belowTabs ? UpgradeTileGrid.GeneralViewTop : UpgradeTileGrid.ViewTop, UpgradeTileGrid.ViewBottom, ReflowK);
         RectTransform page = _shell.UpgradesPage;
-        float pageTop = general ? UpgradeTileGrid.GeneralStripTop - (float)SkillTreeLayout.TreeTop : 0f;
+        float pageTop = belowTabs ? UpgradeTileGrid.GeneralStripTop - (float)SkillTreeLayout.TreeTop : 0f;
         page.offsetMax = new Vector2(page.offsetMax.x, -pageTop);
-        _shell.UpgradesHeadingText.text = general ? _shell.GeneralHeading.text : UpgradesHeadingCaption;
+        _shell.UpgradesHeadingText.text = useGeneralHeading ? _shell.GeneralHeading.text : UpgradesHeadingCaption;
         _tileGrid = grid;
         _treeKeyRule = TreeKeyRule.Grid;
         _tileGridIds.Clear();
@@ -621,7 +623,8 @@ public partial class PurchaseMenu
                 input.RequirementMissing = (locks & UpgradeLock.Requires) != 0;
             }
         }
-        return SkillTreeNodeLooks.Classify(in input);
+        SkillTreeNodeLook look = SkillTreeNodeLooks.Classify(in input);
+        return gridTile ? look : SkillTreeNodeLooks.TierTree(in input, in look);
     }
 
     private static int NextRankPrice(Y4NGZUpgradeNode upgrade) =>
@@ -629,10 +632,15 @@ public partial class PurchaseMenu
 
     // The parts both node prefabs share. Everything a pooled node may carry is re-bound.
     private static TreeNodeBinding BindTreeNode(TreeNodeView view, Y4NGZSkillTreeNodeDefinition node,
-        Y4NGZUpgradeNode upgrade, in SkillTreeNodeLook look, Vector2 topLeft, float width, float height)
+        Y4NGZUpgradeNode upgrade, in SkillTreeNodeLook look, Vector2 topLeft, float width, float height, bool tierTree = false)
     {
-        view.Root.name = "TreeNode_" + node.UpgradeId;
+        view.Root.name = (node.Tree == UpgradeTree.Single ? "TreeNode_Single_" : "TreeNode_") + node.UpgradeId;
+        RestoreTreeGeometry(view.Root.transform);
+        if (tierTree)
+            SetTreePart(view.Icon.rectTransform, width / 2 - SingleTreeLayout.IconSize / 2, 4,
+                SingleTreeLayout.IconSize, SingleTreeLayout.IconSize);
         RectTransform rect = view.Rect;
+        rect.localScale = Vector3.one;
         rect.anchoredPosition = topLeft;
         rect.sizeDelta = new Vector2(width, height);
         // The 0.55 dim goes into each graphic's colour (Dimmed), not the root CanvasGroup: a group alpha would
@@ -735,6 +743,61 @@ public partial class PurchaseMenu
         view.Lock.color = Dimmed(Palette.Locked, dim);
     }
 
+    private static void SetTreePart(RectTransform rect, float x, float y, float width, float height)
+    {
+        rect.anchorMin = rect.anchorMax = new Vector2(0, 1);
+        rect.pivot = new Vector2(0, 1);
+        rect.anchoredPosition = new Vector2(x, -y);
+        rect.sizeDelta = new Vector2(width, height);
+    }
+
+    private static void BindTierTreeMarks(TreeNodeLargeView view, SkillTreeNodeLook look, string[] lines, bool single)
+    {
+        float width = single ? (float)SingleTreeLayout.NodeWidth : (float)TierBarrierLayout.ClassWidth;
+        bool requires = look.State == SkillTreeNodeState.NeedsUpgrade || look.State == SkillTreeNodeState.Both;
+        Color nameColor = Dimmed(requires ? Palette.Alpha(Palette.RowButtonText, 0.75f) : Palette.RowButtonText, look.NodeAlpha);
+        BindName(view.NameLine1, lines[0], single ? (lines.Length == 1 ? SingleTreeLayout.NameTop : SingleTreeLayout.NameLine1Top) : 53);
+        BindName(view.NameLine2, lines.Length > 1 ? lines[1] : null, single ? SingleTreeLayout.NameLine2Top : 70);
+        view.Frame.pixelsPerUnitMultiplier = SingleTreeLayout.FrameMultiplier;
+        var marks = new TierTreeMarks(width);
+        PlaceMark(view.Chip.rectTransform, marks.Chip);
+        view.Chip.fontSize = 18;
+        view.Chip.alignment = TextAlignmentOptions.Right;
+        PlaceMark(view.Check.rectTransform, marks.Check);
+        PlaceMark(view.Lock.rectTransform, marks.Lock);
+        PlaceMark(view.Link.rectTransform, marks.Link);
+        SetTreePart((RectTransform)view.PipRow.transform, 0, single ? SingleTreeLayout.PipTop : 86, width, SingleTreeLayout.PipSize);
+        HorizontalLayoutGroup pips = view.PipRow.GetComponent<HorizontalLayoutGroup>();
+        if (pips != null)
+        {
+            pips.spacing = 4;
+            pips.childControlWidth = pips.childControlHeight = false;
+        }
+        for (int i = 0; i < view.Pips.Length; i++)
+        {
+            view.Pips[i].rectTransform.sizeDelta = new Vector2(SingleTreeLayout.PipSize, SingleTreeLayout.PipSize);
+            view.Pips[i].color = Dimmed(i < look.GoldPips ? (single ? Palette.Accent : Palette.Gold) : Palette.Locked, look.NodeAlpha);
+        }
+
+        void BindName(TMP_Text text, string name, float top)
+        {
+            text.gameObject.SetActive(name != null);
+            if (name == null) return;
+            SetTreePart(text.rectTransform, 3, top, width - 6, single ? SingleTreeLayout.NameLineHeight : 18);
+            text.text = name;
+            text.fontSize = single ? SingleTreeLayout.NameFontSize : 16;
+            text.characterSpacing = 9;
+            text.enableAutoSizing = false;
+            text.alignment = TextAlignmentOptions.Center;
+            if (text.GetPreferredValues(name).x > width - 6) text.characterSpacing = 0;
+            float natural = text.GetPreferredValues(name).x;
+            if (natural > width - 6) text.fontSize *= (width - 6) / natural;
+            text.color = nameColor;
+        }
+        void PlaceMark(RectTransform rect, TagRect box) =>
+            SetTreePart(rect, (float)box.Left, (float)box.Top, (float)box.Width, (float)box.Height);
+    }
+
     // The name rule squeezes a long line by up to 1 px a character (SkillTreeLayout.NameSpacing); TMP
     // spacing is in hundredths of an em, so one reference pixel is 100 / fontSize.
     private static void BindNameLine(TextMeshProUGUI label, string text, float width, float dim)
@@ -801,50 +864,6 @@ public partial class PurchaseMenu
     // A reference-space point (1920x1080, y down) as an anchored position under TreeArea's top-left.
     private static Vector2 TreeAreaPoint(double x, double y) =>
         new Vector2((float)(x - SkillTreeLayout.TreeLeft), (float)-(y - SkillTreeLayout.TreeTop));
-
-    // The name tag beside a focused small or gate-locked node, placed by the A9 rule clear of other nodes.
-    private static void ShowFocusTag(TreeNodeBinding node, bool focused)
-    {
-        if (_shell == null)
-            return;
-        RectTransform tag = _shell.FocusTag;
-        if (!focused)
-        {
-            tag.gameObject.SetActive(false);
-            return;
-        }
-
-        TextMeshProUGUI label = _shell.FocusTagLabel;
-        label.text = node.TagName;
-        ref TagPlacement placement = ref node.Entry.Tags[node.NodeIndex];
-        if (!placement.Placed)
-        {
-            float width = Mathf.Ceil(label.GetPreferredValues(node.TagName).x) + FocusTagPadding;
-            try
-            {
-                placement.Rect = SkillTreeLayout.PlaceFocusTag(node.Entry.Layout, node.Entry.Layout.Nodes[node.NodeIndex].Id,
-                    width);
-                placement.Fits = true;
-            }
-            catch (ArgumentException)
-            {
-                // No candidate fits inside the tree area: the inspector still names the node.
-                placement.Fits = false;
-            }
-            placement.Placed = true;
-        }
-
-        if (!placement.Fits)
-        {
-            tag.gameObject.SetActive(false);
-            return;
-        }
-        TagRect place = placement.Rect;
-        tag.anchoredPosition = TreeAreaPoint(place.Left, place.Top);
-        tag.sizeDelta = new Vector2((float)place.Width, (float)place.Height);
-        tag.gameObject.SetActive(true);
-        MarkHudSurfaceDirty();
-    }
 
     // The focus key of a node, built the first time the id is seen and reused after (see _focusKeyByNodeId).
     private static string NodeFocusKey(string nodeId)
@@ -1016,7 +1035,7 @@ public partial class PurchaseMenu
         if (key.StartsWith(NodeFocusPrefix, StringComparison.Ordinal))
             _pendingFocusKey = NodeFocusKey(firstNodeId);
         else if (key.StartsWith(ClassFocusPrefix, StringComparison.Ordinal))
-            _pendingFocusKey = _activeClassFocusKey;
+            _pendingFocusKey = _activeClassFocusKey ?? NodeFocusKey(firstNodeId);
     }
 
     // - Shared by both catalogs -
@@ -1026,15 +1045,12 @@ public partial class PurchaseMenu
     /// purchase, a refused quote or an expiring notice must repaint the one on screen instead of
     /// dropping an UPGRADES browser back into the class trees (#435). A purchase recorded by
     /// <see cref="RecordTierUnlocks"/> is announced once, after the repaint that shows it: the node
-    /// bought flashes, and the lowest tier it opened gets its notice.
+    /// bought flashes and the frontier transition runs inside its tree.
     /// </summary>
     private static void ShowActiveUpgradeCatalog(bool shared, bool resetScroll = false)
     {
         string flashKey = _pendingPurchaseFlashKey;
-        int unlockedTier = _pendingUnlockedTier;
-        UpgradeTree unlockedTree = _pendingUnlockedTreeClass;
         _pendingPurchaseFlashKey = null;
-        _pendingUnlockedTier = SkillTreeTierPresentation.NoTier;
 
         if (_augmentsActive)
             showAugments(resetScroll);
@@ -1043,8 +1059,6 @@ public partial class PurchaseMenu
 
         if (flashKey != null)
             FlashPurchased(flashKey);
-        if (unlockedTier != SkillTreeTierPresentation.NoTier)
-            ShowTierUnlockPopup(unlockedTier, SkillTreeDisplayName(unlockedTree));
     }
 
     private static string SkillTreeDisplayName(UpgradeTree tree)
@@ -1084,6 +1098,7 @@ public partial class PurchaseMenu
     // Nodes, tiles and tabs return to their pools and the lines and the tag hide, before any rebuild.
     private static void ClearContent()
     {
+        ClearTierBarrier();
         _treeKeyRule = TreeKeyRule.None;
         _treeNav = null;
         _tileGridIds.Clear();
@@ -1097,52 +1112,34 @@ public partial class PurchaseMenu
         HideTreeLines();
         _shell.FocusTag.gameObject.SetActive(false);
         _shell.GeneralHeading.gameObject.SetActive(false);
+        RestoreTreeGeometry(_shell.GeneralHeading.transform);
+        _shell.GeneralHeading.name = "GeneralHeading";
+        SetAnchoredX(_shell.GeneralHeading.rectTransform, PlayerMenuReflow.HeadingX(ReflowK));
+        SetWidth(_shell.GeneralHeading.rectTransform, PlayerMenuReflow.HeadingWidth(ReflowK));
     }
 
     // Nulls the view-backed state of the catalogs on close and on the theme rebuild (ReleaseViews).
     private static void ReleaseSkillTreeViews()
     {
+        _pendingBarrierBefore = null;
+        ClearTierBarrier();
+        TreeGeometry.Clear();
         _treeKeyRule = TreeKeyRule.None;
         _tabPinnedForSelectionId = null;
         _treeNav = null;
         _tileGridIds.Clear();
         _catalogRedrawPending = false;
         _pendingPurchaseFlashKey = null;
-        _pendingUnlockedTier = SkillTreeTierPresentation.NoTier;
     }
 
-    // Tree tiles fit the drawing, not the PNG's transparent canvas (UpgradeIconLoader.VisibleUvRect).
-    // The icon slot carries no fitter, so the window's shorter side widens to the slot's aspect around
-    // the drawing - what FitInParent did - and slides back inside the texture when it fits there.
+    // The fixed-size icon slots retain two displayed pixels around the drawing. Source-pixel
+    // padding alone can shrink below half a display pixel and leave ink on the sampling boundary.
     private static Rect FitIconUvRect(Texture2D texture, RectTransform slot)
     {
         Rect uv = UpgradeIconLoader.VisibleUvRect(texture);
-        Rect box = slot.rect;
-        float drawingWidth = uv.width * texture.width;
-        float drawingHeight = uv.height * texture.height;
-        if (box.width <= 0f || box.height <= 0f || drawingWidth <= 0f || drawingHeight <= 0f)
-            return uv;
-
-        float slotAspect = box.width / box.height;
-        if (drawingWidth / drawingHeight < slotAspect)
-        {
-            float width = drawingHeight * slotAspect / texture.width;
-            uv.x = FitUvWindow(uv.center.x, width);
-            uv.width = width;
-        }
-        else
-        {
-            float height = drawingWidth / slotAspect / texture.height;
-            uv.y = FitUvWindow(uv.center.y, height);
-            uv.height = height;
-        }
-        return uv;
-    }
-
-    // Start of a UV window of this size centred on centre, moved back inside 0..1 when it fits there.
-    private static float FitUvWindow(float centre, float size)
-    {
-        float start = centre - size * 0.5f;
-        return size <= 1f ? Mathf.Clamp(start, 0f, 1f - size) : start;
+        Vector2 size = slot.sizeDelta;
+        TagRect fitted = UpgradeIconFit.Fit(uv.x, uv.y, uv.width, uv.height,
+            texture.width, texture.height, size.x, size.y);
+        return new Rect((float)fitted.Left, (float)fitted.Top, (float)fitted.Width, (float)fitted.Height);
     }
 }

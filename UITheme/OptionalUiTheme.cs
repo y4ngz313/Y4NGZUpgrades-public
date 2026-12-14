@@ -332,28 +332,6 @@ namespace Y4NGZUpgrades.UITheme
             _initialized = false;
         }
 
-        internal static void Refresh()
-        {
-            ResolveExternalTheme();
-            MethodInfo refresh = _externalType?.GetMethod(
-                "Refresh", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-            if (refresh != null)
-            {
-                try
-                {
-                    refresh.Invoke(null, null);
-                    if (_externalThemeHandler != null)
-                        return;
-                }
-                catch (Exception ex)
-                {
-                    OptionalBridgeLog.Failed("UiTheme.Refresh", "the theme change is raised locally instead", ex);
-                }
-            }
-
-            RaiseThemeChanged();
-        }
-
         private static void ResolveExternalTheme()
         {
             _externalType = ExternalThemeResolver.Resolve();

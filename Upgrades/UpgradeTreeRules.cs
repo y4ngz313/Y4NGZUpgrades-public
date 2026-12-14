@@ -16,7 +16,8 @@ namespace Y4NGZUpgrades.Upgrades
         Ghost = 1,
         Technician = 2,
         Foreman = 3,
-        General = 4
+        General = 4,
+        Single = 5
     }
 
     /// <summary>What keeps an unowned upgrade from being bought. Both flags can be set.</summary>
@@ -293,7 +294,7 @@ namespace Y4NGZUpgrades.Upgrades
                 return false;
 
             string value = raw.Trim();
-            for (int i = 0; i <= (int)UpgradeTree.General; i++)
+            for (int i = 0; i <= (int)UpgradeTree.Single; i++)
             {
                 if (string.Equals(value, FormatTree((UpgradeTree)i), StringComparison.OrdinalIgnoreCase))
                 {
@@ -314,6 +315,7 @@ namespace Y4NGZUpgrades.Upgrades
                 case UpgradeTree.Technician: return "TECHNICIAN";
                 case UpgradeTree.Foreman: return "FOREMAN";
                 case UpgradeTree.General: return "GENERAL";
+                case UpgradeTree.Single: return "SINGLE";
                 default: return tree.ToString().ToUpperInvariant();
             }
         }
@@ -792,10 +794,15 @@ namespace Y4NGZUpgrades.Upgrades
 
             // Step 6: per class tree, each tier's gate is the default clamped to the ranks sold
             // in rows drawn below it, so no tree can soft-lock.
-            var classGates = new int[ClassTreeCount][];
-            for (int tree = 0; tree < ClassTreeCount; tree++)
+            var classGates = new int[(int)UpgradeTree.Single + 1][];
+            for (int tree = 0; tree < classGates.Length; tree++)
             {
                 var gates = new int[TierCount];
+                if (tree == (int)UpgradeTree.General)
+                {
+                    classGates[tree] = gates;
+                    continue;
+                }
                 for (int tier = 1; tier <= TierCount; tier++)
                 {
                     int supply = 0;
@@ -822,7 +829,7 @@ namespace Y4NGZUpgrades.Upgrades
                 if (row.OnTreePage && row.Tree == UpgradeTree.General)
                     hasGeneral = true;
 
-                int gate = classRow && (int)row.Tree < ClassTreeCount
+                int gate = classRow && (int)row.Tree < classGates.Length
                     ? classGates[(int)row.Tree][row.Tier - 1]
                     : 0;
                 var requires = new string[row.Edges.Count];

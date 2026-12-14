@@ -7,7 +7,7 @@
     <AssemblyName>Y4NGZUpgrades</AssemblyName>
     <RootNamespace>Y4NGZUpgrades</RootNamespace>
     <Description>Native Y4NGZ progression and upgrade framework spine</Description>
-    <Version>1.2.4</Version>
+    <Version>1.2.6</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>

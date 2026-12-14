@@ -6,21 +6,22 @@ using System.Text;
 namespace Y4NGZUpgrades.Gui;
 
 /// <summary>
-/// Numbered copy for the imported Late Game Upgrades rows (#442). The catalog row IS the copy
-/// (#366), but an imported row's per-level magnitudes are Late Game Upgrades settings, so the
-/// row's <c>"Description: ...\nLevel N: ..."</c> block is generated here from the values its
-/// own effect code reads, and the ordinary <see cref="UpgradeLevelCopy"/> parser draws it.
+/// Numbered copy for the imported Late Game Upgrades rows. An imported row's per-level magnitudes
+/// are Late Game Upgrades settings, so the row's <c>"Description: ...\nLevel N: ..."</c> block is
+/// generated here from the values its own effect code reads, and <see cref="UpgradeLevelCopy"/>
+/// parses it for the inspector. One-rank rows whose summary states the whole effect emit only the
+/// summary line.
 ///
 /// Unity-free and reflection-free: the caller supplies a reader over the upgrade's live
-/// configuration object (members named as LGU declares them, list slots as <c>Name[i]</c>), so
-/// the menu checks exercise this exact text. Any missing member, non-number or non-finite value
-/// makes <see cref="TryDescribe"/> return false and the caller keeps the static row copy.
+/// configuration object (members named as LGU declares them, list slots as <c>Name[i]</c>). Any
+/// missing member, non-number or non-finite value makes <see cref="TryDescribe"/> return false and
+/// the caller keeps the static row copy.
 ///
-/// Late Game Upgrades 3.14.1 has formula bugs (PLAN.md, formula-bug verification). A row whose
-/// levels all work but differ from LGU's own text shows the true numbers, and only on the exact
-/// version they were verified against (<c>quirkAccurate</c>); any other version gets LGU's
-/// nominal formula. A row with a dead level or clause lists what LGU advertises for the whole
-/// row, so its levels stay monotonic. No line ever claims a level does nothing.
+/// Late Game Upgrades 3.14.1 has formula bugs. A row whose levels all work but differ from LGU's
+/// own text shows the true numbers only when <c>quirkAccurate</c> is set (the exact version
+/// verified); any other version gets LGU's nominal formula. A row with a dead level or clause
+/// lists what LGU advertises for the whole row so its levels stay monotonic. No line ever claims
+/// a level does nothing.
 /// </summary>
 internal static class LguLevelCopy
 {
@@ -29,7 +30,6 @@ internal static class LguLevelCopy
 
     private const double VanillaMovementSpeed = 4.6;
     private const double VanillaJumpForce = 13;
-    private const double VanillaSprintSeconds = 11;
     private const double VanillaClimbSpeed = 4;
     private const double VanillaAirSeconds = 12;
     private const double VanillaCrouchDivisor = 1.5;
@@ -55,26 +55,36 @@ internal static class LguLevelCopy
 
         var values = new Values(read);
         var lines = new string[levels];
-        string description = Compose(upgradeId, levels, quirkAccurate, incomingFirearmResistance, values, lines);
+        string description = Compose(
+            upgradeId,
+            levels,
+            quirkAccurate,
+            incomingFirearmResistance,
+            values,
+            lines);
         if (description == null || !values.Valid)
             return false;
 
+        bool summaryOnly = levels == 1 && string.IsNullOrEmpty(lines[0]);
         var builder = new StringBuilder("Description: ").Append(description);
-        for (int level = 1; level <= levels; level++)
+        if (!summaryOnly)
         {
-            string line = lines[level - 1];
-            if (string.IsNullOrWhiteSpace(line)
-                || line.IndexOf("no effect", StringComparison.OrdinalIgnoreCase) >= 0)
+            for (int level = 1; level <= levels; level++)
             {
-                return false;
-            }
+                string line = lines[level - 1];
+                if (string.IsNullOrWhiteSpace(line)
+                    || line.IndexOf("no effect", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return false;
+                }
 
-            builder.Append("\nLevel ").Append(level.ToString(CultureInfo.InvariantCulture))
-                .Append(": ").Append(line);
+                builder.Append("\nLevel ").Append(level.ToString(CultureInfo.InvariantCulture))
+                    .Append(": ").Append(line);
+            }
         }
 
         string composed = builder.ToString();
-        if (!RoundTrips(composed, description, lines))
+        if (!RoundTrips(composed, description, lines, summaryOnly))
             return false;
 
         text = composed;
@@ -85,11 +95,12 @@ internal static class LguLevelCopy
     /// The generated block must survive the parser unchanged: the description may not read as a
     /// level line, and no effect may lose a leading token to the price stripper.
     /// </summary>
-    private static bool RoundTrips(string composed, string description, string[] lines)
+    private static bool RoundTrips(string composed, string description, string[] lines, bool summaryOnly)
     {
         Dictionary<int, string> parsed = UpgradeLevelCopy.ExtractLevelEffects(
             composed, string.Empty, lines.Length, out string lore);
-        if (parsed.Count != lines.Length
+        int expectedLevels = summaryOnly ? 0 : lines.Length;
+        if (parsed.Count != expectedLevels
             || !string.Equals(
                 UpgradeLevelCopy.CleanDescriptionText(lore),
                 UpgradeLevelCopy.CleanDescriptionText(description),
@@ -98,7 +109,7 @@ internal static class LguLevelCopy
             return false;
         }
 
-        for (int level = 1; level <= lines.Length; level++)
+        for (int level = 1; level <= expectedLevels; level++)
         {
             if (!parsed.TryGetValue(level, out string effect)
                 || !string.Equals(effect, UpgradeLevelCopy.CleanEffectText(lines[level - 1]), StringComparison.Ordinal))
@@ -112,113 +123,115 @@ internal static class LguLevelCopy
 
     /// <summary>Fills one line per level and returns the description, or null for an unknown row.</summary>
     private static string Compose(
-        string id, int levels, bool quirkAccurate, bool incomingFirearmResistance, Values v, string[] lines)
+        string id,
+        int levels,
+        bool quirkAccurate,
+        bool incomingFirearmResistance,
+        Values v,
+        string[] lines)
     {
         switch (id)
         {
             // - Enforcer -
             case "lgu_back_muscles":
-                return BackMuscles(levels, v, lines);
+                return BackMuscles(v, lines);
             case "lgu_stimpack":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Maximum health {N(100 + start + i * step)}.");
-                return "Raises your maximum health (base 100).";
+                Fill(lines, i =>
+                {
+                    double add = start + i * step;
+                    return $"+{N(add)} max health ({N(100 + add)} total)";
+                });
+                return "Increases your maximum health.";
             }
             case "lgu_protein_powder":
             {
-                // Advertised row: LGU 3.14.1 never rolls the crit (S2), but LGU sells it for the
-                // top level, so the whole row lists what LGU advertises.
+                // Advertised row: LGU 3.14.1 never rolls the crit, but LGU sells it for the top
+                // level, so the whole row lists what LGU advertises.
                 double start = v.Num("InitialEffects[0]"), step = v.Num("IncrementalEffects[0]");
                 double crit = v.Num("InitialSecondEffects[0]") * 100;
                 Fill(lines, i =>
                 {
-                    string force = $"Melee hits +{N(start + i * step)} force";
+                    string force = $"+{N(start + i * step)} melee damage";
                     return i == levels - 1 && crit > 0
-                        ? $"{force}, with a {P(crit)} chance to kill outright."
-                        : force + ".";
+                        ? $"{force}; {P(crit)} instant-kill chance"
+                        : force;
                 });
-                return "Shovel, sign and kitchen knife hits land harder.";
+                return "Increases melee damage with shovels, signs and kitchen knives.";
             }
             case "lgu_deeper_pockets":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Carry {N(1 + start + i * step)} two-handed items.");
-                return "Carry more than one two-handed item at a time.";
+                Fill(lines, i => $"{N(1 + start + i * step)} two-handed items");
+                return "Carry more two-handed items at once.";
             }
             case "lgu_explosion_resistance":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Explosions deal {P(Clamp(start + i * step, 0, 100))} less damage to you.");
-                return "Explosions hurt you less.";
+                Fill(lines, i => $"-{P(Clamp(start + i * step, 0, 100))} explosion damage");
+                return "Reduces damage taken from explosions.";
             }
             case "lgu_bullet_resistance":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                if (incomingFirearmResistance)
-                {
-                    Fill(lines, i => $"Turret, shotgun and other firearm bullets deal {P(Clamp(start + i * step, 0, 100))} less damage to you.");
-                    return "Bullets from turrets and firearms hurt you less.";
-                }
-
-                Fill(lines, i => $"Turret and shotgun bullets deal {P(Clamp(start + i * step, 0, 100))} less damage to you.");
-                return "Turret and shotgun bullets hurt you less.";
+                Fill(lines, i => $"-{P(Clamp(start + i * step, 0, 100))} bullet damage");
+                return incomingFirearmResistance
+                    ? "Reduces damage from turret and firearm bullets."
+                    : "Reduces damage from turret and shotgun bullets.";
             }
             case "lgu_hollow_point":
             {
                 // The percentage Better Armory applies: GetHollowPointDamageBoost(5) / 5.
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Firearm damage +{P((start + i * step) / HollowPointReferenceDamage * 100)}.");
-                return "Your firearms deal more damage.";
+                Fill(lines, i => $"+{P((start + i * step) / HollowPointReferenceDamage * 100)} firearm damage");
+                return "Increases damage dealt by your firearms.";
             }
             case "lgu_long_barrel":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Firearm range +{P(start + i * step)}.");
-                return "Longer firearm range and damage falloff.";
+                Fill(lines, i => $"+{P(start + i * step)} firearm range");
+                return "Increases firearm range and effective damage distance.";
             }
             case "lgu_sleight_of_hand":
             {
-                // S11: 3.14.1 scales each reload wait by (1 - X/200), which is what Better Armory
-                // applies too, so the time cut is true for every firearm.
+                // LGU 3.14.1 scales each reload wait by (1 - X/200), which Better Armory applies
+                // too, so the time cut holds for every firearm.
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
                 Fill(lines, i => quirkAccurate
-                    ? $"Firearm reloads take {P(Clamp((start + i * step) / 2, 0, 100))} less time."
-                    : $"Firearm reload speed +{P(start + i * step)}.");
-                return "Faster firearm reloads.";
+                    ? $"-{P(Clamp((start + i * step) / 2, 0, 100))} reload time"
+                    : $"+{P(start + i * step)} reload speed");
+                return "Reloads firearms faster.";
             }
             case "lgu_silver_bullets":
-                return OneLevel(levels, lines, "Firearm hits can kill the Ghost Girl.",
-                    "Your firearms can kill the Ghost Girl.");
+                return OneLevel(levels, lines, string.Empty, "Your firearms can kill the Ghost Girl.");
 
             // - Ghost -
             case "lgu_running_shoes":
             {
-                // Advertised row: the top-level footstep reduction never fires in 3.14.1 (S1).
+                // Advertised row: the top-level footstep reduction never fires in LGU 3.14.1.
                 double start = v.Num("InitialEffects[0]"), step = v.Num("IncrementalEffects[0]");
                 double noise = v.Num("InitialEffects[1]");
                 Fill(lines, i =>
                 {
                     double add = start + i * step;
-                    string speed = $"Movement speed +{N(add)} (+{W(add / VanillaMovementSpeed * 100)}%)";
+                    string speed = $"+{W(add / VanillaMovementSpeed * 100)}% speed";
                     return i == levels - 1 && noise > 0
-                        ? $"{speed}; footstep noise range {N(noise)}m shorter."
-                        : speed + ".";
+                        ? $"{speed}; -{N(noise)}m footstep range"
+                        : speed;
                 });
-                return noise > 0 ? "Run faster. At the top level your footsteps carry less far." : "Run faster.";
+                return noise > 0
+                    ? "Increases your movement speed and quiets footsteps at max rank."
+                    : "Increases your movement speed.";
             }
             case "lgu_strong_legs":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i =>
-                {
-                    double add = start + i * step;
-                    return $"Jump force +{N(add)} (+{W(add / VanillaJumpForce * 100)}%).";
-                });
-                return "Jump higher.";
+                Fill(lines, i => $"+{W((start + i * step) / VanillaJumpForce * 100)}% jump height");
+                return "Increases your jump height.";
             }
             case "lgu_bigger_lungs":
-                return BiggerLungs(levels, quirkAccurate, v, lines);
+                return BiggerLungs(quirkAccurate, v, lines);
             case "lgu_carbon_kneejoints":
                 return CarbonKneejoints(quirkAccurate, v, lines);
             case "lgu_hiking_boots":
@@ -227,37 +240,33 @@ internal static class LguLevelCopy
                 Fill(lines, i =>
                 {
                     double less = Clamp(start + i * step, 0, 100);
-                    return less >= 100 ? "Uphill slopes no longer slow you." : $"Uphill slopes slow you {P(less)} less.";
+                    return less >= 100 ? "No uphill slowdown" : $"-{P(less)} uphill slowdown";
                 });
-                return "Uphill slopes slow you less.";
+                return "Reduces movement slowdown on uphill slopes.";
             }
             case "lgu_reinforced_boots":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Falls and jetpack crashes hurt {P(Clamp(start + i * step, 0, 100))} less.");
-                return "Falls and jetpack crashes hurt you less.";
+                Fill(lines, i => $"-{P(Clamp(start + i * step, 0, 100))} fall and crash damage");
+                return "Reduces damage from falls and jetpack crashes.";
             }
             case "lgu_rubber_boots":
             {
-                // Advertised row until #440 reads the real water and quicksand values (S7).
+                // Advertised row: lists LGU's configured slowdown percentages directly.
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Water and quicksand hinder you {P(Clamp(start + i * step, 0, 100))} less.");
-                return "Water and quicksand slow you less. Sinking is unchanged.";
+                Fill(lines, i => $"-{P(Clamp(start + i * step, 0, 100))} water and quicksand slowdown");
+                return "Reduces movement slowdown in water and quicksand.";
             }
             case "lgu_traction_boots":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Traction +{P(start + i * step)}.");
-                return "Better grip for turning and stopping.";
+                Fill(lines, i => $"+{P(start + i * step)} traction");
+                return "Increases traction for sharper turns and faster stops.";
             }
             case "lgu_climbing_gloves":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i =>
-                {
-                    double add = start + i * step;
-                    return $"Ladder speed +{N(add)} (+{W(add / VanillaClimbSpeed * 100)}%).";
-                });
+                Fill(lines, i => $"+{W((start + i * step) / VanillaClimbSpeed * 100)}% climb speed");
                 return "Climb ladders faster.";
             }
             case "lgu_oxygen_canisters":
@@ -267,16 +276,16 @@ internal static class LguLevelCopy
                 {
                     double less = Clamp(start + i * step, 0, 100);
                     return less >= 100
-                        ? "Oxygen never runs out underwater."
-                        : $"Oxygen lasts {N1(VanillaAirSeconds / (1 - less / 100))}s underwater (base 12s).";
+                        ? "Unlimited breath"
+                        : $"{N1(VanillaAirSeconds / (1 - less / 100))}s breath (base 12s)";
                 });
                 return "Hold your breath longer underwater.";
             }
             case "lgu_clay_glasses":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Spot the Clay Surgeon from {N(start + i * step)}m farther away.");
-                return "See the Clay Surgeon from farther away.";
+                Fill(lines, i => $"+{N(start + i * step)}m spotting range");
+                return "Spot the Clay Surgeon from farther away.";
             }
 
             // - Technician -
@@ -284,31 +293,27 @@ internal static class LguLevelCopy
                 return BetterScanner(levels, v, lines);
             case "lgu_quick_hands":
             {
-                // Advertised row: 3.14.1 truncates the multiplier, so lower levels do nothing (S4).
+                // Advertised row: LGU 3.14.1 truncates the multiplier, so lower levels do nothing.
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Hold interactions {P(start + i * step)} faster.");
-                return "Faster hold interactions.";
+                Fill(lines, i => $"+{P(start + i * step)} interaction speed");
+                return "Speeds up hold interactions on objects.";
             }
             case "lgu_mechanical_arms":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Reach +{N(start + i * step)}m.");
-                return "Grab and interact from farther away.";
+                Fill(lines, i => $"+{N(start + i * step)}m reach");
+                return "Grab items and use interactables from farther away.";
             }
             case "lgu_lithium_batteries":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Battery items drain {P(Clamp(start + i * step, 0, 100))} slower.");
-                return "Battery items you use drain slower.";
+                Fill(lines, i => $"-{P(Clamp(start + i * step, 0, 100))} battery drain");
+                return "Battery-powered items you use drain slower.";
             }
             case "lgu_nv_headset_batteries":
                 return NightVision(v, lines);
             case "lgu_locksmith":
-                return OneLevel(levels, lines,
-                    v.Flag("DisableDoorCollision")
-                        ? "Interact with a locked door to pick it with a pin minigame."
-                        : "Walk into a locked door to pick it with a pin minigame.",
-                    "Pick locked doors by hand.");
+                return OneLevel(levels, lines, string.Empty, "Pick locked doors by hand with a pin minigame.");
             case "lgu_aluminium_coils":
             {
                 double difficulty = v.Num("InitialEffects[0]"), difficultyStep = v.Num("IncrementalEffects[0]");
@@ -316,22 +321,22 @@ internal static class LguLevelCopy
                 double stun = v.Num("InitialSecondEffects[0]"), stunStep = v.Num("IncrementalSecondEffects[0]");
                 double range = v.Num("InitialSecondEffects[1]"), rangeStep = v.Num("IncrementalSecondEffects[1]");
                 Fill(lines, i =>
-                    $"Zap gun range +{N(range + i * rangeStep)}m, stun +{N(stun + i * stunStep)}s, "
-                    + $"minigame {P(Clamp(difficulty + i * difficultyStep, 0, 100))} easier, "
-                    + $"cooldown {P(Clamp(cooldown + i * cooldownStep, 0, 100))} shorter.");
-                return "Your zap gun reaches farther, stuns longer, is easier to hold and recovers sooner.";
+                    $"+{N(range + i * rangeStep)}m range, +{N(stun + i * stunStep)}s stun, "
+                    + $"-{P(Clamp(difficulty + i * difficultyStep, 0, 100))} difficulty, "
+                    + $"-{P(Clamp(cooldown + i * cooldownStep, 0, 100))} cooldown");
+                return "Improves zap gun range, stun time, control and cooldown.";
             }
             case "lgu_jet_fuel":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Jetpack acceleration +{P(start + i * step)}.");
-                return "Your jetpack accelerates faster.";
+                Fill(lines, i => $"+{P(start + i * step)} jetpack acceleration");
+                return "Increases jetpack flight acceleration.";
             }
             case "lgu_jetpack_thrusters":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Jetpack top speed +{P(start + i * step)}.");
-                return "Your jetpack reaches a higher top speed.";
+                Fill(lines, i => $"+{P(start + i * step)} jetpack top speed");
+                return "Increases jetpack top flight speed.";
             }
 
             // - Foreman -
@@ -340,34 +345,35 @@ internal static class LguLevelCopy
                 // LGU works in float and truncates to int: (int)(10 * (0.64 - 0.15i)).
                 float start = (float)v.Num("InitialEffects[0]"), step = (float)v.Num("IncrementalEffects[0]");
                 double hive = v.Num("InitialEffects[1]");
+                double bonus = (hive - 1) * 100;
                 Fill(lines, i =>
                 {
                     int sting = Math.Max(0, Math.Min(VanillaStingDamage,
                         (int)(VanillaStingDamage * (start - i * step))));
-                    string damage = $"Stings deal {sting} damage (base {VanillaStingDamage})";
-                    double bonus = (hive - 1) * 100;
+                    string damage = $"{sting} sting damage (base {VanillaStingDamage})";
                     return i == levels - 1 && bonus > 0
-                        ? $"{damage}; hives spawn worth {P(bonus)} more."
-                        : damage + ".";
+                        ? $"{damage}; +{P(bonus)} hive value"
+                        : damage;
                 });
-                return "Bee and Butler hornet stings hurt you less.";
+                return bonus > 0
+                    ? "Reduces bee and hornet sting damage and raises hive value at max rank."
+                    : "Reduces bee and hornet sting damage.";
             }
             case "lgu_medical_nanobots":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
                 Fill(lines, i =>
-                    $"Natural healing continues up to {VanillaRegenCap + (int)(VanillaRegenCap * (start + i * step) / 100)} HP (base {VanillaRegenCap}).");
-                return "Natural healing continues to a higher health. How much each tick heals does not change.";
+                    $"Heal up to {VanillaRegenCap + (int)(VanillaRegenCap * (start + i * step) / 100)} HP (base {VanillaRegenCap})");
+                return "Raises the health limit for natural healing.";
             }
             case "lgu_effective_bandaids":
             {
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Natural healing restores {N(1 + start + i * step)} HP per tick (base 1).");
-                return "Natural healing restores more health per tick. Your maximum health and how far natural healing goes do not change.";
+                Fill(lines, i => $"{N(1 + start + i * step)} HP per tick (base 1)");
+                return "Restores more health per natural healing tick.";
             }
             case "lgu_walkie_gps":
-                return OneLevel(levels, lines, "Holding a walkie-talkie shows your position and the time.",
-                    "A held walkie-talkie shows where you are.");
+                return OneLevel(levels, lines, string.Empty, "Shows your position and the time while holding a walkie-talkie.");
             case "lgu_sick_beats":
                 return SickBeats(levels, v, lines);
             case "lgu_tzp_buffer":
@@ -375,25 +381,24 @@ internal static class LguLevelCopy
                 double buff = v.Num("InitialEffects[0]"), buffStep = v.Num("IncrementalEffects[0]");
                 double relief = v.Num("InitialEffects[1]"), reliefStep = v.Num("IncrementalEffects[1]");
                 Fill(lines, i =>
-                    $"TZP works {P(buff + i * buffStep)} better with {P(Clamp(relief + i * reliefStep, 0, 100))} weaker side effects.");
-                return "TZP helps more and blurs less.";
+                    $"+{P(buff + i * buffStep)} TZP effect, -{P(Clamp(relief + i * reliefStep, 0, 100))} side effects");
+                return "Boosts TZP-Inhalant benefits and reduces its side effects.";
             }
             case "lgu_weed_genetic_manipulation":
             {
-                // Advertised row: 3.14.1's first level is clamped to no change (S5).
+                // Advertised row: LGU 3.14.1 clamps the first level to no change.
                 double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
-                Fill(lines, i => $"Weed Killer is {P(start + i * step)} more effective on plants.");
-                return "Your Weed Killer clears plants faster.";
+                Fill(lines, i => $"+{P(start + i * step)} Weed Killer effectiveness");
+                return "Makes Weed Killer clear plants faster.";
             }
             case "lgu_fedora_suit":
-                return OneLevel(levels, lines, "Butlers do not attack you for being alone.",
-                    "Butlers never treat you as alone. They still fight back if hit.");
+                return OneLevel(levels, lines, string.Empty, "Butlers leave you alone when you are by yourself.");
             default:
                 return null;
         }
     }
 
-    private static string BackMuscles(int levels, Values v, string[] lines)
+    private static string BackMuscles(Values v, string[] lines)
     {
         double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
         string mode = v.Text("AlternativeMode");
@@ -402,16 +407,16 @@ internal static class LguLevelCopy
         switch (mode)
         {
             case "ReduceWeight":
-                line = less => $"Carried items weigh {P(less)} less.";
-                description = "Scrap you carry weighs less.";
+                line = less => $"-{P(less)} carried weight";
+                description = "Carry items with less weight.";
                 break;
             case "ReduceCarryInfluence":
-                line = less => $"Carried weight slows you {P(less)} less.";
-                description = "Carried weight slows your sprint less.";
+                line = less => $"-{P(less)} weight slowdown";
+                description = "Carry heavy items with less slowdown.";
                 break;
             case "ReduceCarryStrain":
-                line = less => $"Carried weight drains {P(less)} less stamina.";
-                description = "Carried weight drains less stamina.";
+                line = less => $"-{P(less)} weight stamina drain";
+                description = "Carry heavy items with less stamina drain.";
                 break;
             default:
                 return null;
@@ -421,7 +426,7 @@ internal static class LguLevelCopy
         return description;
     }
 
-    private static string BiggerLungs(int levels, bool quirkAccurate, Values v, string[] lines)
+    private static string BiggerLungs(bool quirkAccurate, Values v, string[] lines)
     {
         double sprint = v.Num("InitialEffects[0]"), sprintStep = v.Num("IncrementalEffects[0]");
         double regen = v.Num("InitialEffects[1]"), regenStep = v.Num("IncrementalEffects[1]");
@@ -431,19 +436,14 @@ internal static class LguLevelCopy
         Fill(lines, i =>
         {
             int level = i + 1;
-            var line = new StringBuilder($"Sprint time +{N(sprint + i * sprintStep)}s (base {N(VanillaSprintSeconds)}s)");
             if (level >= regenLevel)
             {
-                // S3: 3.14.1 multiplies by |i - level - 1| where it means |i - (level - 1)|.
+                // LGU 3.14.1 multiplies by |i - level - 1| where it means |i - (level - 1)|.
                 double factor = quirkAccurate
                     ? regen + regenStep * Math.Abs(i - regenLevel - 1)
                     : regen + regenStep * (level - regenLevel);
-                double percent = (Clamp(factor, 0, 10) - 1) * 100;
-                if (Math.Abs(percent) >= 0.05)
-                {
-                    line.Append("; stamina regen ").Append(Signed(percent));
+                if (Math.Abs((Clamp(factor, 0, 10) - 1) * 100) >= 0.05)
                     anyRegen = true;
-                }
             }
 
             if (level >= jumpLevel)
@@ -451,26 +451,17 @@ internal static class LguLevelCopy
                 double factor = quirkAccurate
                     ? jump - jumpStep * Math.Abs(i - jumpLevel - 1)
                     : jump - jumpStep * (level - jumpLevel);
-                double less = (1 - Clamp(factor, 0, 10)) * 100;
-                if (less >= 0.05)
-                {
-                    line.Append("; jumps cost ").Append(P(less)).Append(" less stamina");
+                if (Math.Abs((1 - Clamp(factor, 0, 10)) * 100) >= 0.05)
                     anyJump = true;
-                }
-                else if (less <= -0.05)
-                {
-                    line.Append("; jumps cost ").Append(P(-less)).Append(" more stamina");
-                    anyJump = true;
-                }
             }
 
-            return line.Append('.').ToString();
+            return $"+{N(sprint + i * sprintStep)}s sprint";
         });
 
-        var parts = new List<string> { "More sprint time" };
-        if (anyRegen) parts.Add("faster stamina recovery");
-        if (anyJump) parts.Add("cheaper jumps");
-        return JoinList(parts) + ".";
+        var parts = new List<string> { "sprint time" };
+        if (anyRegen) parts.Add("stamina recovery");
+        if (anyJump) parts.Add("jump efficiency");
+        return "Increases " + JoinList(parts) + ".";
     }
 
     private static string CarbonKneejoints(bool quirkAccurate, Values v, string[] lines)
@@ -478,23 +469,19 @@ internal static class LguLevelCopy
         double start = v.Num("InitialEffect"), step = v.Num("IncrementalEffect");
         if (!quirkAccurate)
         {
-            Fill(lines, i => $"Crouching slows you {P(Clamp(start + i * step, 0, 100))} less.");
+            Fill(lines, i => $"-{P(Clamp(start + i * step, 0, 100))} crouch slowdown");
             return "Move faster while crouching.";
         }
 
-        // S6: 3.14.1 rewrites vanilla's crouch divisor 1.5 to 1.5 + 0.5 * (1 - m), so everyone
+        // LGU 3.14.1 rewrites vanilla's crouch divisor 1.5 to 1.5 + 0.5 * (1 - m), so everyone
         // with Late Game Upgrades crouches at 50% and the upgrade recovers only part of it.
-        double top = 0;
         Fill(lines, i =>
         {
             double reduction = Clamp((start + i * step) / 100, 0, 1);
             double speed = 100 / (VanillaCrouchDivisor + (1 - reduction) * (VanillaCrouchDivisor - 1));
-            top = Math.Max(top, speed);
-            return $"Crouch at {W(speed)}% of walking speed.";
+            return $"{W(speed)}% walk speed while crouching";
         });
-        return top < 66.5
-            ? "Move faster while crouching. Late Game Upgrades slows every crouch to 50% of walking speed, and even the top level stays below vanilla's 67%."
-            : "Move faster while crouching. Late Game Upgrades slows every crouch to 50% of walking speed.";
+        return "Move faster while crouching.";
     }
 
     private static string BetterScanner(int levels, Values v, string[] lines)
@@ -506,15 +493,15 @@ internal static class LguLevelCopy
         bool enemies = v.Flag("SeeEnemiesThroughWalls");
         string[] authored =
         {
-            $"Scan range +{N(node)}m; ship and main entrance +{N(outside)}m.",
-            "Adds terminal scan commands for players, enemies, scrap, hives and doors.",
-            enemies ? "Also scans scrap and enemies through walls." : "Also scans scrap through walls."
+            $"+{N(node)}m scan range; +{N(outside)}m ship and entrance",
+            "Terminal scan commands (players, enemies, scrap, hives, doors)",
+            enemies ? "Scan scrap and enemies through walls" : "Scan scrap through walls"
         };
         Array.Copy(authored, lines, levels);
 
-        var parts = new List<string> { "Longer scans" };
-        if (levels >= 2) parts.Add("terminal scan commands");
-        if (levels >= 3) parts.Add(enemies ? "scrap and enemies through walls" : "scrap through walls");
+        var parts = new List<string> { "Extends scan range" };
+        if (levels >= 2) parts.Add("adds terminal scan commands");
+        if (levels >= 3) parts.Add("scans through walls");
         return JoinList(parts) + ".";
     }
 
@@ -532,20 +519,18 @@ internal static class LguLevelCopy
             double use = drain - level * drainStep;
             double refill = regen + level * regenStep;
             var line = new StringBuilder(use > 0
-                ? $"Goggles run {N1(capacity / use)}s per charge"
-                : "Goggles never run out of charge");
+                ? $"{N1(capacity / use)}s run"
+                : "Unlimited run");
             if (refill > 0)
-                line.Append(" and refill in ").Append(N1(capacity / refill)).Append('s');
+                line.Append(", ").Append(N1(capacity / refill)).Append("s recharge");
             if (Math.Abs(i * rangeStep) > 0)
-                line.Append("; light range ").Append(SignedNumber(i * rangeStep));
+                line.Append("; ").Append(SignedNumber(i * rangeStep)).Append(" range");
             if (Math.Abs(i * brightnessStep) > 0)
-                line.Append("; brightness ").Append(SignedNumber(i * brightnessStep));
-            return line.Append('.').ToString();
+                line.Append("; ").Append(SignedNumber(i * brightnessStep)).Append(" brightness");
+            return line.ToString();
         });
 
-        return drain > 0 && regen > 0
-            ? $"Night vision goggles run longer and refill faster (base {N1(charge / drain)}s run, {N1(charge / regen)}s refill). The goggles are bought separately."
-            : "Night vision goggles run longer and refill faster. The goggles are bought separately.";
+        return "Night vision goggles last longer and recharge faster.";
     }
 
     private static string SickBeats(int levels, Values v, string[] lines)
@@ -553,18 +538,18 @@ internal static class LguLevelCopy
         double radius = v.Num("Radius");
         var clauses = new List<string>();
         if (v.Flag("EnableSpeed"))
-            clauses.Add($"speed +{N(v.Num("SpeedBoost"))}");
+            clauses.Add($"+{N(v.Num("SpeedBoost"))} speed");
         if (v.Flag("EnableDamage"))
-            clauses.Add($"melee hits +{N(v.Num("DamageBoost"))} force");
+            clauses.Add($"+{N(v.Num("DamageBoost"))} melee");
         if (v.Flag("EnableDefense"))
-            clauses.Add($"damage taken {Signed((v.Num("DefenseBoost") - 1) * 100)}");
+            clauses.Add($"{Signed((v.Num("DefenseBoost") - 1) * 100)} damage taken");
         if (v.Flag("EnableStaminaRegen"))
-            clauses.Add($"stamina regen {Signed((v.Num("StaminaRegenBoost") - 1) * 100)}");
+            clauses.Add($"{Signed((v.Num("StaminaRegenBoost") - 1) * 100)} stamina regen");
         if (clauses.Count == 0)
             return null;
 
-        return OneLevel(levels, lines, $"Within {N(radius)}m of music: {JoinList(clauses)}.",
-            "Music from a boombox or Cruiser radio buffs you.");
+        return OneLevel(levels, lines, $"Within {N(radius)}m: {string.Join(", ", clauses)}",
+            "Nearby boombox or Cruiser radio music grants buffs.");
     }
 
     private static string OneLevel(int levels, string[] lines, string line, string description)

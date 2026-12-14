@@ -171,12 +171,6 @@ internal static class PlayerMenuPaths
         internal const string Frame = "Frame";
         internal const string Open = "Open";
         internal const string OpenPrice = "Open/Price";
-        internal const string OpenUnit = "Open/Unit";
-        internal const string Locked = "Locked";
-        internal const string LockedPrice = "Locked/Price";
-        internal const string LockedUnit = "Locked/Unit";
-        internal const string LockGlyph = "Locked/LockGlyph";
-        internal const string HaveGate = "Locked/HaveGate";
     }
 
     internal static class DimLine
@@ -200,7 +194,6 @@ internal static class PlayerMenuPaths
         internal const string Root = ".";
         internal const string Diamond = "Diamond";
         internal const string Name = "Name";
-        internal const string State = "State";
     }
 
     internal static class ListRow
@@ -264,22 +257,17 @@ internal static class PlayerMenuPaths
         internal const string NameHdr = "NameHdr";
         internal const string NameAccent = "NameHdr/NameAccent";
         internal const string Name = "NameHdr/Name";
-        internal const string RankStatus = "RankStatus";
         internal const string StatusBand = "StatusBand";
         internal const string MetricLine = "StatusBand/MetricLine";
         internal const string InspectorMessage = "InspectorMessage";
         internal const string DescScroll = "DescScroll";
-        internal const string SummaryHeader = "DescScroll/Viewport/Content/SummaryHeader";
         internal const string Summary = "DescScroll/Viewport/Content/Summary";
         internal const string RequiresBlock = "DescScroll/Viewport/Content/RequiresBlock";
-        internal const string RequiresHeading = "DescScroll/Viewport/Content/RequiresBlock/RequiresHeading";
-        internal const string Stats = "DescScroll/Viewport/Content/Stats";
         internal const string AbilityStatus = "DescScroll/Viewport/Content/AbilityStatus";
         internal const string AbilityControls = "DescScroll/Viewport/Content/AbilityControls";
-        internal const string Desc = "DescScroll/Viewport/Content/Desc";
-        internal const string Lore = "DescScroll/Viewport/Content/Lore";
         internal const string DescriptionFootnote = "DescScroll/Viewport/Content/DescriptionFootnote";
-        internal const string LevelsHeader = "DescScroll/Viewport/Content/LevelsHeader";
+        internal const string RankLine = "DescScroll/Viewport/Content/RankLine";
+        internal const string RankLabel = "DescScroll/Viewport/Content/RankLine/RankLabel";
         internal const string LevelRows = "DescScroll/Viewport/Content/LevelRows";
         internal const string DescScrollVScrollbar = "DescScroll/VScrollbar";
         internal const string DescScrollHandle = "DescScroll/VScrollbar/SlidingArea/Handle";
@@ -300,16 +288,23 @@ internal static class PlayerMenuPaths
         internal const string PurchaseNotice = "PurchaseNotice";
     }
 
+    internal static class RankPip
+    {
+        internal const string Host = "InspectorPanel";
+        internal const string Template = "DescScroll/Viewport/Content/RankLine/RankPips/Pip_";
+        internal const string Root = ".";
+    }
+
     internal static class LevelRow
     {
         internal const string Host = "InspectorPanel";
         internal const string Template = "DescScroll/Viewport/Content/LevelRows/LevelRow_";
         internal const string Root = ".";
-        internal const string LevelRowAccent = "LevelRowAccent";
-        internal const string LevelDiamond = "LevelDiamond_";
-        internal const string LevelDiamondNumber = "LevelDiamond_/LevelDiamondNumber";
-        internal const string LevelCost = "LevelCost";
         internal const string LevelEffect = "LevelEffect";
+        internal const string LevelValue = "LevelValue";
+        internal const string LevelNext = "LevelNext";
+        internal const string LevelCost = "LevelCost";
+        internal const string LevelTick = "LevelTick";
     }
 
     internal static class CollectionRow

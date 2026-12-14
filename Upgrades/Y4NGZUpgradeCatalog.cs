@@ -20,7 +20,7 @@ namespace Y4NGZUpgrades.Upgrades
     /// and tree never list it, and the tree's gate ladder is re-derived from what is left so no
     /// tier can ask for more levels than remain purchasable beneath it.
     /// </summary>
-    internal static class Y4NGZUpgradeCatalog
+    internal static partial class Y4NGZUpgradeCatalog
     {
         // One line per distinct resolver note per process: every catalog pass re-runs the rules.
         private static readonly HashSet<string> LoggedNotes = new HashSet<string>(StringComparer.Ordinal);
@@ -28,8 +28,9 @@ namespace Y4NGZUpgrades.Upgrades
         // process, so a row stays captured from them after its section stops being offered (an LGU
         // bridge that fails closed after a pass bound its rows).
         private static readonly HashSet<string> RowsWithBoundSettings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        // The layout the last pass registered, only to tell whether this pass changed it.
+        // The layout and curated preset the last pass registered, only to tell whether this pass changed them.
         private static bool _lastSeparate;
+        private static LguCatalogPreset _lastLguPreset = LguCatalogPresetRules.Default;
 
         /// <summary>
         /// Runs one catalog pass. Returns true when it raised <see cref="Y4NGZUpgradeManager.UpgradesChanged"/>.
@@ -67,7 +68,10 @@ namespace Y4NGZUpgrades.Upgrades
             // without changing the policy generation.
             bool fieldMechanicProviders = (installedProviders & OptionalUpgradeProvider.ShipSystems) != 0;
 
-            HashSet<string> disabled = ResolveDisabledIds(config);
+            LguCatalogPreset lguPreset = Plugin.LguCatalogPreset;
+            bool presetChanged = _lastLguPreset != lguPreset;
+            _lastLguPreset = lguPreset;
+            HashSet<string> disabled = ResolveDisabledIds(config, lguPreset);
 
             // The pure part of the pass (#806), shared with the deterministic checks: which rows
             // register and how many ranks each sells, the settings, the layout and the rules'
@@ -90,12 +94,21 @@ namespace Y4NGZUpgrades.Upgrades
             bool separateChanged = _lastSeparate != pass.Separate;
             _lastSeparate = pass.Separate;
             LogNotes(resolution);
-            RegisterSkillTrees(resolution);
+            RegisterSkillTrees(resolution, settings.Layout);
+
+            bool singleTree = settings.Layout == LguUpgradeLayout.SingleTree;
+            if (singleTree && LoggedNotes.Add("SingleTree exclusions"))
+                Plugin.Log?.LogInfo("[UpgradeCatalog] Not offered in the single tree: "
+                    + string.Join(", ", UpgradeCatalogTable.All.Where(entry => !SingleUpgradeTree.TryGet(entry.Id, out _))
+                        .Select(entry => entry.DisplayName)) + ". Saved ranks are kept but inactive.");
 
             int suppressedImports = 0;
+            int curatedFilteredImports = 0;
             int hiddenNatives = 0;
             foreach (UpgradeCatalogTable.Entry entry in UpgradeCatalogTable.All)
             {
+                if (singleTree && !SingleUpgradeTree.TryGet(entry.Id, out _))
+                    continue;
                 bool providerMet = entry.IsAvailable(installedProviders);
                 if (pass.Rows.IsRegistered(entry.Id) && resolution.TryGet(entry.Id, out ResolvedUpgradeNode node))
                 {
@@ -144,6 +157,11 @@ namespace Y4NGZUpgrades.Upgrades
 
                 if (disabled.Contains(entry.Id))
                 {
+                    if (entry.IsImported && !LguCatalogPresetRules.Includes(lguPreset, entry.Id))
+                    {
+                        curatedFilteredImports++;
+                        continue;
+                    }
                     Plugin.Log?.LogInfo(
                         $"[UpgradeCatalog] Hiding {entry.DisplayName}; disabled in config "
                         + $"({Config.Y4NGZConfigLayout.UpgradeGroupName(entry)} - {entry.ConfigName} - General - Enabled = false).");
@@ -166,6 +184,13 @@ namespace Y4NGZUpgrades.Upgrades
                     + "stay in the save and return in another mode.");
             }
 
+            if (curatedFilteredImports > 0)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[UpgradeCatalog] LGU Catalog Preset is {lguPreset}; hiding {curatedFilteredImports} non-curated "
+                    + "imported row(s). Levels already bought stay in the save and return when LGU Catalog Preset is Full.");
+            }
+
             if (hiddenNatives > 0)
             {
                 Plugin.Log?.LogInfo(
@@ -186,7 +211,8 @@ namespace Y4NGZUpgrades.Upgrades
             bool settingsChanged = UpgradeTreeSettingsSource.Publish(settings);
             bool changed = policy.Generation != previousGeneration
                 || settingsChanged
-                || (separateChanged && !firstPass);
+                || (separateChanged && !firstPass)
+                || (presetChanged && !firstPass);
             if (changed)
                 Y4NGZUpgradeManager.RaiseUpgradesChanged();
             return changed;
@@ -201,6 +227,9 @@ namespace Y4NGZUpgrades.Upgrades
         /// </summary>
         private static UpgradeTreeSettings CaptureLocalSettings(PerUpgradeConfig config, UpgradeTreePassRows registered)
         {
+            LguUpgradeLayout layout = Gui.Plugin.LguUpgradeLayout?.Value ?? LguCatalogLayout.DefaultLayout;
+            if (!Enum.IsDefined(typeof(LguUpgradeLayout), layout))
+                layout = LguCatalogLayout.DefaultLayout;
             var rows = new List<KeyValuePair<string, UpgradeRowSettings>>(UpgradeCatalogTable.All.Count);
             foreach (UpgradeCatalogTable.Entry entry in UpgradeCatalogTable.All)
             {
@@ -220,12 +249,11 @@ namespace Y4NGZUpgrades.Upgrades
                     row = UpgradeTreePass.DefaultRow(entry);
                 }
 
+                if (layout == LguUpgradeLayout.SingleTree && SingleUpgradeTree.TryGet(entry.Id, out var single))
+                    row = SingleUpgradeTree.Settings(single, entry.MaxTier);
                 rows.Add(new KeyValuePair<string, UpgradeRowSettings>(entry.Id, row));
             }
 
-            LguUpgradeLayout layout = Gui.Plugin.LguUpgradeLayout?.Value ?? LguCatalogLayout.DefaultLayout;
-            if (!Enum.IsDefined(typeof(LguUpgradeLayout), layout))
-                layout = LguCatalogLayout.DefaultLayout;
             return new UpgradeTreeSettings(layout, rows);
         }
 
@@ -259,18 +287,18 @@ namespace Y4NGZUpgrades.Upgrades
         /// Reads every row's `Enabled` switch and closes the disabled set over functional
         /// dependencies, logging each row that went missing because of one it depends on.
         /// </summary>
-        private static HashSet<string> ResolveDisabledIds(PerUpgradeConfig config)
+        private static HashSet<string> ResolveDisabledIds(PerUpgradeConfig config, LguCatalogPreset lguPreset)
         {
             var configured = new List<string>();
-            if (config != null)
+            foreach (UpgradeCatalogTable.Entry entry in UpgradeCatalogTable.All)
             {
-                foreach (UpgradeCatalogTable.Entry entry in UpgradeCatalogTable.All)
+                if (!LguCatalogPresetRules.Includes(lguPreset, entry.Id))
                 {
-                    if (!HasOwnConfigSection(entry))
-                        continue;
-                    if (!config.ResolveEnabled(entry))
-                        configured.Add(entry.Id);
+                    configured.Add(entry.Id);
+                    continue;
                 }
+                if (config != null && HasOwnConfigSection(entry) && !config.ResolveEnabled(entry))
+                    configured.Add(entry.Id);
             }
 
             var cascaded = new List<KeyValuePair<string, string>>();
@@ -301,143 +329,18 @@ namespace Y4NGZUpgrades.Upgrades
             return !LguUpgradeBridge.IsBridgedUpgrade(entry.Id) || LguUpgradeBridge.IsInstalled;
         }
 
-        private static void Register(
-            UpgradeCatalogTable.Entry entry,
-            EffectiveUpgradePrices prices,
-            ResolvedUpgradeNode node,
-            int levels,
-            NativeUpgradePolicy policy,
-            bool fieldMechanicProviders)
-        {
-            NativeUpgradeVariant variant = null;
-            if (policy.ModeOf(entry.Id) == NativeFamilyMode.UniqueOnly
-                && NativeUpgradeFamilies.TryGet(entry.Id, out NativeUpgradeFamily family))
-            {
-                variant = family.UniqueVariant;
-            }
-
-            // The stable id never changes: saves, icons and every runtime lookup are keyed on it.
-            // Only the title, the copy and the rank count follow the resolved variant (#435).
-            string displayName = variant?.DisplayName ?? entry.DisplayName;
-            // An imported row's per-level copy is generated from the live Late Game Upgrades
-            // configuration for the rank count it actually sells (#442); the authored row copy
-            // is only the fallback when a value cannot be read.
-            string description = variant != null
-                ? variant.Description
-                : LguUpgradeBridge.IsBridgedUpgrade(entry.Id)
-                  && LguUpgradeBridge.TryDescribe(entry.Id, levels, out string generated)
-                    ? generated
-                    : entry.Description;
-
-            int unlockPrice;
-            int[] tierPrices;
-            LiveRankLadder ladder = NativeUpgradeFamilies.LiveLadderFor(
-                entry.Id, policy.ModeOf(entry.Id), entry.MaxTier, fieldMechanicProviders);
-            if (ladder != null)
-            {
-                // Each live level costs its stored rank's own step; a skipped rank is dropped,
-                // never folded into the next price (#441).
-                int[] live = ladder.LivePrices(variant == null
-                    ? (Func<int, int>)(stored => UpgradePriceMath.GetPriceForLevel(
-                        stored, entry.MaxTier, prices.UnlockPrice, prices.TierPrices))
-                    : stored => NativeUpgradeFamilies.UniqueRankPrice(
-                        variant, stored, 0, prices.UnlockPrice, prices.TierPrices));
-                unlockPrice = live[0];
-                tierPrices = live.Skip(1).ToArray();
-            }
-            else if (variant == null)
-            {
-                unlockPrice = prices.UnlockPrice;
-                tierPrices = FitTierPrices(entry, prices.TierPrices, levels);
-            }
-            else
-            {
-                unlockPrice = NativeUpgradeFamilies.UniqueRankPrice(
-                    variant, 0, 0, prices.UnlockPrice, prices.TierPrices);
-                tierPrices = FreshSaveVariantPrices(variant, prices);
-            }
-
-            Y4NGZUpgradeManager.RegisterDefinition(new Y4NGZUpgradeDefinition(
-                entry.Id,
-                displayName,
-                description,
-                unlockPrice,
-                tierPrices,
-                sharedUpgrade: false,
-                visible: true,
-                purchaseMode: Y4NGZPurchaseMode.UpgradeCurrency,
-                variant: variant == null
-                    ? null
-                    : new NativeVariantBinding(variant, prices.UnlockPrice, prices.TierPrices),
-                liveLadder: ladder));
-
-            // Everything about the node comes from the rules' resolution of this pass's settings,
-            // so its gate follows the tree that was actually registered and a disabled row below
-            // it can never leave a tier unreachable. A row on the UPGRADES page has no gate and no
-            // requirements (#701).
-            Y4NGZUpgradeManager.RegisterSkillTreeNode(new Y4NGZSkillTreeNodeDefinition(
-                entry.Id,
-                node.Tree,
-                node.Tier,
-                node.Row,
-                entry.CatalogOrder,
-                entry.IconKey,
-                node.Gate,
-                displayName,
-                node.Requires,
-                flatCatalog: !node.OnTreePage));
-        }
-
-        /// <summary>
-        /// The sub-tier prices a unique-only variant advertises on a fresh save: each rank costs
-        /// the full-native steps up to its milestone. A live quote re-aggregates against the
-        /// full-native ranks the save owns, so these are the ceiling, never a second price table.
-        /// </summary>
-        private static int[] FreshSaveVariantPrices(
-            NativeUpgradeVariant variant,
-            EffectiveUpgradePrices prices)
-        {
-            var tierPrices = new int[Math.Max(0, variant.RankCount - 1)];
-            for (int i = 0; i < tierPrices.Length; i++)
-            {
-                tierPrices[i] = NativeUpgradeFamilies.UniqueRankPrice(
-                    variant, i + 1, 0, prices.UnlockPrice, prices.TierPrices);
-            }
-
-            return tierPrices;
-        }
-
-        /// <summary>
-        /// Trims or extends a row's sub-tier prices to the number of levels it really sells. A
-        /// provider that supports fewer ranks than the table authored must never have tokens spent
-        /// on the missing ones; one that supports more gets them at the shipped default price rule
-        /// (one token more per rank than the first rank's default cost, #217), since there is no
-        /// authored key to read for a rank the table never knew about.
-        /// </summary>
-        private static int[] FitTierPrices(UpgradeCatalogTable.Entry entry, int[] authored, int levels)
-        {
-            authored = authored ?? Array.Empty<int>();
-            int wanted = Math.Max(0, levels - 1);
-            if (authored.Length == wanted)
-                return authored;
-
-            var fitted = new int[wanted];
-            for (int i = 0; i < wanted; i++)
-                fitted[i] = i < authored.Length ? authored[i] : entry.DefaultCost + 1 + i;
-
-            Plugin.Log?.LogInfo(
-                $"[UpgradeCatalog] {entry.DisplayName} sells {levels} level(s) here instead of the "
-                + $"authored {entry.MaxTier}; the provider's configuration decides.");
-            return fitted;
-        }
-
         /// <summary>
         /// The four class trees with the gate ladders the rules derived from the rows that really
         /// sell levels (a disabled row lowers whatever sits above it), plus the General tab when
         /// a tree-page row resolved to General. General gates nothing.
         /// </summary>
-        private static void RegisterSkillTrees(UpgradeTreeResolution resolution)
+        private static void RegisterSkillTrees(UpgradeTreeResolution resolution, LguUpgradeLayout layout)
         {
+            if (layout == LguUpgradeLayout.SingleTree)
+            {
+                RegisterSkillTree(resolution, UpgradeTree.Single, "Perks", 0);
+                return;
+            }
             RegisterSkillTree(resolution, UpgradeTree.Enforcer, "Enforcer", 0);
             RegisterSkillTree(resolution, UpgradeTree.Ghost, "Ghost", 1);
             RegisterSkillTree(resolution, UpgradeTree.Technician, "Technician", 2);

@@ -146,18 +146,18 @@ namespace Y4NGZUpgrades.Config
         /// sidecar beside the config so Gale never lists it. Written after the save that holds the
         /// migrated layout; from then on the stored layout is always the player's own.
         /// </summary>
-        internal const string LguLayoutDefaultMarkerFileName = "lgu-layout-default.migrated";
+        internal const string LguClassTreesDefaultMarkerFileName = "lgu-class-trees-default.migrated";
 
-        internal static bool HasLguLayoutDefaultMarker(string supportDirectory) =>
+        internal static bool HasLguClassTreesDefaultMarker(string supportDirectory) =>
             !string.IsNullOrEmpty(supportDirectory)
-            && File.Exists(Path.Combine(supportDirectory, LguLayoutDefaultMarkerFileName));
+            && File.Exists(Path.Combine(supportDirectory, LguClassTreesDefaultMarkerFileName));
 
-        internal static void WriteLguLayoutDefaultMarker(string supportDirectory)
+        internal static void WriteLguClassTreesDefaultMarker(string supportDirectory)
         {
             Directory.CreateDirectory(supportDirectory);
             File.WriteAllText(
-                Path.Combine(supportDirectory, LguLayoutDefaultMarkerFileName),
-                "LGU Upgrade Layout moved from the old ClassTrees default to SeparateCatalog once (#493).\n");
+                Path.Combine(supportDirectory, LguClassTreesDefaultMarkerFileName),
+                "LGU class-integrated layout default applied.\n");
         }
     }
 }

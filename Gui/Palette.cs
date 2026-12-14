@@ -8,6 +8,14 @@ namespace Y4NGZUpgrades.Gui;
 // -
 internal static class Palette
 {
+    // Every variable menu ink derives from these six live slots, including standalone Vanilla.
+    internal static string Fingerprint => PlayerMenuPaletteFingerprint.Create(
+        Rgba(UiTheme.Panel), Rgba(UiTheme.Accent), Rgba(UiTheme.Dim),
+        Rgba(UiTheme.Danger), Rgba(UiTheme.Warning), Rgba(UiTheme.Muted));
+
+    private static (float r, float g, float b, float a) Rgba(Color color) =>
+        (color.r, color.g, color.b, color.a);
+
     public static readonly Color Transparent = Color.clear;
     public static Color BgOverlay => Tone(0.42f, 0.60f);
     public static Color Backframe => Tone(0.50f, 0.86f);

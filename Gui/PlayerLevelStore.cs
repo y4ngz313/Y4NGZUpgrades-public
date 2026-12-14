@@ -75,8 +75,9 @@ internal static class PlayerLevelStore
             _data = new PlayerLevelData();
         }
         // Defensive: JsonUtility leaves null lists when fields are missing.
-        _data.suits     ??= new List<string>();
-        _data.cosmetics ??= new List<string>();
+        _data.suits            ??= new List<string>();
+        _data.equippedSuitName ??= string.Empty;
+        _data.cosmetics        ??= new List<string>();
         return _data;
     }
 

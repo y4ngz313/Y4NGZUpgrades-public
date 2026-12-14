@@ -106,6 +106,8 @@ namespace Y4NGZUpgrades.Patches
                 Answers.Clear();
                 _encoded = null;
                 Client.Leave();
+                if (Plugin.LguIntegrationActive && LguUpgradeBridge.IsInstalled)
+                    Y4NGZUpgradeCatalog.RegisterDefaults();
             }
             catch (Exception e)
             {
@@ -248,7 +250,8 @@ namespace Y4NGZUpgrades.Patches
                 }
 
                 // The table logs what it applied; the same table again changes and logs nothing.
-                Client.SnapshotArrived(values);
+                if (Client.SnapshotArrived(values) && Plugin.LguIntegrationActive && LguUpgradeBridge.IsInstalled)
+                    Y4NGZUpgradeCatalog.RegisterDefaults();
             }
             catch (Exception e)
             {

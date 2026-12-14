@@ -21,8 +21,9 @@ internal static class CosmeticStateService
     /// Captures the provider's actual registry and selection list. A snapshot becomes ready only
     /// after the local player and the active save identity exist. Until then it may report worn
     /// ids for display, but never reads or writes PlayerLevelStore.
+    /// Hidden menu preparation skips the initial entitlement import.
     /// </summary>
-    internal static CosmeticStateSnapshot Capture()
+    internal static CosmeticStateSnapshot Capture(bool importInitial = true)
     {
         // Capture scope even while MoreCompany is still loading. The menu must discard a prior
         // host/save's quote and row state when the identity changes, regardless of provider state.
@@ -52,7 +53,7 @@ internal static class CosmeticStateService
         }
 
         PlayerLevelData data = PlayerLevelStore.Get();
-        if (!data.cosmeticInitialImportCompleted)
+        if (importInitial && !data.cosmeticInitialImportCompleted)
         {
             // Initial-import-only policy: grandfather only the first recognized worn item(s).
             // An empty selection remains pending because MoreCompany may apply the local outfit

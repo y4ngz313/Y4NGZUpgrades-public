@@ -21,6 +21,7 @@ namespace Y4NGZUpgrades
         private static readonly NamedMessageRegistrar<NetworkManager> Registrar = new NamedMessageRegistrar<NetworkManager>(
             (nameof(HostSaveIdentity), HostSaveIdentity.RegisterNetworkMessages),
             (nameof(ProgressionRankSync), ProgressionRankSync.RegisterNetworkMessages),
+            (nameof(ProgressionSuitSync), ProgressionSuitSync.RegisterNetworkMessages),
             (nameof(Patches.CommandNetPatch), Patches.CommandNetPatch.RegisterNetworkMessages),
             (nameof(Patches.CourierDronePatch), Patches.CourierDronePatch.RegisterNetworkMessages),
             (nameof(Patches.DeathboundPatch), Patches.DeathboundPatch.RegisterNetworkMessages),
@@ -45,13 +46,40 @@ namespace Y4NGZUpgrades
 
         private static Coroutine _retry;
 
+        /// <summary>
+        /// Ensures named-message handlers are registered on the active lobby's
+        /// <see cref="CustomMessagingManager"/> as soon as <see cref="NetworkManager"/> is listening.
+        /// Safe and allocation-free to call repeatedly; returns true once registered on the current
+        /// manager instance.
+        /// </summary>
+        internal static bool EnsureRegistered()
+        {
+            NetworkManager network = ReadNetwork(out object messaging, out bool shutdownInProgress);
+            return Registrar.TryRegister(network, messaging, shutdownInProgress);
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), "Awake")]
+        [HarmonyPostfix]
+        [HarmonyPriority(Priority.First)]
+        private static void PostStartOfRoundAwake()
+        {
+            EnsureRegistered();
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), "Update")]
+        [HarmonyPostfix]
+        [HarmonyPriority(Priority.First)]
+        private static void PostStartOfRoundUpdate()
+        {
+            EnsureRegistered();
+        }
+
         [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
         [HarmonyPostfix]
         [HarmonyPriority(Priority.First)]
         private static void PostConnectClientToPlayerObject()
         {
-            NetworkManager network = ReadNetwork(out object messaging, out bool shutdownInProgress);
-            if (Registrar.TryRegister(network, messaging, shutdownInProgress) || Registrar.Retrying)
+            if (EnsureRegistered() || Registrar.Retrying)
                 return;
             _retry = Y4NGZPersistentRunner.Run(Registrar.RetryEachFrame(ReadNetwork));
         }
@@ -67,7 +95,7 @@ namespace Y4NGZUpgrades
         private static NetworkManager ReadNetwork(out object messaging, out bool shutdownInProgress)
         {
             NetworkManager network = NetworkManager.Singleton;
-            if (network == null)
+            if (network == null || !network.IsListening)
             {
                 messaging = null;
                 shutdownInProgress = false;

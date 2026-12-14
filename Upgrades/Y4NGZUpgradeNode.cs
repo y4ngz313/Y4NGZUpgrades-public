@@ -48,6 +48,11 @@ namespace Y4NGZUpgrades.Upgrades
 
         internal int GetPriceForLevel(int level)
         {
+            if (Y4NGZUpgradeManager.GetSkillTreeNode(Id)?.Tree == UpgradeTree.Single
+                && SingleUpgradeTree.TryGet(Id, out var single))
+                return level >= Definition.MaxTier
+                    ? int.MaxValue
+                    : PurchaseTokenCostPolicy.Resolve(SingleUpgradeTree.RankPrice(single.Tier, level), Plugin.PurchasesCostTokens);
             NativeVariantBinding variant = Definition.Variant;
             int configuredPrice = variant == null
                 // A row with a live ladder (#441) registers live-level prices already.

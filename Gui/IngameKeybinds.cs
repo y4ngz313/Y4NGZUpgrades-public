@@ -59,6 +59,9 @@ public class IngameKeybinds : LcInputActions
     [InputAction("<Keyboard>/tab", Name="[Y4NGZ] Player Menu Details / Items")]
     public InputAction PlayerMenuInspector { get; set; } = null!;
 
+    [InputAction("<Keyboard>/c", Name="[Y4NGZ] Player Menu Compare Suit")]
+    public InputAction PlayerMenuCompareSuit { get; set; } = null!;
+
     [InputAction("<Keyboard>/leftArrow", Name="[Y4NGZ] Tablet Previous Tab")]
     public InputAction TabletPreviousTab { get; set; } = null!;
 
@@ -148,6 +151,7 @@ public class IngameKeybinds : LcInputActions
             yield return PlayerMenuRight;
             yield return PlayerMenuSelect;
             yield return PlayerMenuInspector;
+            yield return PlayerMenuCompareSuit;
             yield return TabletPreviousTab;
             yield return TabletNextTab;
             yield return TabletUp;

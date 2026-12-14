@@ -401,16 +401,7 @@ namespace Y4NGZUpgrades
             return _lastRound.Clone();
         }
 
-        internal static string FormatDuration(float seconds)
-        {
-            int total = Mathf.Max(0, Mathf.FloorToInt(seconds));
-            int hours = total / 3600;
-            int minutes = (total % 3600) / 60;
-            int remainingSeconds = total % 60;
-            return hours > 0
-                ? $"{hours}:{minutes:00}:{remainingSeconds:00}"
-                : $"{minutes:00}:{remainingSeconds:00}";
-        }
+        internal static string FormatDuration(float seconds) => EmployeeStatisticsData.FormatDuration(seconds);
 
         private static void EnsureLoaded()
         {

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.UI;
@@ -9,13 +10,14 @@ using Object = UnityEngine.Object;
 
 namespace Y4NGZUpgrades.Gui;
 
-// #1614: the SUITS / COSMETICS / EMOTES sections of the player menu, bound onto the authored prefabs.
-// Suits and emotes are pooled ListRows (and one GroupHeader per emote tier) in the shell's CosScroll
-// content; cosmetics are three TreeTab filters plus pooled CosmeticCards in the CardGrid. Row and card
-// geometry lives in the prefabs; this file writes names, texts, state colours, clicks and focus cells.
+// The SUITS / COSMETICS / EMOTES sections of the player menu, bound onto the authored prefabs.
+// Suits and cosmetics are pooled CosmeticCards in the CardGrid (cosmetics with three TreeTab filters
+// above); emotes are pooled ListRows (and one GroupHeader per emote tier) in the shell's CosScroll
+// content. Row and card geometry lives in the prefabs; this file writes names, texts, state colours,
+// clicks and focus cells.
 public partial class PurchaseMenu
 {
-    // Top edges of laid-out cosmetic cards closer than this share one keyboard row.
+    // Top edges of laid-out cards closer than this share one keyboard row.
     private const float CosmeticCardRowTolerance = 4f;
 
     private static readonly Func<Transform, GroupHeaderView> NewGroupHeaderView = t => new GroupHeaderView(t);
@@ -81,23 +83,29 @@ public partial class PurchaseMenu
         // content, so the scroll hint measures this category and not the previous category's layout.
         LayoutRebuilder.ForceRebuildLayoutImmediate(_shell.PlayerLevelView.rectTransform);
         LayoutRebuilder.ForceRebuildLayoutImmediate(_shell.CosScrollContent);
-        SetFooterHint(HintDetails, _cosScrollRect);
 
         RestoreScroll(_cosScrollRect, previousScroll);
         _renderedCosCategory = _activeCosCategory;
 
         CommitFocusTargets();
+        PlayerMenuFooterPage footerPage = _activeCosCategory == CosCatCosmetics
+            ? PlayerMenuFooterPage.Cosmetics
+            : _activeCosCategory == CosCatEmotes
+                ? PlayerMenuFooterPage.Emotes
+                : PlayerMenuFooterPage.Suits;
+        SetFooterPage(footerPage, _cosScrollRect);
     }
 
-    // Parks every pooled row and card of the previous render and destroys the per-show items: the
-    // cosmetic filter tabs and the emote tier headers. CardGrid is the CosScroll content's only
-    // authored child; everything else there was put in by this file. Destroyed items are deactivated
-    // first so this frame's layout pass already ignores them.
+    // Parks every pooled row and card of the previous render, forgets the suit cards' picture slots, and
+    // destroys the per-show items: the cosmetic filter tabs and the emote tier headers. CardGrid is the
+    // CosScroll content's only authored child; everything else there was put in by this file. Destroyed
+    // items are deactivated first so this frame's layout pass already ignores them.
     private static void ClearPlayerLevelContent()
     {
         RectTransform content = _shell.CosScrollContent;
         _listRowPool.ReturnUnder(content);
         _cosmeticCardPool.ReturnAll();
+        ClearSuitPictureSlots();
         _shell.CardGrid.gameObject.SetActive(false);
         DestroyPlayerLevelChildren(_shell.CosmeticFilters, null);
         DestroyPlayerLevelChildren(content, _shell.CardGrid);
@@ -114,26 +122,28 @@ public partial class PurchaseMenu
         }
     }
 
-    // - Player level: suits section (single column, full-width rows) -
-    // Uppercase names, with the ownable row's fill style.
+    // - Player level: suits section (cards, as cosmetics) -
+    // One card per suit, in catalog order; a card shows the suit's picture once it is rendered.
     private static void BindSuitsSection()
     {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         var sor = StartOfRound.Instance;
-        var suits = new List<(int unlockableId, string name, bool isDefault)>();
-        if (sor?.unlockablesList?.unlockables != null)
+        var unlockables = sor?.unlockablesList?.unlockables;
+        var catalog = new List<SuitCatalogEntry>(unlockables?.Count ?? 0);
+        if (unlockables != null)
         {
-            var list = sor.unlockablesList.unlockables;
-            for (int i = 0; i < list.Count; i++)
+            for (int i = 0; i < unlockables.Count; i++)
             {
-                var u = list[i];
-                if (u == null) continue;
-                if (u.unlockableType != 0)   continue;     // 0 = suit
-                if (u.suitMaterial   == null) continue;
-                string nm = !string.IsNullOrEmpty(u.unlockableName) ? u.unlockableName : ("Suit " + i);
-                suits.Add((i, nm, u.alreadyUnlocked));
+                var u = unlockables[i];
+                catalog.Add(u == null
+                    ? new SuitCatalogEntry(i, null, isSuit: false, hasMaterial: false,
+                        alreadyUnlocked: false, hasBeenUnlockedByPlayer: false)
+                    : new SuitCatalogEntry(i, u.unlockableName, isSuit: u.unlockableType == 0,
+                        hasMaterial: u.suitMaterial != null, u.alreadyUnlocked, u.hasBeenUnlockedByPlayer));
             }
         }
 
+        List<SuitCatalogEntry> suits = PlayerMenuCards.SuitCards(catalog);
         if (suits.Count == 0)
         {
             BindPlayerLevelNotice("NoSuits", "No suits found.", Palette.Dim);
@@ -143,24 +153,32 @@ public partial class PurchaseMenu
         var data  = PlayerLevelStore.Get();
         int price = ResolvePurchasePrice(Plugin.SuitPrice.Value);
         int bxp   = SafeCurrency();
+        string priceText = FormatPurchasePrice(price);
+        int currentSuitId = sor.localPlayerController != null ? sor.localPlayerController.currentSuitID : -1;
 
+        _shell.CardGrid.gameObject.SetActive(true);
+        var bound = new List<CosmeticCardView>(suits.Count);
+        var focusKeys = new List<string>(suits.Count);
         for (int idx = 0; idx < suits.Count; idx++)
         {
-            int    unlockableId = suits[idx].unlockableId;
-            string suitName     = suits[idx].name;
-            bool equipped = sor.localPlayerController != null && sor.localPlayerController.currentSuitID == unlockableId;
-            bool   owned        = equipped || suits[idx].isDefault || data.suits.Contains(suitName, StringComparer.OrdinalIgnoreCase);
-            string ownedRight   = equipped ? "[EQUIPPED]" : "[OWNED]";
+            SuitCatalogEntry suit = suits[idx];
+            int  unlockableId = suit.UnlockableId;
+            bool equipped     = currentSuitId == unlockableId;
+            bool owned        = equipped || ProgressionSuitRules.IsSuitOwned(
+                suit.AlreadyUnlocked, suit.HasBeenUnlockedByPlayer, data.suits, suit.Name);
+            bool pictureReady = TryGetSuitPicture(unlockableId, out RenderTexture picture);
+            PlayerMenuCardFace face = PlayerMenuCards.Suit(
+                suit.Name, owned, equipped, _selectedSuitId == unlockableId, owned || bxp >= price, priceText, pictureReady);
 
-            // The row shows the name uppercased; the focus key below stays on the
-            // raw suit name so it never changes with presentation.
-            ListRowView row = BindOwnableRow(
-                "Suit_" + suitName, suitName.ToUpperInvariant(), ownedRight,
-                price, owned, bxp,
-                () => SelectSuitForInspection(unlockableId),
-                selected: _selectedSuitId == unlockableId);
-            RegisterFocusTarget("suit:" + suitName, row.Rect, row.RootButton, idx, 0, _cosScrollRect);
+            CosmeticCardView card = BindPlayerMenuCard(in face, picture, () => SelectSuitForInspection(unlockableId));
+            RegisterSuitPictureSlot(unlockableId, card);
+            bound.Add(card);
+            // The focus key stays on the raw suit name so it never changes with presentation.
+            focusKeys.Add("suit:" + suit.Name);
         }
+
+        RegisterCardGridFocus(bound, focusKeys);
+        Plugin.ExtendedLogging($"[PMenu/Suits] {bound.Count} suit cards bound in {watch.Elapsed.TotalMilliseconds:0.0} ms");
     }
 
     // - Player level: cosmetics section (purchase + toggle) -
@@ -231,110 +249,116 @@ public partial class PurchaseMenu
         }
 
         _shell.CardGrid.gameObject.SetActive(true);
+        string priceText = FormatPurchasePrice(price);
         var bound = new List<CosmeticCardView>(cards.Count);
+        var focusKeys = new List<string>(cards.Count);
         for (int i = 0; i < cards.Count; i++)
         {
             var card = cards[i];
-            bound.Add(BindCosmeticCard(card.cosmeticId, card.label, card.typeLabel,
-                card.iconTex, price, card.owned, card.equipped, card.selected, bxp));
+            string capturedId = card.cosmeticId;
+            string capturedLabel = card.label;
+            string capturedType = card.typeLabel;
+            PlayerMenuCardFace face = PlayerMenuCards.Cosmetic(card.cosmeticId, card.label, card.owned, card.equipped,
+                card.selected, card.owned || bxp >= price, priceText, card.iconTex != null);
+            bound.Add(BindPlayerMenuCard(in face, card.iconTex, () =>
+            {
+                SelectCosmeticForInspection(capturedId, capturedLabel, capturedType);
+                MenuAudio.PlayClick();
+                showPlayerLevel();
+            }));
+            focusKeys.Add("cosmetic:" + card.cosmeticId);
         }
 
-        // Real grid cells from the laid-out cards: W/S changes card row, A/D moves along one row.
+        RegisterCardGridFocus(bound, focusKeys);
+    }
+
+    // Real grid cells from the laid-out cards: W/S changes card row, A/D moves along one row.
+    private static void RegisterCardGridFocus(List<CosmeticCardView> cards, List<string> focusKeys)
+    {
         LayoutRebuilder.ForceRebuildLayoutImmediate(_shell.CosScrollContent);
-        var positions = new List<(float x, float y)>(bound.Count);
-        for (int i = 0; i < bound.Count; i++)
+        var positions = new List<(float x, float y)>(cards.Count);
+        for (int i = 0; i < cards.Count; i++)
         {
-            RectTransform rt = bound[i].Rect;
+            RectTransform rt = cards[i].Rect;
             Vector3 local = rt.localPosition;
             var r = rt.rect;
             positions.Add((local.x + r.xMin, local.y + r.yMax));
         }
 
         (int row, int col)[] cells = MenuFocusGrid.Cells(positions, CosmeticCardRowTolerance);
-        for (int i = 0; i < bound.Count; i++)
+        for (int i = 0; i < cards.Count; i++)
         {
-            RegisterFocusTarget("cosmetic:" + cards[i].cosmeticId, bound[i].Rect, bound[i].RootButton,
+            RegisterFocusTarget(focusKeys[i], cards[i].Rect, cards[i].RootButton,
                 cells[i].row, cells[i].col, _cosScrollRect);
         }
     }
 
-    private static CosmeticCardView BindCosmeticCard(
-        string cosmeticId,
-        string label,
-        string typeLabel,
-        Texture2D iconTex,
-        int price,
-        bool owned,
-        bool equipped,
-        bool selected,
-        int bxp)
+    // A card's name area is narrow, so a name word wider than it (a custom suit's RETROGOLDENFREDDY)
+    // would break mid-word. TMP auto-sizing shrinks the name until its longest word fits, down to
+    // CardNameMinScale of the prefab size; a longer word still breaks there, at a readable size. Set
+    // once when the card is created, before any theme restyles it, so a theme's size writes stay the
+    // theme's.
+    private const float CardNameMinScale = 0.75f;
+
+    private static CosmeticCardView NewCosmeticCard(Transform root)
+    {
+        var card = new CosmeticCardView(root);
+        TextMeshProUGUI name = card.Name;
+        name.fontSizeMax = name.fontSize;
+        name.fontSizeMin = name.fontSize * CardNameMinScale;
+        name.enableAutoSizing = true;
+        return card;
+    }
+
+    // One painter for every CosmeticCard, cosmetic or suit: the face's texts, the stock plate, border and
+    // status colours, the picture pane and the click.
+    //   owned    - gold tinted plate, deeper when equipped; status Gold
+    //   for-sale - the neutral input plate whether or not it is affordable;
+    //              only the price turns Warning
+    private static CosmeticCardView BindPlayerMenuCard(in PlayerMenuCardFace face, Texture picture, UnityAction onClick)
     {
         CosmeticCardView card = _cosmeticCardPool.Rent(_shell.CardGrid);
-        card.Root.name = "CosCard_" + cosmeticId;
+        card.Root.name = face.ObjectName;
 
-        bool canAfford = owned || bxp >= price;
-        Color normalCol;
-        Color labelColor;
-        Color statusColor;
-        string statusText;
-
-        // Only the price speaks to affordability. A whole grid tinted Warning at zero
-        // tokens read as a wall of errors, so unowned cards keep the neutral plate.
-        if (owned)
+        card.RootImage.color = face.Plate switch
         {
-            float tint = equipped ? 0.22f : 0.14f;
-            float alpha = equipped ? 0.78f : 0.62f;
-            normalCol = Palette.Shade(Palette.Gold, tint, alpha);
-            labelColor = Palette.Primary;
-            statusColor = Palette.Gold;
-            statusText = equipped ? "EQUIPPED" : "OWNED";
-        }
-        else
-        {
-            normalCol = Palette.Alpha(Palette.BgInput, selected ? FillPlate : FillBand);
-            labelColor = Palette.Primary;
-            statusColor = canAfford ? Palette.Sale : Palette.Warning;
-            statusText = FormatPurchasePrice(price);
-        }
-
-        card.RootImage.color = normalCol;
-        card.BorderFrame.color = equipped || selected
+            PlayerMenuCardPlate.Equipped => Palette.Shade(Palette.Gold, 0.22f, 0.78f),
+            PlayerMenuCardPlate.Owned    => Palette.Shade(Palette.Gold, 0.14f, 0.62f),
+            _                            => Palette.Alpha(Palette.BgInput, face.Selected ? FillPlate : FillBand),
+        };
+        card.BorderFrame.color = face.BrightBorder
             ? Palette.Gold
             : Palette.Alpha(Palette.Accent, FillMuted);
 
-        bool hasIcon = iconTex != null;
-        card.Icon.texture = iconTex;
+        bool showPicture = face.Picture == PlayerMenuCardPicture.Picture;
+        card.Icon.texture = showPicture ? picture : null;
         card.Icon.color = Color.white;
-        card.Icon.gameObject.SetActive(hasIcon);
+        card.Icon.gameObject.SetActive(showPicture);
         card.NoIcon.text = "NO ICON";
-        card.NoIcon.gameObject.SetActive(!hasIcon);
+        card.NoIcon.gameObject.SetActive(face.Picture == PlayerMenuCardPicture.NoIconLabel);
 
-        card.Name.text = label;
-        card.Name.color = labelColor;
-        card.Status.text = statusText;
-        card.Status.color = statusColor;
+        card.Name.text = face.Name;
+        card.Name.color = Palette.Primary;
+        card.Status.text = face.Status;
+        card.Status.color = face.StatusTone switch
+        {
+            PlayerMenuCardTone.Gold => Palette.Gold,
+            PlayerMenuCardTone.Sale => Palette.Sale,
+            _                       => Palette.Warning,
+        };
 
-        string capturedId = cosmeticId;
-        string capturedLabel = label;
-        string capturedType = typeLabel;
         Button button = card.RootButton;
         button.interactable = true;
         button.onClick.RemoveAllListeners();
-        button.onClick.AddListener(() =>
-        {
-            SelectCosmeticForInspection(capturedId, capturedLabel, capturedType);
+        button.onClick.AddListener(onClick);
 
-            MenuAudio.PlayClick();
-            showPlayerLevel();
-        });
-
-        // Hover caption: the full name and one status line.
-        string tooltipStatus = owned ? statusText : "COST " + statusText;
-        RectTransform anchor = card.Rect;
+        // No hover tooltip: the card shows its own label and status, and a click opens the InspectorPanel.
         PlayerMenuHoverRelay relay = card.Root.GetComponent<PlayerMenuHoverRelay>();
-        if (relay == null) relay = card.Root.AddComponent<PlayerMenuHoverRelay>();
-        relay.Enter = () => ShowTooltip(anchor, capturedLabel, tooltipStatus);
-        relay.Exit = HideTooltip;
+        if (relay != null)
+        {
+            relay.Enter = null;
+            relay.Exit = null;
+        }
 
         return card;
     }
@@ -448,7 +472,7 @@ public partial class PurchaseMenu
         }
     }
 
-    // - Ownable row (suits, emotes) -
+    // - Ownable row (emotes) -
     // Name on the left, status badge on the right, plate tint by owned state:
     //   owned    - gold tinted, partial alpha
     //   for-sale - the neutral input plate whether or not it is affordable;

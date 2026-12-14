@@ -50,8 +50,10 @@ namespace Y4NGZUpgrades.Gui
 
         internal static void Shutdown()
         {
+            PlayerMenuPrewarm.Cancel();
             // Before anything else: a claim held at quit must not outlive the plugin.
             Y4NGZUpgrades.UITheme.OptionalStationHudHold.Shutdown();
+            Y4NGZUpgrades.UITheme.OptionalPlayerMenuSizing.Instance.Reset();
             PlayerMenuHint.Shutdown();
             Y4NGZUpgrades.Patches.ExtraSlotManager.UnbindHotbarActions(Keybinds);
 
@@ -69,8 +71,7 @@ namespace Y4NGZUpgrades.Gui
                 Y4NGZUpgrades.Patches.ExtraSlotManager.BindHotbarActions(Keybinds);
             }
 
-            // Warm the authored menu sound set well before the first P press so
-            // the opening click is never the fallback clip.
+            // Load the menu sound set well before the first P press so the first sounds are ready.
             MenuAudio.Preload();
 
             PlayerMenuHint.Initialize(host);
@@ -129,7 +130,7 @@ namespace Y4NGZUpgrades.Gui
                 "Sound Volume",
                 1f,
                 new ConfigDescription(
-                    "Volume multiplier for player-menu clicks, section changes, purchases, and exit sounds.",
+                    "Volume multiplier for every player-menu sound and the tokens-granted sound.",
                     new AcceptableValueRange<float>(0f, 1f)));
             MenuScale = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope,
@@ -137,30 +138,32 @@ namespace Y4NGZUpgrades.Gui
                 "Menu Scale",
                 1f,
                 new ConfigDescription(
-                    "Size multiplier for the EMPLOYEE FILE menu, limited to the available screen area.",
+                    "Size multiplier on top of the Player Menu Size (Normal or Large), limited to the available screen area.",
                     new AcceptableValueRange<float>(0.75f, 1.5f)));
 
             ReduceMenuMotion = Y4NGZConfigFiles.BindMigrated(
                 ConfigScope, "Appearance", "Reduce Motion", false,
-                new ConfigDescription("Show menu state changes immediately without purchase highlights or menu fades."));
+                new ConfigDescription("Keep menu movement still and replace tier unlock travel with a brief crossfade; skip purchase highlights."));
 
             // Lives in [LGU] with the imported rows; a value still under its earlier [Player Menu]
-            // key carries over. The one-time migration below moves a profile still holding the
-            // old ClassTrees default to SeparateCatalog before anything reads it.
+            // key carries over before the one-time class-integrated default migration.
             LguUpgradeLayout = Y4NGZConfigFiles.BindMigrated(
                 Y4NGZConfigFiles.Lgu.MovedFrom(ConfigScope),
                 "Appearance", "LGU Upgrade Layout", LguCatalogLayout.DefaultLayout,
                 new ConfigDescription(
-                    "How the player menu lays out imported Late Game Upgrades rows. Perks always sit "
-                    + "in their class trees, where each tier opens once you hold enough ranks in that "
-                    + "class. Default: SeparateCatalog, the imported rows on one UPGRADES page, never "
-                    + "locked behind class ranks or requirements. ClassTrees puts the imported rows in "
-                    + "the class trees with the perks, where each follows its Skill Tree settings like "
-                    + "any perk. Takes effect on restart. When LGU Upgrade Mode is LguOnly and Late "
-                    + "Game Upgrades is installed, every upgrade on sale is an imported row, so they "
-                    + "always use the UPGRADES page and the PERKS page is hidden, regardless of this "
-                    + "setting. In a lobby the host's choice applies to everyone."));
-            Y4NGZConfigFiles.MigrateLguLayoutDefault(LguUpgradeLayout);
+                    "SeparateCatalog keeps native class trees and a separate UPGRADES page. "
+                    + "ClassTrees (default) adds imported upgrades to the class trees. SingleTree offers a fixed "
+                    + "combined roster on one PERKS page, with four tiers, fixed requirements and prices; "
+                    + "per-upgrade Tree, Requires and price keys do not apply there. Standalone players "
+                    + "may select SingleTree too. Enabled switches and providers still control availability. "
+                    + "LguOnly forces UPGRADES for ClassTrees and SeparateCatalog; SingleTree keeps its "
+                    + "offered LGU rows on PERKS. Changes apply immediately. In a lobby the host's layout and tree rules apply."));
+            Y4NGZConfigFiles.MigrateLguClassTreesDefault(LguUpgradeLayout);
+            LguUpgradeLayout.SettingChanged += (_, _) =>
+            {
+                if (global::Y4NGZUpgrades.Plugin.Instance != null)
+                    Y4NGZUpgradeCatalog.RegisterDefaults();
+            };
 
             if (SuitPrice.Value == 50)
                 SuitPrice.Value = 5;
@@ -176,14 +179,12 @@ namespace Y4NGZUpgrades.Gui
                 return;
             }
 
+            long started = PlayerMenuTiming.Start();
             try
             {
                 MenuAudio.Preload();
-                // Theme first: Refresh raises UiTheme.ThemeChanged, and an open menu answers that by
-                // destroying its root and building it again, so refreshing after initMenu would build
-                // the whole root twice on every open. With no root yet the menu ignores it.
-                UiTheme.Refresh();
-                PurchaseMenu.initMenu();
+                if (PurchaseMenu.TryOpen(out bool prewarmed, out double attachMilliseconds))
+                    PlayerMenuTiming.FirstOpen(started, prewarmed, attachMilliseconds);
             }
             catch (Exception e)
             {

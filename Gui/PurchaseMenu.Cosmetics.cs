@@ -257,7 +257,11 @@ public partial class PurchaseMenu
             var app = metarig.GetComponent(_mcCosmeticApplicationType);
             if (app == null) return;
 
-            HideAndDestroySpawnedCosmetics(app, player.transform);
+            // Pass requiredAncestor: null because ModelReplacementAPI's MoreCompanyCosmeticManager
+            // unparents spawned cosmetics onto the scene root (transform.parent = null).
+            HideAndDestroySpawnedCosmetics(app, null);
+            _mcClearCosmeticsMethod?.Invoke(app, null);
+            ClearMrapiPlayerCosmeticCache(player);
         }
         catch { }
     }
@@ -454,7 +458,7 @@ public partial class PurchaseMenu
         if (price != quotedPrice) { MenuAudio.PlayDeny(); showPlayerLevel(); return; }
         if (!TryDeductCurrency(price)) { MenuAudio.PlayDeny(); return; }
 
-        MenuAudio.PlayPurchaseRandom();
+        MenuAudio.PlayPurchase();
         data.cosmetics.Add(cosmeticId);
         PlayerLevelStore.Save();
         showPlayerLevel();

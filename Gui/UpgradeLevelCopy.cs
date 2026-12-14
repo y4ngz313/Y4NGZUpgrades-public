@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 
@@ -125,9 +126,9 @@ internal static class UpgradeLevelCopy
     internal static string CleanEffectText(string text)
     {
         string cleaned = StripRichText(text);
-        cleaned = Regex.Replace(cleaned, @"^\s*[-:]\s*", "");
+        cleaned = Regex.Replace(cleaned, @"^\s*(?::\s*|-\s+)", "");
         cleaned = RemoveLeadingPrice(cleaned);
-        cleaned = Regex.Replace(cleaned, @"^\s*[-:]\s*", "");
+        cleaned = Regex.Replace(cleaned, @"^\s*(?::\s*|-\s+)", "");
         cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
         return cleaned.Trim(' ', '.', ';');
     }
@@ -177,6 +178,55 @@ internal static class UpgradeLevelCopy
     internal static string Summarize(string text)
     {
         return EnsurePeriod(CleanEffectText(text));
+    }
+
+    internal sealed class CopyVariant
+    {
+        internal readonly string Summary;
+        internal readonly string[] TierEffects;
+
+        internal CopyVariant(string summary, params string[] tierEffects)
+        {
+            Summary = summary ?? "";
+            TierEffects = tierEffects ?? Array.Empty<string>();
+        }
+    }
+
+    /// <summary>
+    /// Capability-aware copy override for the three native rows whose wording tracks optional
+    /// plugins. Returns null when the catalog row's authored description is already exact.
+    /// </summary>
+    internal static CopyVariant ResolveVariant(
+        string upgradeId,
+        bool shipSystems,
+        bool facilityObjectives,
+        bool lethalCctv)
+    {
+        if (string.IsNullOrEmpty(upgradeId))
+            return null;
+
+        switch (upgradeId.ToLowerInvariant())
+        {
+            case "turret_hacker":
+                return new CopyVariant(
+                    FieldMechanicCopy.SelectSummary(shipSystems),
+                    FieldMechanicCopy.SelectLevels(shipSystems));
+            case "sixth_sense":
+                return facilityObjectives
+                    ? null
+                    : new CopyVariant(
+                        "Outlines exits, hazards, items and enemies through walls.",
+                        "Exits 15m; hazards 5m",
+                        "Items 10m",
+                        "Enemies 15m");
+            case "field_operations":
+                return lethalCctv
+                    ? new CopyVariant(
+                        "Equips a tablet with a map, readouts, trap controls and security tools.")
+                    : null;
+            default:
+                return null;
+        }
     }
 
     private static bool IsDuplicateUpgradeTitle(string line, string upgradeName)

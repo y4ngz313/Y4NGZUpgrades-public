@@ -30,11 +30,11 @@ internal static class PlayerMenuBinder
     /// <summary>
     /// Instantiates <c>PlayerMenuShell</c> at the scene root as <c>Y4NGZMenu</c> with the menu's canvas trio
     /// (overlay canvas at sort order 200, 1920x1080 ScaleWithScreenSize scaler, raycaster). Call only after
-    /// <see cref="PlayerMenuBundle.TryEnsureLoaded"/> succeeded.
+    /// the bundle's load steps succeeded. The staging parent is inactive until the shell is bound.
     /// </summary>
-    internal static ShellView InstantiateShell()
+    internal static ShellView InstantiateShell(Transform parent)
     {
-        GameObject instance = Object.Instantiate(RequirePrefab(PlayerMenuPaths.Shell.Address));
+        GameObject instance = Object.Instantiate(RequirePrefab(PlayerMenuPaths.Shell.Address), parent, false);
         instance.name = ShellName;
         Canvas canvas = instance.AddComponent<Canvas>();
         canvas.renderMode = RenderMode.ScreenSpaceOverlay;
@@ -43,7 +43,7 @@ internal static class PlayerMenuBinder
         CanvasScaler scaler = instance.AddComponent<CanvasScaler>();
         scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
         scaler.referenceResolution = new Vector2(1920, 1080);
-        scaler.matchWidthOrHeight = 0.5f;
+        scaler.matchWidthOrHeight = 1f;
         scaler.referencePixelsPerUnit = 100f;
         scaler.dynamicPixelsPerUnit = 100f;
         instance.AddComponent<GraphicRaycaster>();
@@ -143,7 +143,7 @@ internal static class PlayerMenuBinder
         GameObject prefab = PlayerMenuBundle.Prefab(address);
         if (prefab == null)
             throw new InvalidOperationException(
-                $"[PlayerMenu] Prefab '{address}' is not loaded; PlayerMenuBundle.TryEnsureLoaded must succeed first.");
+                $"[PlayerMenu] Prefab '{address}' is not loaded; the bundle load steps must succeed first.");
         return prefab;
     }
 

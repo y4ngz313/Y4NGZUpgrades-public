@@ -103,6 +103,7 @@ internal sealed class CosmeticStateSnapshot
 internal class PlayerLevelData
 {
     public List<string> suits     = new();
+    public string equippedSuitName = string.Empty;
     public List<string> cosmetics = new();
     // This entitlement migration runs once per resolved save identity. It is deliberately
     // separate from the cosmetic list: a later external MoreCompany selection is equipment

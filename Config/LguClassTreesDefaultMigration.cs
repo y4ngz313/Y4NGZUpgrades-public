@@ -2,21 +2,12 @@ using Y4NGZUpgrades.Gui;
 
 namespace Y4NGZUpgrades.Config
 {
-    /// <summary>
-    /// One-time move of <c>[LGU] Appearance - LGU Upgrade Layout</c> from its old ClassTrees
-    /// default to SeparateCatalog (#493). The key is persisted, so a new code default reaches no
-    /// existing profile on its own. ClassTrees is the only default the key ever shipped with, and
-    /// a stored ClassTrees cannot be told apart from an untouched default, so an unstamped profile
-    /// holding it takes the new default once. Every unstamped profile is stamped by that pass,
-    /// whatever it held, so a player who picks ClassTrees afterwards keeps it.
-    ///
-    /// Unity-free and free of BepInEx types so the deterministic checks exercise the decision
-    /// directly; <see cref="Y4NGZConfigFiles"/> owns the ConfigEntry, the save and the stamp.
-    /// </summary>
-    internal static class LguLayoutDefaultMigration
+    /// <summary>One-time class-integrated layout default. Every profile stamps after saving,
+    /// including custom layouts, so subsequent player choices persist.</summary>
+    internal static class LguClassTreesDefaultMigration
     {
-        /// <summary>The default every release before #493 bound.</summary>
-        internal const LguUpgradeLayout OldDefault = LguUpgradeLayout.ClassTrees;
+        /// <summary>The persisted layout moved by this migration.</summary>
+        internal const LguUpgradeLayout OldDefault = LguUpgradeLayout.SeparateCatalog;
 
         /// <summary>One profile's result of the pass.</summary>
         internal readonly struct Outcome

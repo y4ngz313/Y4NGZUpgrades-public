@@ -28,6 +28,7 @@ namespace Y4NGZUpgrades.Config
         internal ConfigEntry<bool> PurchasesCostTokens;
         internal ConfigEntry<bool> DebugLogging;
         internal ConfigEntry<LguUpgradeMode> LguMode;
+        internal ConfigEntry<LguCatalogPreset> LguCatalogPreset;
         internal ConfigEntry<bool> IntegrateLgu;
         internal ConfigEntry<int> LguPerkUnlockEveryNRanks;
         internal ConfigEntry<string>[] RankNames;
@@ -38,7 +39,8 @@ namespace Y4NGZUpgrades.Config
         internal ConfigEntry<int> TokensRanks20To30;
         internal ConfigEntry<float> PerkStatusOffsetX;
         internal ConfigEntry<float> PerkStatusOffsetY;
-        internal ConfigEntry<bool> ShowOrbitNameTags;
+        internal ConfigEntry<PlayerNameTagMode> PlayerNameTags;
+        internal HostXpSetting<float> BaseSprintStaminaMultiplier;
 
         internal HostXpSetting<bool> ScrapPickupEnabled;
         internal HostXpSetting<float> ScrapPickupXpPerValue;
@@ -117,8 +119,8 @@ namespace Y4NGZUpgrades.Config
                 + "Pockets (the native side is Tool Belt) and Locksmith (Field Mechanic unlocks doors). "
                 + "LguPreferred: every imported upgrade; Tool Belt keeps only its unique portion, "
                 + "Expanded Hotbar, and every other native perk stays full, so Field Mechanic and "
-                + "Locksmith both unlock doors. LguOnly: imported upgrades only, always in the flat UPGRADES catalog "
-                + "whatever LGU Upgrade Layout says; the native PERKS menu entry is hidden and "
+                + "Locksmith both unlock doors. LguOnly: imported upgrades only, in the flat UPGRADES catalog "
+                + "with PERKS hidden for ClassTrees and SeparateCatalog, or on PERKS for SingleTree; "
                 + "every native perk is switched off. Walkie GPS is hidden in the first two modes "
                 + "while Supervisor is enabled. Without Late Game Upgrades every mode offers every "
                 + "native perk. Levels you own in a hidden row stay in your save and return when you "
@@ -158,9 +160,31 @@ namespace Y4NGZUpgrades.Config
             PerkStatusOffsetY = Y4NGZConfigFiles.BindMigrated(
                 progression, "HUD", "Perk Status Offset Y", 0f,
                 Range("Temporary; removed when the sprite placement is fixed (S7b-2). Moves the Lone Wolf and Buddy System status icons vertically (up is positive), in pixels at 1080p. Local setting only.", -400f, 400f));
-            ShowOrbitNameTags = Y4NGZConfigFiles.BindMigrated(
-                progression, "HUD", "Show Orbit Name Tags", true,
-                "Show a name tag with each crewmate's rank above their head while the ship is in orbit. When off, the game's own name tag shows instead. Local setting only.");
+            PlayerNameTags = Y4NGZConfigFiles.BindMigrated(
+                progression, "HUD", "Player Name Tags", PlayerNameTagRules.Default,
+                "How crewmate name tags appear. OrbitRankAndHover shows each crewmate's name and rank above their head while the ship is in orbit and the vanilla look-at name tag on moons; VanillaHoverOnly shows only the vanilla look-at name tag; Off hides all player name tags everywhere. Local setting only.");
+            Y4NGZConfigFiles.MigrateLegacyOrbitNameTags(PlayerNameTags);
+
+            BaseSprintStaminaMultiplier = BindXp(
+                progression,
+                string.Empty,
+                "Base Sprint Stamina Multiplier",
+                BaseSprintStaminaRules.DefaultMultiplier,
+                "Multiplier applied to the player's base 11 s sprint stamina duration before additive upgrades such as Bigger Lungs.",
+                BaseSprintStaminaRules.MinMultiplier,
+                BaseSprintStaminaRules.MaxMultiplier);
+
+            LguCatalogPreset = Y4NGZConfigFiles.BindMigrated(
+                progression,
+                string.Empty,
+                LguCatalogPresetRules.ConfigKey,
+                LguCatalogPresetRules.Default,
+                "Which Late Game Upgrades personal rows appear in the Player Menu. Curated offers 14 high-impact, non-overlapping personal upgrades across the four classes; Full offers every non-overlapping personal upgrade from Late Game Upgrades. Levels you own in hidden rows stay in your save without refund and return when switched to Full. Local setting only.");
+            LguCatalogPreset.SettingChanged += (_, _) =>
+            {
+                if (Plugin.Instance != null)
+                    Y4NGZUpgradeCatalog.RegisterDefaults();
+            };
 
             ScrapPickupEnabled = BindEnabled(xpSources, "Scrap Discovery", "Scrap discovery XP");
             ScrapPickupXpPerValue = BindXp(
@@ -551,7 +575,17 @@ namespace Y4NGZUpgrades.Config
             return setting;
         }
 
-        private void OnOwnXpValueChanged(object sender, EventArgs e) => HostXp.OwnValueChanged();
+        private void OnOwnXpValueChanged(object sender, EventArgs e)
+        {
+            HostXp.OwnValueChanged();
+            if (Plugin.LguIntegrationActive
+                && LguUpgradeBridge.IsInstalled
+                && sender is ConfigEntryBase changed
+                && string.Equals(changed.Definition.Key, "Base Sprint Stamina Multiplier", StringComparison.Ordinal))
+            {
+                Y4NGZUpgradeCatalog.RegisterDefaults();
+            }
+        }
 
         private static ConfigDescription Range(string description, int min, int max)
         {

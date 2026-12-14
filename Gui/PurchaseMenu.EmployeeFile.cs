@@ -3,19 +3,41 @@ using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
+using Y4NGZUpgrades.UITheme;
 using Y4NGZUpgrades.Upgrades;
+using Object = UnityEngine.Object;
 
 namespace Y4NGZUpgrades.Gui;
 
-// #1614: the Employee File hub bound onto the authored player menu prefabs. The centre is the
-// EmployeeFile prefab (record sections and stat rows are clones of its RecordSection_ and
-// PerformanceRow_ templates); the side panel is the InspectorPanel's EmployeeFileScroll
-// (COLLECTION and AMMUNITION). Static colours come from PlayerMenuTint; only colours that
-// depend on state are written here.
+// #1614 / #2226: the Employee File hub bound onto the authored player menu prefabs. A dedicated
+// QUOTA & REWARDS card sits pinned above PERFORMANCE RECORD (record sections and stat rows are
+// clones of EmployeeFile's RecordSection_ and PerformanceRow_ templates); the side panel is the
+// InspectorPanel's EmployeeFileScroll (COLLECTION and AMMUNITION). Static colours come from
+// PlayerMenuTint; only colours that depend on state are written here.
 public partial class PurchaseMenu
 {
+    private sealed class QuotaCardView
+    {
+        internal RectTransform Root;
+        internal Image Plate;
+        internal Image BorderFrame;
+        internal Image Underline;
+        internal TextMeshProUGUI Title;
+        internal Image DaysPlate;
+        internal Image DaysBorder;
+        internal TextMeshProUGUI DaysLabel;
+        internal TextMeshProUGUI QuotaCaption;
+        internal TextMeshProUGUI ProgressValue;
+        internal Image ProgBg;
+        internal Image ProgFill;
+        internal PerformanceRowView UnlockRow;
+        internal PerformanceRowView GrantRow;
+    }
+
     // Template clones, kept in place across rebuilds. Plain C# objects, so MenuController's close
     // sweep leaves them alone: ReleaseViews drops them through ReleaseEmployeeFileViews.
+    private static QuotaCardView _quotaCardView;
+    private static EmployeeFileView _quotaCardOwner;
     private static TemplateList<RecordSectionView> _recordSectionList;
     private static TemplateList<PerformanceRowView> _performanceRowList;
     private static TemplateList<CollectionRowView> _collectionRowList;
@@ -34,6 +56,8 @@ public partial class PurchaseMenu
 
     private static void ReleaseEmployeeFileViews()
     {
+        _quotaCardView = null;
+        _quotaCardOwner = null;
         _recordSectionList = null;
         _performanceRowList = null;
         _collectionRowList = null;
@@ -41,19 +65,290 @@ public partial class PurchaseMenu
     }
 
     // - Employee File hub -
-    public static void showEmployeeFile()
+    public static void showEmployeeFile() => ShowEmployeeFile(capture: true);
+
+    private static void ShowEmployeeFile(bool capture)
     {
-        _cosmeticState = CosmeticStateService.Capture();
+        using var timing = PlayerMenuTiming.Step("employee content, icons and preview");
+        if (capture) _cosmeticState = CosmeticStateService.Capture(importInitial: MenuController.IsOpen);
         currentSelection = null;
         location = nameof(showEmployeeFile);
         _activeView = () => showEmployeeFile();
         ShowView(_employeeFileView);
-        SetFooterHint(HintDefault, _employeeFileUi?.PerformanceScroll);
         RefreshCurrencyDisplay();
         ClearFocusTargets();
+        RenderEmployeeQuotaCard();
         RenderEmployeePerformanceRecord();
         RenderEmployeeFileInspector();
         CommitFocusTargets();
+        SetFooterPage(PlayerMenuFooterPage.EmployeeFile, _employeeFileUi?.PerformanceScroll);
+    }
+
+    private static void RenderEmployeeQuotaCard()
+    {
+        EmployeeFileView view = _employeeFileUi;
+        if (view == null)
+            return;
+
+        EnsureRecordTemplateLists(view);
+        QuotaCardView cardView = EnsureQuotaCardView(view);
+        TimeOfDay day = TimeOfDay.Instance;
+        bool hasTimeOfDay = day != null;
+        bool hasSnapshot = QuotaStatusBridge.TryRead(out QuotaBlockFacts facts);
+        EmployeeFileQuotaCard card = EmployeeFileQuotaRows.BuildCard(
+            hasSnapshot,
+            in facts,
+            hasTimeOfDay,
+            hasTimeOfDay ? day.quotaFulfilled : 0,
+            hasTimeOfDay ? day.profitQuota : 0,
+            hasTimeOfDay ? day.daysUntilDeadline : 0,
+            hasTimeOfDay && day.timeUntilDeadline <= 0f);
+
+        cardView.Plate.color = Palette.BgHeader;
+        cardView.BorderFrame.color = Palette.BorderHot;
+        cardView.Underline.color = Palette.BorderHot;
+        cardView.Title.text = card.Title;
+        cardView.Title.color = Palette.RowButtonText;
+
+        cardView.DaysPlate.color = Palette.Alpha(Palette.BgInput, FillBand);
+        cardView.DaysBorder.color = card.DaysUrgent ? Palette.Warning : Palette.BorderHot;
+        cardView.DaysLabel.text = card.DaysLeftBadge;
+        cardView.DaysLabel.color = card.DaysUrgent ? Palette.Warning : Palette.Gold;
+
+        cardView.QuotaCaption.text = card.QuotaCaption;
+        cardView.QuotaCaption.color = Palette.Alpha(Palette.Body, 1f);
+        cardView.ProgressValue.text = card.ProgressText;
+        cardView.ProgressValue.color = card.QuotaMet ? Palette.Sale : Palette.Primary;
+
+        cardView.ProgBg.color = Palette.ScrollTrack;
+        cardView.ProgFill.color = card.QuotaMet ? Palette.Sale : Palette.Accent;
+        cardView.ProgFill.fillAmount = card.ProgressFill;
+
+        cardView.UnlockRow.Root.SetActive(card.HasRewardRows);
+        cardView.GrantRow.Root.SetActive(card.HasRewardRows);
+        if (card.HasRewardRows)
+        {
+            BindPerformanceRowContent(cardView.UnlockRow, card.UnlockRow, 0);
+            BindPerformanceRowContent(cardView.GrantRow, card.GrantRow, 1);
+        }
+
+        MarkHudSurfaceDirty();
+    }
+
+    private static QuotaCardView EnsureQuotaCardView(EmployeeFileView view)
+    {
+        if (_quotaCardView != null && ReferenceEquals(_quotaCardOwner, view) && _quotaCardView.Root != null)
+            return _quotaCardView;
+
+        // Naming follows PlayerMenuParts / HairlinePlayerMenuLook / VisorPlayerMenuLook conventions:
+        // *StatusBand -> Fill plate, BorderFrame / RoundedBorder -> StockBorder, Underline -> Rule,
+        // ProgBg -> Track, ProgFill -> Meter, PerformanceTitle -> Header/Title, CollectionTotal -> Value.
+        var bandGo = new GameObject("QuotaStatusBand", typeof(RectTransform), typeof(Image), typeof(VerticalLayoutGroup));
+        RectTransform bandRt = bandGo.GetComponent<RectTransform>();
+        bandRt.SetParent(view.Rect, false);
+        bandRt.SetSiblingIndex(0);
+
+        Image plate = bandGo.GetComponent<Image>();
+        plate.color = Palette.BgHeader;
+        plate.raycastTarget = false;
+
+        VerticalLayoutGroup layout = bandGo.GetComponent<VerticalLayoutGroup>();
+        layout.padding = new RectOffset(14, 14, 10, 12);
+        layout.spacing = 8f;
+        layout.childAlignment = TextAnchor.UpperLeft;
+        layout.childControlWidth = true;
+        layout.childControlHeight = true;
+        layout.childForceExpandWidth = true;
+        layout.childForceExpandHeight = false;
+
+        Image borderFrame = CreateOverlayImage("BorderFrame", bandRt, view.BorderFrame);
+        borderFrame.color = Palette.BorderHot;
+
+        var underlineGo = new GameObject("Underline", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+        RectTransform underlineRt = underlineGo.GetComponent<RectTransform>();
+        underlineRt.SetParent(bandRt, false);
+        underlineRt.anchorMin = new Vector2(0f, 0f);
+        underlineRt.anchorMax = new Vector2(1f, 0f);
+        underlineRt.pivot = new Vector2(0.5f, 0f);
+        underlineRt.offsetMin = Vector2.zero;
+        underlineRt.offsetMax = new Vector2(0f, 1f);
+        underlineGo.GetComponent<LayoutElement>().ignoreLayout = true;
+        Image underline = underlineGo.GetComponent<Image>();
+        underline.color = Palette.BorderHot;
+        underline.raycastTarget = false;
+
+        // Top row: QUOTA & REWARDS header + DAYS LEFT badge.
+        RectTransform headerRow = CreateLayoutRow("HeaderRow", bandRt, 28f);
+        TextMeshProUGUI title = CreateQuotaText("PerformanceTitle", headerRow, view.PerformanceTitle,
+            view.PerformanceTitle.fontSize, FontStyles.Bold, TextAlignmentOptions.MidlineLeft);
+        RectTransform titleRt = title.rectTransform;
+        titleRt.anchorMin = Vector2.zero;
+        titleRt.anchorMax = Vector2.one;
+        titleRt.offsetMin = Vector2.zero;
+        titleRt.offsetMax = new Vector2(-194f, 0f);
+
+        var daysGo = new GameObject("DaysStatusBand", typeof(RectTransform), typeof(Image));
+        RectTransform daysRt = daysGo.GetComponent<RectTransform>();
+        daysRt.SetParent(headerRow, false);
+        daysRt.anchorMin = new Vector2(1f, 0.5f);
+        daysRt.anchorMax = new Vector2(1f, 0.5f);
+        daysRt.pivot = new Vector2(1f, 0.5f);
+        daysRt.anchoredPosition = Vector2.zero;
+        daysRt.sizeDelta = new Vector2(186f, 26f);
+        Image daysPlate = daysGo.GetComponent<Image>();
+        daysPlate.color = Palette.Alpha(Palette.BgInput, FillBand);
+        daysPlate.raycastTarget = false;
+
+        Image roundedSource = _inspector != null ? _inspector.PurchaseBtnRoundedBorder : view.BorderFrame;
+        Image daysBorder = CreateOverlayImage("RoundedBorder", daysRt, roundedSource, ignoreLayout: false);
+        TextMeshProUGUI daysLabel = CreateQuotaText("CollectionTotal", daysRt, view.PerformanceTitle,
+            18f, FontStyles.Bold, TextAlignmentOptions.Center, plainText: true);
+        RectTransform daysLabelRt = daysLabel.rectTransform;
+        daysLabelRt.anchorMin = Vector2.zero;
+        daysLabelRt.anchorMax = Vector2.one;
+        daysLabelRt.offsetMin = new Vector2(8f, 0f);
+        daysLabelRt.offsetMax = new Vector2(-8f, 0f);
+
+        // Progress caption + $Fulfilled / $Quota row.
+        RectTransform progressRow = CreateLayoutRow("QuotaProgressRow", bandRt, 26f);
+        TextMeshProUGUI caption = CreateQuotaText("Label", progressRow, view.PerformanceTitle,
+            19f, FontStyles.Normal, TextAlignmentOptions.MidlineLeft, plainText: true);
+        RectTransform captionRt = caption.rectTransform;
+        captionRt.anchorMin = new Vector2(0f, 0f);
+        captionRt.anchorMax = new Vector2(0.58f, 1f);
+        captionRt.offsetMin = Vector2.zero;
+        captionRt.offsetMax = new Vector2(-8f, 0f);
+
+        TextMeshProUGUI progressValue = CreateQuotaText("CollectionTotal", progressRow, view.PerformanceTitle,
+            22f, FontStyles.Bold, TextAlignmentOptions.MidlineRight, plainText: true);
+        RectTransform valueRt = progressValue.rectTransform;
+        valueRt.anchorMin = new Vector2(0.58f, 0f);
+        valueRt.anchorMax = new Vector2(1f, 1f);
+        valueRt.offsetMin = new Vector2(8f, 0f);
+        valueRt.offsetMax = Vector2.zero;
+
+        // Visual quota fill bar (ProgBg / ProgFill match Shell's RankCell meter hierarchy).
+        Sprite solidSprite = _shell != null && _shell.ProgFill != null ? _shell.ProgFill.sprite : null;
+        var progBgGo = new GameObject("ProgBg", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+        RectTransform progBgRt = progBgGo.GetComponent<RectTransform>();
+        progBgRt.SetParent(bandRt, false);
+        LayoutElement progLe = progBgGo.GetComponent<LayoutElement>();
+        progLe.minHeight = 10f;
+        progLe.preferredHeight = 10f;
+        Image progBg = progBgGo.GetComponent<Image>();
+        progBg.sprite = solidSprite;
+        progBg.color = Palette.ScrollTrack;
+        progBg.raycastTarget = false;
+
+        var progFillGo = new GameObject("ProgFill", typeof(RectTransform), typeof(Image));
+        RectTransform progFillRt = progFillGo.GetComponent<RectTransform>();
+        progFillRt.SetParent(progBgRt, false);
+        Stretch(progFillRt);
+        Image progFill = progFillGo.GetComponent<Image>();
+        progFill.sprite = solidSprite;
+        progFill.type = Image.Type.Filled;
+        progFill.fillMethod = Image.FillMethod.Horizontal;
+        progFill.fillOrigin = (int)Image.OriginHorizontal.Left;
+        progFill.fillAmount = 0f;
+        progFill.color = Palette.Accent;
+        progFill.raycastTarget = false;
+
+        // Optional MonitorTakeover reward rows cloned from EmployeeFile's authored PerformanceRow_ template.
+        PerformanceRowView unlockRow = CloneQuotaRewardRow(view.PerformanceRowTemplate, bandRt, "PerformanceRow_quota_unlock");
+        PerformanceRowView grantRow = CloneQuotaRewardRow(view.PerformanceRowTemplate, bandRt, "PerformanceRow_quota_grant");
+
+        PlayerMenuBinder.ApplyRuntimeFont(bandGo);
+
+        _quotaCardOwner = view;
+        _quotaCardView = new QuotaCardView
+        {
+            Root = bandRt,
+            Plate = plate,
+            BorderFrame = borderFrame,
+            Underline = underline,
+            Title = title,
+            DaysPlate = daysPlate,
+            DaysBorder = daysBorder,
+            DaysLabel = daysLabel,
+            QuotaCaption = caption,
+            ProgressValue = progressValue,
+            ProgBg = progBg,
+            ProgFill = progFill,
+            UnlockRow = unlockRow,
+            GrantRow = grantRow
+        };
+        return _quotaCardView;
+    }
+
+    private static RectTransform CreateLayoutRow(string name, Transform parent, float height)
+    {
+        var go = new GameObject(name, typeof(RectTransform), typeof(LayoutElement));
+        RectTransform rt = go.GetComponent<RectTransform>();
+        rt.SetParent(parent, false);
+        LayoutElement le = go.GetComponent<LayoutElement>();
+        le.minHeight = height;
+        le.preferredHeight = height;
+        return rt;
+    }
+
+    private static Image CreateOverlayImage(string name, Transform parent, Image template, bool ignoreLayout = true)
+    {
+        var go = ignoreLayout
+            ? new GameObject(name, typeof(RectTransform), typeof(Image), typeof(LayoutElement))
+            : new GameObject(name, typeof(RectTransform), typeof(Image));
+        RectTransform rt = go.GetComponent<RectTransform>();
+        rt.SetParent(parent, false);
+        Stretch(rt);
+        if (ignoreLayout)
+            go.GetComponent<LayoutElement>().ignoreLayout = true;
+        Image img = go.GetComponent<Image>();
+        if (template != null)
+        {
+            img.sprite = template.sprite;
+            img.type = template.type;
+            img.pixelsPerUnitMultiplier = template.pixelsPerUnitMultiplier;
+        }
+        img.raycastTarget = false;
+        return img;
+    }
+
+    private static TextMeshProUGUI CreateQuotaText(
+        string name,
+        Transform parent,
+        TextMeshProUGUI fontSource,
+        float fontSize,
+        FontStyles style,
+        TextAlignmentOptions alignment,
+        bool plainText = false)
+    {
+        var go = new GameObject(name, typeof(RectTransform), typeof(TextMeshProUGUI));
+        RectTransform rt = go.GetComponent<RectTransform>();
+        rt.SetParent(parent, false);
+        TextMeshProUGUI text = go.GetComponent<TextMeshProUGUI>();
+        if (fontSource != null)
+        {
+            text.font = fontSource.font;
+            text.fontSharedMaterial = fontSource.fontSharedMaterial;
+            text.characterSpacing = fontSource.characterSpacing;
+        }
+        text.fontSize = fontSize;
+        text.fontStyle = style;
+        text.alignment = alignment;
+        text.enableWordWrapping = false;
+        text.overflowMode = TextOverflowModes.Ellipsis;
+        text.richText = !plainText;
+        text.parseCtrlCharacters = !plainText;
+        text.raycastTarget = false;
+        return text;
+    }
+
+    private static PerformanceRowView CloneQuotaRewardRow(Transform template, Transform parent, string name)
+    {
+        GameObject clone = Object.Instantiate(template.gameObject, parent, false);
+        clone.name = name;
+        clone.SetActive(false);
+        PlayerMenuBinder.Prepare(clone, null);
+        return new PerformanceRowView(clone.transform);
     }
 
     private static void RenderEmployeePerformanceRecord()
@@ -115,10 +410,17 @@ public partial class PurchaseMenu
         }
 
         // The leaders and the section re-anchor need final rects. The root's layout group sizes the
-        // scroll strip; Viewport carries no layout controller, so the content's own group (which
-        // sizes the rows) needs its own pass.
+        // pinned quota card and the scroll strip; Viewport carries no layout controller, so the
+        // content's own group (which sizes the rows) needs its own pass.
         LayoutRebuilder.ForceRebuildLayoutImmediate(view.Rect);
         LayoutRebuilder.ForceRebuildLayoutImmediate(view.Content);
+        if (_quotaCardView != null)
+        {
+            if (_quotaCardView.UnlockRow.Root.activeSelf)
+                SizeRecordLeader(_quotaCardView.UnlockRow);
+            if (_quotaCardView.GrantRow.Root.activeSelf)
+                SizeRecordLeader(_quotaCardView.GrantRow);
+        }
         for (int i = 0; i < rows.Count; i++)
             SizeRecordLeader(rows[i]);
 
@@ -183,7 +485,7 @@ public partial class PurchaseMenu
         RegisterFocusTarget("record:" + title, rect, button, row, 0, scroller);
     }
 
-    private static void BindPerformanceRow(PerformanceRowView row, PerformanceStat stat, int index, ScrollRect scroller)
+    private static Color BindPerformanceRowContent(PerformanceRowView row, PerformanceStat stat, int index)
     {
         // Alternate rows carry a faint plate; the rest sit on the strip's own wash, and
         // the dotted leader carries the eye from name to value across either.
@@ -217,6 +519,12 @@ public partial class PurchaseMenu
         row.Value.text = stat.Value;
         // Sized once the layout has given the row its width (SizeRecordLeader).
         row.Leader.gameObject.SetActive(false);
+        return plate;
+    }
+
+    private static void BindPerformanceRow(PerformanceRowView row, PerformanceStat stat, int index, ScrollRect scroller)
+    {
+        Color plate = BindPerformanceRowContent(row, stat, index);
 
         // Readable, not actionable: no Button, so ENTER on a record row is a deny rather than a
         // silent nothing, and W/S still scrolls it into view. The row has no focus ring, so focus
@@ -327,12 +635,22 @@ public partial class PurchaseMenu
 
         // With nothing owned at all, one entry-less row binds as the dim NONE line so the
         // category never reads blank.
+        int inspectorRow = 10000;
         IReadOnlyList<CollectionRowView> rows =
             _collectionRowList.Show(hasCollection ? collectionRows.Count : 1, t => new CollectionRowView(t));
         for (int i = 0; i < rows.Count; i++)
         {
             _collectionRowList.Name(i, i.ToString());
-            BindEmployeeCollectionRow(rows[i], hasCollection ? collectionRows[i] : default);
+            CollectionRowView rowView = rows[i];
+            BindEmployeeCollectionRow(rowView, hasCollection ? collectionRows[i] : default);
+            if (hasCollection)
+            {
+                RegisterFocusTarget("inspector:collection:" + i, rowView.Rect, null, inspectorRow++, 0, listScroll, focused =>
+                {
+                    rowView.Label.color = focused ? Palette.Gold : Palette.Alpha(Palette.Body, 1f);
+                    MarkHudSurfaceDirty();
+                });
+            }
         }
 
         bool showAmmunition = ArmoryBridge.IsArmoryPresent && ammoFamilyIds.Length > 0;
@@ -351,16 +669,31 @@ public partial class PurchaseMenu
             for (int i = 0; i < ammoRows.Count; i++)
             {
                 _ammoSummaryRowList.Name(i, i.ToString());
+                AmmoSummaryRowView ammoView = ammoRows[i];
                 BindEmployeeAmmoRow(
-                    ammoRows[i],
+                    ammoView,
                     hasAmmo ? ArmoryBridge.GetAmmoFamilyLabel(ammoFamilyIds[_stockedAmmo[i].index]) : string.Empty,
                     hasAmmo ? _stockedAmmo[i].reserve : 0);
+                if (hasAmmo)
+                {
+                    RegisterFocusTarget("inspector:ammo:" + i, ammoView.Rect, null, inspectorRow++, 0, listScroll, focused =>
+                    {
+                        ammoView.Label.color = focused ? Palette.Gold : Palette.Alpha(Palette.Body, 1f);
+                        MarkHudSurfaceDirty();
+                    });
+                }
             }
         }
         else
         {
             _ammoSummaryRowList.Show(0, t => new AmmoSummaryRowView(t));
         }
+
+        LayoutRebuilder.ForceRebuildLayoutImmediate(listScroll.content);
+        float contentHeight = LayoutUtility.GetPreferredHeight(listScroll.content);
+        if (contentHeight <= 0f)
+            contentHeight = listScroll.content.rect.height;
+        FinalizeInspectorLayout(InspectorLayoutMode.EmployeeFile, contentHeight);
 
         // showEmployeeFile commits focus after this renderer, so the reset has
         // to yield to a pending focus restore rather than re-pin over it.

@@ -22,6 +22,11 @@ namespace Y4NGZUpgrades.Patches
             // Beats adds and removes a flat boost from an Update postfix - and has to be carried
             // rather than overwritten. See LguEffectComposition.ReconcileBase.
             internal float LastMovementSpeed;
+
+            internal PlayerControllerB Player;
+            internal bool SprintInitialized;
+            internal float ExternalSprintAdditive;
+            internal float LastSprintTime;
         }
 
         // Keyed by playerClientId (stable across respawns and lobby joins) rather than
@@ -71,6 +76,23 @@ namespace Y4NGZUpgrades.Patches
                 product *= multiplier;
 
             return product;
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
+        [HarmonyPrefix]
+        private static void PlayerLateUpdatePrefix(PlayerControllerB __instance)
+        {
+            if (!LocalPlayerCheck.IsLocal(__instance))
+                return;
+
+            AppliedBonuses bonuses = GetBonuses(__instance);
+            __instance.sprintTime = BaseSprintStaminaRules.ReconcileSprintTime(
+                ref bonuses.SprintInitialized,
+                ref bonuses.ExternalSprintAdditive,
+                ref bonuses.LastSprintTime,
+                __instance.sprintTime,
+                Plugin.EffectiveBaseSprintStaminaMultiplier,
+                reconcileExternalWrites: true);
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
@@ -138,6 +160,7 @@ namespace Y4NGZUpgrades.Patches
                 BonusesByPlayer[key] = bonuses;
             }
 
+            bonuses.Player = player;
             return bonuses;
         }
 
@@ -146,8 +169,40 @@ namespace Y4NGZUpgrades.Patches
         /// external speed multiplier belongs to a run that just ended. Drop both so a
         /// re-join starts from vanilla stats.
         /// </summary>
+        internal static void OnRunReset()
+        {
+            foreach (AppliedBonuses bonuses in BonusesByPlayer.Values)
+            {
+                if (bonuses.Player != null)
+                {
+                    BaseSprintStaminaRules.Reset(
+                        ref bonuses.SprintInitialized,
+                        ref bonuses.ExternalSprintAdditive,
+                        ref bonuses.LastSprintTime,
+                        ref bonuses.Player.sprintTime);
+                }
+                else
+                {
+                    BaseSprintStaminaRules.Reset(
+                        ref bonuses.SprintInitialized,
+                        ref bonuses.ExternalSprintAdditive,
+                        ref bonuses.LastSprintTime);
+                }
+            }
+        }
+
         internal static void OnDisconnected()
         {
+            foreach (AppliedBonuses bonuses in BonusesByPlayer.Values)
+            {
+                if (bonuses.Player != null && bonuses.SprintInitialized)
+                {
+                    bonuses.Player.sprintTime = Mathf.Max(
+                        BaseSprintStaminaRules.MinSprintSeconds,
+                        BaseSprintStaminaRules.VanillaBaseSprintSeconds + bonuses.ExternalSprintAdditive);
+                }
+            }
+
             BonusesByPlayer.Clear();
             SpeedMultipliersBySource.Clear();
         }

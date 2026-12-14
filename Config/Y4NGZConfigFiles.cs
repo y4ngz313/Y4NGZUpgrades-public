@@ -39,6 +39,8 @@ namespace Y4NGZUpgrades.Config
             "Restore Visor Pose"
         };
 
+        private const string LegacyOrbitNameTagsKey = "HUD - Show Orbit Name Tags";
+
         // XP Sources keys of the cut Defuse contract, as the group writes them.
         private static readonly string[] RetiredDefuseKeys =
         {
@@ -57,9 +59,9 @@ namespace Y4NGZUpgrades.Config
 
         // LGU Upgrade Layout default migration. Same shape: the marker is read once at startup,
         // the bound value changes in memory, and CompleteMigration stamps after its save.
-        private static bool _lguLayoutDefaultStamped;
-        private static bool _lguLayoutDefaultPassRan;
-        private static bool _lguLayoutDefaultStampPending;
+        private static bool _lguClassTreesDefaultStamped;
+        private static bool _lguClassTreesDefaultPassRan;
+        private static bool _lguClassTreesDefaultStampPending;
 
         // Re-tier price default migration. Same shape: the stamp is read once at startup, each
         // re-tiered row's existing price keys are judged on the row's first resolution this boot,
@@ -101,7 +103,7 @@ namespace Y4NGZUpgrades.Config
                     XpSourceDefaultsMigration.MarkerFileName,
                     "the XP source default pass (values equal to an old shipped default change)",
                     exception));
-            _lguLayoutDefaultStamped = Y4NGZConfigMigration.HasLguLayoutDefaultMarker(ConfigDirectoryPath);
+            _lguClassTreesDefaultStamped = Y4NGZConfigMigration.HasLguClassTreesDefaultMarker(ConfigDirectoryPath);
             _upgradePriceDefaultsStamp = ReadUpgradePriceDefaultsStamp(ConfigDirectoryPath);
             _unifiedRoot = new ConfigFile(UnifiedConfigPath, saveOnInit: false, ownerMetadata)
             {
@@ -286,6 +288,39 @@ namespace Y4NGZUpgrades.Config
         }
 
         /// <summary>
+        /// Carries a legacy boolean <c>[Progression] HUD - Show Orbit Name Tags</c> value onto the
+        /// 3-mode <c>HUD - Player Name Tags</c> entry when the 3-mode key is not yet in the file.
+        /// </summary>
+        internal static void MigrateLegacyOrbitNameTags(ConfigEntry<PlayerNameTagMode> target)
+        {
+            EnsureInitialized();
+            if (target == null)
+                return;
+
+            if (_unifiedDocument.Contains(target.Definition.Section, target.Definition.Key))
+                return;
+
+            if (_unifiedDocument.TryGet(Progression.GroupName, LegacyOrbitNameTagsKey, out bool legacyShowOrbit))
+            {
+                PlayerNameTagMode migrated = PlayerNameTagRules.MigrateLegacyBool(legacyShowOrbit);
+                target.Value = migrated;
+                Plugin.Log?.LogInfo(
+                    $"[Config] Migrated [{Progression.GroupName}] {LegacyOrbitNameTagsKey} ({legacyShowOrbit}) -> "
+                    + $"{target.Definition.Key} = {migrated}.");
+            }
+        }
+
+        /// <summary>Retires the legacy boolean <c>HUD - Show Orbit Name Tags</c> key once migrated.</summary>
+        private static void RetireLegacyOrbitNameTagsKey()
+        {
+            if (!_unifiedDocument.Contains(Progression.GroupName, LegacyOrbitNameTagsKey))
+                return;
+
+            ConfigEntryBase held = _unifiedRoot.Bind(Progression.GroupName, LegacyOrbitNameTagsKey, string.Empty, string.Empty);
+            RetireBindings("orbit-name-tags", "legacy Show Orbit Name Tags setting", held);
+        }
+
+        /// <summary>
         /// Replaces XP Sources values that still hold a default the code has moved, once per
         /// profile. Called after the XP source bindings exist. Only in-memory values change here;
         /// <see cref="CompleteMigration"/> saves them in one batch and then stamps the profile.
@@ -361,20 +396,20 @@ namespace Y4NGZUpgrades.Config
         }
 
         /// <summary>
-        /// Moves the LGU Upgrade Layout off its old ClassTrees default once per profile (#493).
+        /// Moves SeparateCatalog profiles to ClassTrees once per profile.
         /// Called straight after the binding, before anything reads it, so a value carried from an
         /// older group is judged the same way. Only the in-memory value changes here;
         /// <see cref="CompleteMigration"/> saves it and then stamps the profile.
         /// </summary>
-        internal static void MigrateLguLayoutDefault(ConfigEntry<Gui.LguUpgradeLayout> layout)
+        internal static void MigrateLguClassTreesDefault(ConfigEntry<Gui.LguUpgradeLayout> layout)
         {
             EnsureInitialized();
-            if (layout == null || _lguLayoutDefaultPassRan)
+            if (layout == null || _lguClassTreesDefaultPassRan)
                 return;
 
-            _lguLayoutDefaultPassRan = true;
-            LguLayoutDefaultMigration.Outcome outcome =
-                LguLayoutDefaultMigration.Decide(_lguLayoutDefaultStamped, layout.Value);
+            _lguClassTreesDefaultPassRan = true;
+            LguClassTreesDefaultMigration.Outcome outcome =
+                LguClassTreesDefaultMigration.Decide(_lguClassTreesDefaultStamped, layout.Value);
             if (outcome.Changed)
             {
                 Plugin.Log?.LogInfo(
@@ -383,21 +418,21 @@ namespace Y4NGZUpgrades.Config
                 layout.Value = outcome.Layout;
             }
 
-            _lguLayoutDefaultStampPending = outcome.Stamps;
+            _lguClassTreesDefaultStampPending = outcome.Stamps;
             if (_completed)
-                MarkLguLayoutDefault();
+                MarkLguClassTreesDefault();
         }
 
         /// <summary>After the save that holds the migrated layout, the pass has run its once.</summary>
-        private static void MarkLguLayoutDefault()
+        private static void MarkLguClassTreesDefault()
         {
-            if (!_lguLayoutDefaultStampPending)
+            if (!_lguClassTreesDefaultStampPending)
                 return;
             try
             {
-                Y4NGZConfigMigration.WriteLguLayoutDefaultMarker(ConfigDirectoryPath);
-                _lguLayoutDefaultStamped = true;
-                _lguLayoutDefaultStampPending = false;
+                Y4NGZConfigMigration.WriteLguClassTreesDefaultMarker(ConfigDirectoryPath);
+                _lguClassTreesDefaultStamped = true;
+                _lguClassTreesDefaultStampPending = false;
             }
             catch (Exception exception)
             {
@@ -571,10 +606,11 @@ namespace Y4NGZUpgrades.Config
             RetireMovedGroupKeys();
             RetireSlideRestoreKeys();
             RetireDefuseKeys();
+            RetireLegacyOrbitNameTagsKey();
             _unifiedRoot.Save();
             MarkXpSourceDefaults();
             MarkUpgradePriceDefaults();
-            MarkLguLayoutDefault();
+            MarkLguClassTreesDefault();
             CompactUnifiedSections();
             _unifiedRoot.SaveOnConfigSet = true;
             _completed = true;

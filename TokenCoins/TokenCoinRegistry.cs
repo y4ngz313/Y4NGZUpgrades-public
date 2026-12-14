@@ -72,7 +72,7 @@ namespace Y4NGZUpgrades.TokenCoins
                 denomination.DefaultSpawnWeight,
                 new ConfigDescription(
                     $"Interior scrap weight of the {denomination.ItemName}, a coin worth {worth}: higher spawns "
-                    + "it more often on every moon, 0 stops it spawning as moon scrap. Company Stash loot is set by "
+                    + "it more often on every moon, 0 stops it spawning as moon scrap. Storage Locker loot is set by "
                     + "LethalCCTV's Loot Pool. Pressing E on a coin adds its tokens to your balance; it never takes "
                     + "a slot. The host's value decides. Takes effect on restart.",
                     new AcceptableValueRange<int>(0, 100)));

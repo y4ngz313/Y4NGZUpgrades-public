@@ -15,6 +15,7 @@ public partial class PurchaseMenu
 
     internal static void TickAppearanceState()
     {
+        if (_suitCompare != null) _suitCompare.Tick();
         if (_root == null || Time.unscaledTime < _nextProviderRefresh) return;
         _nextProviderRefresh = Time.unscaledTime + 0.5f;
         CosmeticStateSnapshot next = CosmeticStateService.Capture();
@@ -50,13 +51,18 @@ public partial class PurchaseMenu
 
     private static void SelectSuitForInspection(int id)
     {
-        _selectedSuitId = id;
+        if (_selectedSuitId != id)
+        {
+            _selectedSuitId = id;
+            InvalidateEmployeePreviewModel();
+        }
         MenuAudio.PlayClick();
         showPlayerLevel();
     }
 
     private static void RenderSuitInspector()
     {
+        RefreshCurrencyDisplay();
         var suits = StartOfRound.Instance?.unlockablesList?.unlockables;
         if (suits == null || _selectedSuitId < 0 || _selectedSuitId >= suits.Count || suits[_selectedSuitId]?.suitMaterial == null)
         {
@@ -65,13 +71,18 @@ public partial class PurchaseMenu
         }
         ResetInspector();
         var suit = suits[_selectedSuitId];
-        string name = string.IsNullOrEmpty(suit.unlockableName) ? "Suit " + _selectedSuitId : suit.unlockableName;
+        string name = SuitCatalogEntry.FormatSuitName(suit.unlockableName, _selectedSuitId);
         var player = StartOfRound.Instance?.localPlayerController;
         var data = PlayerLevelStore.Get();
         bool equipped = player != null && player.currentSuitID == _selectedSuitId;
-        bool owned = equipped || suit.alreadyUnlocked || data.suits.Contains(name, StringComparer.OrdinalIgnoreCase);
+        bool owned = equipped || ProgressionSuitRules.IsSuitOwned(
+            suit.alreadyUnlocked, suit.hasBeenUnlockedByPlayer, data.suits, name);
         bool ready = SaveKey.TryGetCurrent(out string scope);
         int price = ResolvePurchasePrice(Plugin.SuitPrice.Value);
+        int wallet = SafeCurrency();
+        int missing = SuitComparison.MissingTokens(owned, price, wallet);
+        if (!owned && price > 0) _inspectorWallet = wallet;
+        bool canAct = ready && !equipped && missing == 0;
         BindPlayerPreview();
         SetInspectorName(name);
         BeginInspectorMetrics("SuitStatusBand");
@@ -81,29 +92,40 @@ public partial class PurchaseMenu
             equipped || owned ? Palette.Gold : Palette.Body, showLabel: false);
         AddInspectorMetric("COST",
             owned ? "COMPLETE" : FormatInspectorCost(price),
-            owned || SafeCurrency() >= price ? Palette.Gold : Palette.Warning);
+            missing == 0 ? Palette.Gold : Palette.Warning);
         SetInspectorMessage("SuitInspectorMessage",
             equipped ? "EQUIPPED" : owned ? "OWNED" : "AVAILABLE TO PURCHASE",
             equipped || owned ? Palette.Gold : Palette.Body);
 
-        string action = equipped ? "EQUIPPED" : owned ? "EQUIP" : "PURCHASE  " + FormatPurchasePrice(price);
+        string action = SuitComparison.ActionLabel(equipped, owned, missing, FormatPurchasePrice(price));
         int capturedId = _selectedSuitId;
-        BindInspectorAction("SuitAction", action, Palette.Accent, PurchaseButtonBg(ready && !equipped),
-            ready && !equipped, "suit", () =>
+        BindInspectorAction("SuitAction", action, missing == 0 ? Palette.Accent : Palette.Warning,
+            PurchaseButtonBg(canAct), canAct, "suit", () =>
             {
+                // EventSystem can dispatch a click before the menu's first poll of the hold.
+                if (!canAct || _selectedSuitId != capturedId || (_suitCompare != null && _suitCompare.BlockAction)) return;
                 if (!SaveKey.TryGetCurrent(out string now) || now != scope) { MenuAudio.PlayDeny(); showPlayerLevel(); return; }
                 var liveData = PlayerLevelStore.Get();
-                bool liveOwned = suit.alreadyUnlocked || liveData.suits.Contains(name, StringComparer.OrdinalIgnoreCase);
+                bool liveOwned = ProgressionSuitRules.IsSuitOwned(
+                    suit.alreadyUnlocked, suit.hasBeenUnlockedByPlayer, liveData.suits, name);
                 if (liveOwned) { TrySwitchSuit(capturedId); MenuAudio.PlayClick(); }
                 else
                 {
                     if (ResolvePurchasePrice(Plugin.SuitPrice.Value) != price || !TryDeductCurrency(price))
                     { MenuAudio.PlayDeny(); return; }
-                    liveData.suits.Add(name);
+                    if (!liveData.suits.Contains(name, StringComparer.OrdinalIgnoreCase))
+                        liveData.suits.Add(name);
                     PlayerLevelStore.Save();
-                    MenuAudio.PlayPurchaseRandom();
+                    MenuAudio.PlayPurchase();
                 }
                 RefreshPlayerLevelAfterCosmeticChange();
             });
+        if (!equipped && player != null && _inspector.PlayerPreviewTexture.gameObject.activeSelf)
+        {
+            var message = _inspector.InspectorMessage;
+            _suitCompare = message.GetComponent<SuitCompareHint>() ?? message.gameObject.AddComponent<SuitCompareHint>();
+            _suitCompare.Bind(_inspector);
+        }
+        FinalizeInspectorLayout(InspectorLayoutMode.ExpandPreview);
     }
 }

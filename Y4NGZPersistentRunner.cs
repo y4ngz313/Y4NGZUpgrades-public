@@ -1,6 +1,7 @@
 using System.Collections;
 using UnityEngine;
 using Y4NGZUpgrades.Interactive;
+using Y4NGZUpgrades.Interactive.Patches;
 using Y4NGZUpgrades.UITheme;
 
 namespace Y4NGZUpgrades
@@ -86,6 +87,11 @@ namespace Y4NGZUpgrades
                 GameplayUiVisibility.PublishCurrentState();
                 // GrenadeThrowPatches.TickLocalThrowJanitor moved to
                 // BetterArmory.ArmoryPersistentRunner with the grenade (#266).
+            }
+
+            private void LateUpdate()
+            {
+                HeldItemStowPatches.TickLateEmoteItemVisibility();
             }
         }
     }

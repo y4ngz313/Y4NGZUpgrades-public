@@ -29,6 +29,17 @@ namespace Y4NGZUpgrades
         public int devicesHacked;
         public int quotasCompleted;
 
+        internal static string FormatDuration(float seconds)
+        {
+            int total = Math.Max(0, (int)Math.Floor(seconds));
+            int hours = total / 3600;
+            int minutes = (total % 3600) / 60;
+            int remainingSeconds = total % 60;
+            return hours > 0
+                ? $"{hours}:{minutes:00}:{remainingSeconds:00}"
+                : $"{minutes:00}:{remainingSeconds:00}";
+        }
+
         internal EmployeeStatisticsData Clone()
         {
             return new EmployeeStatisticsData

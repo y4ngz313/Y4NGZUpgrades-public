@@ -17,8 +17,11 @@ public partial class PurchaseMenu
     private static GameObject _hudSurfaceRoot;
     private static bool _hudSurfaceDirty;
 
+    internal static bool IsHudSurfaceThemed => PlayerMenuSlot.IsThemed;
+
     private static void BindHudSurface(GameObject root)
     {
+        using var timing = PlayerMenuTiming.Step("theme attach");
         _hudSurfaceRoot = root;
         _hudSurfaceDirty = false;
         PlayerMenuSlot.Bind(root.transform);

@@ -25,7 +25,7 @@ namespace Y4NGZUpgrades.Upgrades
         /// <summary>The Tree setting, or <paramref name="shipped"/> when the value is not a tree.</summary>
         internal UpgradeTree ResolveTree(string section, string key, string value, UpgradeTree shipped)
         {
-            if (UpgradeTreeRules.TryParseTree(value, out UpgradeTree tree))
+            if (UpgradeTreeRules.TryParseTree(value, out UpgradeTree tree) && tree != UpgradeTree.Single)
                 return tree;
 
             Warn(section, key, value, UpgradeTreeRules.FormatTree(shipped));

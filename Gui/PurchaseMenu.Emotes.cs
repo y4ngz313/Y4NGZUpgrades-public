@@ -38,7 +38,7 @@ public partial class PurchaseMenu
         }
         if (!priceResolved) { MenuAudio.PlayDeny(); return; }
         if (!TryDeductCurrency(price)) { MenuAudio.PlayDeny(); return; }
-        MenuAudio.PlayPurchaseRandom();
+        MenuAudio.PlayPurchase();
         TmeUnlockEmoteLocal(emoteObj);
         // Keep _selectedEmoteForPurchase pointing at the now-owned emote
         // so the row stays highlighted; the Purchase button re-renders

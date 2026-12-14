@@ -13,13 +13,16 @@ internal enum LguUpgradeLayout
     /// The imported rows on their own flat UPGRADES page with no gates and no requirements; the
     /// native perks keep the class trees and their rank gates (#806).
     /// </summary>
-    SeparateCatalog
+    SeparateCatalog,
+
+    /// <summary>The fixed combined roster on one four-tier PERKS page.</summary>
+    SingleTree
 }
 
 /// <summary>The upgrade screen a menu route lands on.</summary>
 internal enum UpgradeCatalogView
 {
-    /// <summary>The native PERKS page: the class tabs and drawn tree, in both layouts.</summary>
+    /// <summary>The PERKS page, with class trees or the combined tree.</summary>
     ClassTrees,
 
     /// <summary>The flat Augments catalog of imported rows.</summary>
@@ -37,28 +40,24 @@ internal enum UpgradeCatalogView
 /// </summary>
 internal static class LguCatalogLayout
 {
-    /// <summary>
-    /// The layout a fresh profile binds (#493), and the one the one-time default migration moves
-    /// a profile still holding the old ClassTrees default to.
-    /// </summary>
-    internal const LguUpgradeLayout DefaultLayout = LguUpgradeLayout.SeparateCatalog;
+    /// <summary>The integrated layout bound by a fresh profile.</summary>
+    internal const LguUpgradeLayout DefaultLayout = LguUpgradeLayout.ClassTrees;
 
     /// <summary>
     /// Whether a catalog pass keeps the imported rows out of the class trees, on the flat Augments
     /// catalog (#701). While the resolved policy hides the native
-    /// catalog (LGU-only mode with Late Game Upgrades integrated) it always does, whatever the
-    /// configured layout: the class trees would hold nothing native. Otherwise the configured layout
-    /// decides, and an unrecognised value keeps the class trees.
+    /// catalog, the class layouts always do. SingleTree keeps every offered row on PERKS.
     /// </summary>
     internal static bool UsesFlatCatalog(LguUpgradeLayout configured, bool nativeCatalogHidden)
     {
-        return nativeCatalogHidden || configured == LguUpgradeLayout.SeparateCatalog;
+        return configured != LguUpgradeLayout.SingleTree
+            && (nativeCatalogHidden || configured == LguUpgradeLayout.SeparateCatalog);
     }
 
-    /// <summary>The class trees are offered unless the resolved policy hides the native catalog.</summary>
-    internal static bool ClassTreesAvailable(bool nativeCatalogHidden)
+    /// <summary>PERKS stays available for SingleTree even when only imported rows are offered.</summary>
+    internal static bool ClassTreesAvailable(bool nativeCatalogHidden, LguUpgradeLayout layout)
     {
-        return !nativeCatalogHidden;
+        return layout == LguUpgradeLayout.SingleTree || !nativeCatalogHidden;
     }
 
     /// <summary>
@@ -79,9 +78,10 @@ internal static class LguCatalogLayout
     internal static UpgradeCatalogView Resolve(
         UpgradeCatalogView requested,
         bool nativeCatalogHidden,
-        int flatRows)
+        int flatRows,
+        LguUpgradeLayout layout)
     {
-        bool classTrees = ClassTreesAvailable(nativeCatalogHidden);
+        bool classTrees = ClassTreesAvailable(nativeCatalogHidden, layout);
         bool augments = AugmentsAvailable(flatRows);
         switch (requested)
         {

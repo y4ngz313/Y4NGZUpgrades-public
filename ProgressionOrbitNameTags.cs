@@ -14,13 +14,99 @@ namespace Y4NGZUpgrades
         private const float HeightAbovePlayer = 2.65f;
         private const float RefreshInterval = 0.25f;
 
-        private static readonly Dictionary<ulong, TagView> TagsByClientId =
+        private static readonly Dictionary<ulong, TagView> TagsByPlayerSlot =
             new Dictionary<ulong, TagView>();
+
+        private static readonly PlayerNameTagPreviewState PreviewState = new PlayerNameTagPreviewState();
 
         private static float _nextRefreshTime;
 
         private static TMP_FontAsset _fontCache;
         private static Material _fontMaterialCache;
+
+        internal static PlayerNameTagMode SavedMode
+        {
+            get
+            {
+                PlayerNameTagMode raw = Plugin.ProgressionConfig?.PlayerNameTags?.Value ?? PlayerNameTagRules.Default;
+                return PlayerNameTagRules.Normalize((int)raw);
+            }
+        }
+
+        internal static PlayerNameTagMode EffectiveMode => PreviewState.Effective(SavedMode);
+
+        internal static void InitializeHudSettingsBridge()
+        {
+            UITheme.OptionalHudSettingsBridge.Warn = message => Plugin.Log?.LogWarning(message);
+            UITheme.OptionalHudSettingsBridge.Install(
+                read: () => (int)SavedMode,
+                commit: CommitHudSettingIndex,
+                preview: PreviewHudSettingIndex,
+                options: PlayerNameTagRules.Options,
+                defaultIndex: (int)PlayerNameTagRules.Default);
+        }
+
+        private static void CommitHudSettingIndex(int index)
+        {
+            PlayerNameTagMode next = PlayerNameTagRules.Normalize(index);
+            if (Plugin.ProgressionConfig?.PlayerNameTags != null)
+                Plugin.ProgressionConfig.PlayerNameTags.Value = next;
+            PreviewState.Clear();
+            ApplyImmediateModeTransition(next);
+        }
+
+        private static void PreviewHudSettingIndex(int index)
+        {
+            PreviewState.SetPreview(index, SavedMode);
+            ApplyImmediateModeTransition(EffectiveMode);
+        }
+
+        private static void ApplyImmediateModeTransition(PlayerNameTagMode mode)
+        {
+            _nextRefreshTime = 0f;
+            StartOfRound round = StartOfRound.Instance;
+            if (!PlayerNameTagRules.ShowsOrbitRankTags(mode, round != null && IsInOrbit(round)))
+                ClearAll();
+            if (PlayerNameTagRules.SuppressesAllVanillaBillboards(mode))
+                SuppressAllPlayerBillboards(round);
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), "Awake")]
+        [HarmonyPostfix]
+        private static void PostStartOfRoundAwake()
+        {
+            UITheme.OptionalHudSettingsBridge.TryRegister();
+        }
+
+        [HarmonyPatch(typeof(HUDManager), "Awake")]
+        [HarmonyPostfix]
+        private static void PostHudManagerAwake()
+        {
+            UITheme.OptionalHudSettingsBridge.TryRegister();
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), "ShowNameBillboard")]
+        [HarmonyPrefix]
+        private static bool PrefixShowNameBillboard(PlayerControllerB __instance)
+        {
+            if (!PlayerNameTagRules.SuppressesAllVanillaBillboards(EffectiveMode))
+                return true;
+
+            SuppressVanillaBillboard(__instance);
+            return false;
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), "OnPlayerDC")]
+        [HarmonyPostfix]
+        private static void PostOnPlayerDC(int playerObjectNumber)
+        {
+            if (playerObjectNumber < 0)
+                return;
+
+            ulong slot = (ulong)playerObjectNumber;
+            RemovePlayerSlot(slot);
+            ProgressionRankSync.RemovePlayerSlot(slot);
+        }
 
         [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
         [HarmonyPostfix]
@@ -31,15 +117,20 @@ namespace Y4NGZUpgrades
             if (__instance == null || local == null || __instance != local)
                 return;
 
+            PlayerNameTagMode mode = EffectiveMode;
             StartOfRound round = StartOfRound.Instance;
+            if (PlayerNameTagRules.SuppressesAllVanillaBillboards(mode))
+                SuppressAllPlayerBillboards(round);
+
             if (round == null || !IsInOrbit(round))
             {
                 ClearAll();
                 return;
             }
 
-            bool showTags = Plugin.ProgressionConfig?.ShowOrbitNameTags?.Value ?? true;
-            if (Time.unscaledTime >= _nextRefreshTime)
+            bool showTags = PlayerNameTagRules.ShowsOrbitRankTags(mode, inOrbit: true);
+            if (PlayerNameTagRules.PublishesLocalOrbitRank(mode, inOrbit: true)
+                && Time.unscaledTime >= _nextRefreshTime)
             {
                 _nextRefreshTime = Time.unscaledTime + RefreshInterval;
                 ProgressionRankSync.PublishLocalRank();
@@ -79,11 +170,28 @@ namespace Y4NGZUpgrades
             ClearAll();
         }
 
+        internal static void OnRunReset()
+        {
+            ClearAll();
+            ProgressionRankSync.Clear();
+            ProgressionRankSync.PublishLocalRank();
+            ProgressionRankSync.RequestAllRanksFromServer();
+        }
+
         internal static void OnDisconnected()
         {
             ClearAll();
             ProgressionRankSync.Clear();
             UITheme.RoundEndRankBridge.Clear();
+        }
+
+        internal static void RemovePlayerSlot(ulong playerSlot)
+        {
+            if (TagsByPlayerSlot.TryGetValue(playerSlot, out TagView tag))
+            {
+                tag?.Destroy();
+                TagsByPlayerSlot.Remove(playerSlot);
+            }
         }
 
         private static void RefreshTagSet(StartOfRound round, PlayerControllerB local)
@@ -98,13 +206,13 @@ namespace Y4NGZUpgrades
                 if (!ShouldShowTagFor(player, local))
                     continue;
 
-                ulong clientId = player.actualClientId;
+                ulong playerSlot = player.playerClientId;
 
                 TagView tag = GetOrCreateTag(player);
                 if (tag == null)
                     continue;
 
-                seen.Add(clientId);
+                seen.Add(playerSlot);
 
                 int rankXp = ProgressionRankSync.GetRankXpForPlayer(player);
                 string rankName = RankCatalog.GetRank(rankXp).Name;
@@ -116,13 +224,13 @@ namespace Y4NGZUpgrades
             }
 
             List<ulong> stale = null;
-            foreach (ulong clientId in TagsByClientId.Keys)
+            foreach (ulong playerSlot in TagsByPlayerSlot.Keys)
             {
-                if (seen.Contains(clientId))
+                if (seen.Contains(playerSlot))
                     continue;
 
                 stale ??= new List<ulong>();
-                stale.Add(clientId);
+                stale.Add(playerSlot);
             }
 
             if (stale == null)
@@ -130,9 +238,9 @@ namespace Y4NGZUpgrades
 
             for (int i = 0; i < stale.Count; i++)
             {
-                if (TagsByClientId.TryGetValue(stale[i], out TagView tag))
+                if (TagsByPlayerSlot.TryGetValue(stale[i], out TagView tag))
                     tag.Destroy();
-                TagsByClientId.Remove(stale[i]);
+                TagsByPlayerSlot.Remove(stale[i]);
             }
         }
 
@@ -144,7 +252,7 @@ namespace Y4NGZUpgrades
             if (camera == null)
                 return;
 
-            foreach (TagView tag in TagsByClientId.Values)
+            foreach (TagView tag in TagsByPlayerSlot.Values)
                 tag.UpdateTransform(camera);
         }
 
@@ -159,8 +267,8 @@ namespace Y4NGZUpgrades
 
         private static TagView GetOrCreateTag(PlayerControllerB player)
         {
-            ulong clientId = player.actualClientId;
-            if (TagsByClientId.TryGetValue(clientId, out TagView existing)
+            ulong playerSlot = player.playerClientId;
+            if (TagsByPlayerSlot.TryGetValue(playerSlot, out TagView existing)
                 && existing != null
                 && existing.IsAlive)
             {
@@ -169,15 +277,37 @@ namespace Y4NGZUpgrades
 
             TagView created = TagView.Create(player);
             if (created != null)
-                TagsByClientId[clientId] = created;
+                TagsByPlayerSlot[playerSlot] = created;
             return created;
         }
 
         private static void ClearAll()
         {
-            foreach (TagView tag in TagsByClientId.Values)
+            foreach (TagView tag in TagsByPlayerSlot.Values)
                 tag?.Destroy();
-            TagsByClientId.Clear();
+            TagsByPlayerSlot.Clear();
+        }
+
+        private static void SuppressAllPlayerBillboards(StartOfRound round)
+        {
+            if (round?.allPlayerScripts == null)
+                return;
+
+            for (int i = 0; i < round.allPlayerScripts.Length; i++)
+                SuppressVanillaBillboard(round.allPlayerScripts[i]);
+        }
+
+        private static void SuppressVanillaBillboard(PlayerControllerB player)
+        {
+            if (player == null)
+                return;
+
+            if (player.usernameAlpha != null)
+                player.usernameAlpha.alpha = 0f;
+
+            Canvas usernameCanvas = player.usernameCanvas;
+            if (usernameCanvas != null && usernameCanvas.gameObject.activeSelf)
+                usernameCanvas.gameObject.SetActive(false);
         }
 
         /// <summary>
@@ -353,7 +483,7 @@ namespace Y4NGZUpgrades
                 if (_root == null || _player == null || camera == null)
                     return;
 
-                SuppressVanillaBillboard();
+                ProgressionOrbitNameTags.SuppressVanillaBillboard(_player);
 
                 _root.transform.localPosition = new Vector3(0f, HeightAbovePlayer, 0f);
                 Vector3 toCamera = _root.transform.position - camera.transform.position;
@@ -366,22 +496,6 @@ namespace Y4NGZUpgrades
                     float scale = Mathf.Clamp(distance / 16f, 0.75f, 1.25f);
                     _root.transform.localScale = Vector3.one * (0.0105f * scale);
                 }
-            }
-
-            /// <summary>
-            /// The stock username billboard sits at the same head height and carries the same name,
-            /// so while this tag is up the two overlap and the stock one fades in and out on its own
-            /// timer. Nothing is restored on teardown: the game re-activates its billboard from
-            /// ShowNameBillboard whenever it wants it, so dropping the suppression is enough.
-            /// </summary>
-            private void SuppressVanillaBillboard()
-            {
-                if (_player.usernameAlpha != null)
-                    _player.usernameAlpha.alpha = 0f;
-
-                Canvas usernameCanvas = _player.usernameCanvas;
-                if (usernameCanvas != null && usernameCanvas.gameObject.activeSelf)
-                    usernameCanvas.gameObject.SetActive(false);
             }
 
             internal void Destroy()

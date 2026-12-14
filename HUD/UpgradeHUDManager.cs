@@ -451,6 +451,7 @@ namespace Y4NGZUpgrades.HUD
         private static void RefreshStackScale()
         {
             if (_stackRoot == null || _stackCanvas == null) return;
+            GameplayHudBounds.Sync((RectTransform)_stackHost.transform);
             float reference = Mathf.Max(0.001f, Screen.height / ReferenceHeight);
             float ratio = reference / Mathf.Max(0.001f, _stackCanvas.scaleFactor);
             if (Mathf.Abs(ratio - _stackScaleRatio) <= 0.0005f) return;

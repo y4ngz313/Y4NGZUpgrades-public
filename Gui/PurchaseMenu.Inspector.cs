@@ -1,29 +1,37 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.UI;
+using Y4NGZUpgrades.Patches;
 using Y4NGZUpgrades.Upgrades;
 
 namespace Y4NGZUpgrades.Gui;
 
-// #1614: the right inspector is the authored InspectorPanel (_inspector, one per open menu, bound by the
-// shell). Every renderer starts from ResetInspector, which hides each optional node and clears its text,
-// then switches on and writes only what it shows. Static plate and label colours come from PlayerMenuTint;
-// the code writes the state colours, computed as they were before the prefab.
+// The authored inspector is shared by the menu pages. Each renderer resets its optional content
+// before binding the selection; the prefab owns the stack and the code supplies state and layout weights.
 public partial class PurchaseMenu
 {
+    private static Image[,] _hotbarCells;
+    private static int? _inspectorWallet;
     private static TemplateList<LevelRowView> _levelRowList;
+    private static TemplateList<RankPipView> _rankPipList;
     private static InspectorView _levelRowListOwner;
     private static TemplateList<RequiresRowView> _requiresRowList;
     private static InspectorView _requiresRowListOwner;
+    private static InspectorPreviewResize _inspectorPreviewResize;
 
     // Called from ReleaseViews (menu close, theme-rebuild teardown).
     private static void ReleaseInspectorViews()
     {
+        if (_inspectorPreviewResize != null) _inspectorPreviewResize.Stop();
+        _inspectorPreviewResize = null;
+        _hotbarCells = null;
+        _inspectorWallet = null;
         _levelRowList = null;
+        _rankPipList = null;
         _levelRowListOwner = null;
         _requiresRowList = null;
         _requiresRowListOwner = null;
@@ -38,6 +46,10 @@ public partial class PurchaseMenu
     /// </summary>
     private static void ResetInspector()
     {
+        _inspectorWallet = null;
+        if (_hotbarCells != null)
+            foreach (Image cell in _hotbarCells)
+                if (cell != null) cell.gameObject.SetActive(false);
         ClearInspectorFocusTargets();
         MarkHudSurfaceDirty();
         InspectorView inspector = _inspector;
@@ -50,21 +62,16 @@ public partial class PurchaseMenu
         HideInspectorNode(inspector.PlayerPreview.gameObject);
         inspector.Name.text = string.Empty;
         HideInspectorNode(inspector.NameHdr.gameObject);
-        HideInspectorLabel(inspector.RankStatus);
         inspector.MetricLine.text = string.Empty;
         HideInspectorNode(inspector.StatusBand.gameObject);
         HideInspectorLabel(inspector.InspectorMessage);
 
-        HideInspectorLabel(inspector.SummaryHeader);
         HideInspectorLabel(inspector.Summary);
         HideInspectorNode(inspector.RequiresBlock.gameObject);
-        HideInspectorLabel(inspector.Stats);
         HideInspectorLabel(inspector.AbilityStatus);
         HideInspectorLabel(inspector.AbilityControls);
-        HideInspectorLabel(inspector.Desc);
-        HideInspectorLabel(inspector.Lore);
         HideInspectorLabel(inspector.DescriptionFootnote);
-        HideInspectorLabel(inspector.LevelsHeader);
+        HideInspectorNode(inspector.RankLine.gameObject);
         HideInspectorNode(inspector.LevelRows.gameObject);
         HideInspectorNode(descScroll.gameObject);
         HideInspectorNode(inspector.EmployeeFileScroll.gameObject);
@@ -93,13 +100,16 @@ public partial class PurchaseMenu
 
         Texture previewTexture = TryGetEmployeePreviewTexture();
         RawImage feed = inspector.PlayerPreviewTexture;
+        if (inspector.PlayerPreviewTextureFitter != null)
+        {
+            inspector.PlayerPreviewTextureFitter.aspectMode = AspectRatioFitter.AspectMode.None;
+            inspector.PlayerPreviewTextureFitter.enabled = false;
+        }
+        StretchPreviewFeed(feed);
         feed.texture = previewTexture;
         TextMeshProUGUI offline = inspector.PreviewOffline;
         if (previewTexture != null)
         {
-            inspector.PlayerPreviewTextureFitter.aspectRatio = previewTexture.width > 0 && previewTexture.height > 0
-                ? (float)previewTexture.width / previewTexture.height
-                : 1f;
             HideInspectorNode(offline.gameObject);
             feed.gameObject.SetActive(true);
         }
@@ -107,6 +117,168 @@ public partial class PurchaseMenu
         {
             HideInspectorNode(feed.gameObject);
             ShowInspectorLabel(offline, "EMPLOYEE FEED OFFLINE");
+        }
+    }
+
+    private static void StretchPreviewFeed(RawImage feed)
+    {
+        if (feed == null) return;
+        RectTransform rect = feed.rectTransform;
+        rect.anchorMin = Vector2.zero;
+        rect.anchorMax = Vector2.one;
+        rect.pivot = new Vector2(0.5f, 0.5f);
+        rect.offsetMin = Vector2.zero;
+        rect.offsetMax = Vector2.zero;
+        feed.uvRect = new Rect(0f, 0f, 1f, 1f);
+    }
+
+    private static void ApplyInspectorLayoutPlan(InspectorView inspector, InspectorPreviewLayoutPlan plan)
+    {
+        if (inspector == null) return;
+        ApplyLayoutBoxSpec(inspector.PlayerPreviewLayout, plan.Preview);
+        ApplyLayoutBoxSpec(inspector.DescScrollLayout, plan.DescScroll);
+        ApplyLayoutBoxSpec(inspector.EmployeeFileScrollLayout, plan.EmployeeFileScroll);
+    }
+
+    private static void ApplyLayoutBoxSpec(LayoutElement element, LayoutBoxSpec spec)
+    {
+        if (element == null) return;
+        element.minHeight = spec.MinHeight;
+        element.preferredHeight = spec.PreferredHeight;
+        element.flexibleHeight = spec.FlexibleHeight;
+    }
+
+    private static void FinalizeInspectorLayout(InspectorLayoutMode mode, float employeeFileContentHeight = 0f)
+    {
+        InspectorView inspector = _inspector;
+        if (inspector == null) return;
+        if (!MenuController.IsOpen)
+        {
+            ApplyInspectorLayoutPlan(inspector, PlayerPreviewFraming.PlanLayout(mode, employeeFileContentHeight));
+            LayoutRebuilder.ForceRebuildLayoutImmediate(inspector.Rect);
+            return;
+        }
+        if (_inspectorPreviewResize == null)
+            _inspectorPreviewResize = inspector.Rect.gameObject.AddComponent<InspectorPreviewResize>();
+        _inspectorPreviewResize.Begin(inspector, mode, PlayerPreviewFraming.PlanLayout(mode, employeeFileContentHeight));
+    }
+
+    // Lives on the inspector so a close or theme rebuild cancels the resize with its view.
+    private sealed class InspectorPreviewResize : MonoBehaviour
+    {
+        private readonly InspectorPreviewResizeState _state = new InspectorPreviewResizeState();
+        private readonly ActionRow _button = new ActionRow();
+        private readonly ActionRow _notice = new ActionRow();
+        private InspectorView _view;
+        // The preview's room with the action at full height; the action's full height; and the most the preview
+        // may keep while the action and the description have collapsed to nothing.
+        private float _room, _actionHeight, _reach;
+        internal bool Running => _state.Running;
+
+        internal void Stop()
+        {
+            StopAllCoroutines();
+            InspectorPreviewLayoutPlan plan = _state.Stop();
+            RevealAction(1f);
+            if (_view == null || _view.Rect == null || !ReferenceEquals(_view, _inspector)) return;
+            ApplyInspectorLayoutPlan(_view, plan);
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_view.Rect);
+            if (isActiveAndEnabled) SyncEmployeePreviewViewport(renderImmediately: true);
+        }
+
+        private void OnDisable() => Stop();
+
+        // Cancels a running ease without applying its saved plan: the new plan replaces it in the same frame.
+        internal void Begin(InspectorView inspector, InspectorLayoutMode mode, InspectorPreviewLayoutPlan plan)
+        {
+            float start = inspector.PlayerPreview.rectTransform.rect.height;
+            StopAllCoroutines();
+            _state.Stop();
+            RevealAction(1f);
+            _view = inspector;
+            ApplyInspectorLayoutPlan(inspector, plan);
+            LayoutRebuilder.ForceRebuildLayoutImmediate(inspector.Rect);
+            float target = inspector.PlayerPreview.rectTransform.rect.height;
+            MeasureRoom(inspector);
+            start = Mathf.Min(start, _reach);
+            _state.Begin(mode, plan, start, target, Plugin.ReduceMenuMotion?.Value ?? false);
+            if (Running) StartCoroutine(Play(inspector, start, target));
+            else SyncEmployeePreviewViewport(renderImmediately: true);
+        }
+
+        private void MeasureRoom(InspectorView inspector)
+        {
+            VerticalLayoutGroup stack = inspector.Rect.GetComponent<VerticalLayoutGroup>();
+            Transform preview = inspector.PlayerPreview.transform, desc = inspector.DescScroll.transform;
+            Transform button = inspector.PurchaseBtn.transform, notice = inspector.PurchaseNotice.transform;
+            float occupied = stack.padding.vertical, action = 0f;
+            int count = 0, trailing = 0;
+            foreach (RectTransform child in inspector.Rect)
+            {
+                if (!child.gameObject.activeInHierarchy || child.GetComponent<LayoutElement>()?.ignoreLayout == true) continue;
+                count++;
+                bool collapses = child == desc || child == button || child == notice;
+                // Only collapsed rows below the last row that keeps its height may sit past the bottom edge.
+                trailing = collapses ? trailing + 1 : 0;
+                if (child == preview || child == desc) continue;
+                float height = LayoutUtility.GetMinHeight(child);
+                occupied += height;
+                if (child == button || child == notice) action += height;
+            }
+            _room = Mathf.Max(0f, inspector.Rect.rect.height - occupied - stack.spacing * Mathf.Max(0, count - 1));
+            _actionHeight = action;
+            _reach = _room + action + stack.spacing * trailing;
+            _button.Capture(inspector.PurchaseBtn.gameObject);
+            _notice.Capture(inspector.PurchaseNotice.gameObject);
+        }
+
+        private void RevealAction(float share)
+        {
+            _button.Reveal(share);
+            _notice.Reveal(share);
+        }
+
+        private IEnumerator Play(InspectorView inspector, float start, float target)
+        {
+            float elapsed = 0f;
+            while (Running)
+            {
+                bool reduceMotion = Plugin.ReduceMenuMotion?.Value ?? false;
+                InspectorPreviewLayoutPlan plan = _state.At(start, target, elapsed, reduceMotion, _reach);
+                ApplyInspectorLayoutPlan(inspector, plan);
+                RevealAction(Running ? PlayerPreviewFraming.ActionReveal(plan.Preview.MinHeight, _room, _actionHeight) : 1f);
+                LayoutRebuilder.ForceRebuildLayoutImmediate(inspector.Rect);
+                SyncEmployeePreviewViewport(renderImmediately: true);
+                if (!Running) yield break;
+                yield return null;
+                elapsed += Time.unscaledDeltaTime;
+            }
+        }
+    }
+
+    // One action row that grows in with the preview: its layout height and its vertical scale follow the share
+    // shown, and a full share puts back the authored layout numbers.
+    private sealed class ActionRow
+    {
+        private LayoutElement _layout;
+        private float _min, _preferred;
+
+        internal void Capture(GameObject row)
+        {
+            _layout = row.activeInHierarchy ? row.GetComponent<LayoutElement>() : null;
+            if (_layout == null) return;
+            _min = _layout.minHeight;
+            _preferred = _layout.preferredHeight;
+        }
+
+        internal void Reveal(float share)
+        {
+            if (_layout == null) return;
+            bool full = share >= 1f;
+            _layout.minHeight = full ? _min : _min * share;
+            _layout.preferredHeight = full ? _preferred : _min * share;
+            _layout.transform.localScale = new Vector3(1f, full ? 1f : share, 1f);
+            if (full) _layout = null;
         }
     }
 
@@ -149,6 +321,40 @@ public partial class PurchaseMenu
                 + (label ?? string.Empty).ToUpperInvariant() + "</color> " + metric;
         TextMeshProUGUI line = inspector.MetricLine;
         line.text = string.IsNullOrEmpty(line.text) ? metric : line.text + "  " + metric;
+    }
+
+    // Reuse one set across selections. A narrow inspector keeps the text alone.
+    private static void BindHotbarCells(InspectorView inspector, int rank, bool hasNext)
+    {
+        const float pitch = 19f;
+        const int count = NativeInventoryModel.PhysicalSlotCount;
+        TextMeshProUGUI line = inspector.MetricLine;
+        if (line.GetPreferredValues(line.text).x + pitch * count + 12f > line.rectTransform.rect.width)
+            return;
+
+        _hotbarCells ??= new Image[count, 3];
+        int current = NativeInventoryModel.GetUnlockedSlotCount(rank);
+        int next = hasNext ? NativeInventoryModel.GetUnlockedSlotCount(rank + 1) : current;
+        for (int i = 0; i < count; i++)
+        {
+            // Optional skins cache names. Keep each slot's three states distinct and allocate lazily.
+            int state = i < current ? 0 : i < next ? 1 : 2;
+            Image cell = _hotbarCells[i, state];
+            if (cell == null)
+            {
+                string name = state == 0 ? "SlotUnlocked" : state == 1 ? "SlotPreview" : "SlotEmpty";
+                cell = new GameObject(name, typeof(RectTransform), typeof(Image)).GetComponent<Image>();
+                _hotbarCells[i, state] = cell;
+                cell.raycastTarget = false;
+                RectTransform rect = cell.rectTransform;
+                rect.SetParent(inspector.StatusBand.transform, false);
+                rect.anchorMin = rect.anchorMax = new Vector2(1f, .5f);
+                rect.anchoredPosition = new Vector2(-20f - pitch * (count - i - 1), 0f);
+                rect.sizeDelta = new Vector2(15f, 15f);
+            }
+            cell.color = i < current ? Palette.Body : i < next ? Palette.Accent : Palette.Alpha(Palette.Dim, .35f);
+            cell.gameObject.SetActive(true);
+        }
     }
 
     /// <summary>The COST metric's value: the bare amount, or FREE.</summary>
@@ -238,6 +444,7 @@ public partial class PurchaseMenu
         ResetInspector();
         BindPlayerPreview();
         SetInspectorMessage("InspectorMessage", message, Palette.Body);
+        FinalizeInspectorLayout(InspectorLayoutMode.ExpandPreview);
     }
 
     private static void RenderSkillTreeClassOverview(Y4NGZSkillTreeDefinition tree)
@@ -252,6 +459,7 @@ public partial class PurchaseMenu
             : "Perks";
 
         SetInspectorName(displayName);
+        FinalizeInspectorLayout(InspectorLayoutMode.ExpandPreview);
     }
 
     private static void RenderPlannedSkillTreeNode(Y4NGZSkillTreeNodeDefinition node)
@@ -286,6 +494,7 @@ public partial class PurchaseMenu
             locked ? Palette.Locked : Palette.Dim,
             PurchaseButtonBg(false),
             false, null, null);
+        FinalizeInspectorLayout(InspectorLayoutMode.ExpandPreview);
     }
 
     private static void RenderEmoteInspector()
@@ -388,6 +597,7 @@ public partial class PurchaseMenu
             if (!canAfford) { MenuAudio.PlayDeny(); return; }
             PurchaseSelectedEmote();
         });
+        FinalizeInspectorLayout(InspectorLayoutMode.ExpandPreview);
     }
 
     private static void RenderCosmeticInspector()
@@ -480,18 +690,7 @@ public partial class PurchaseMenu
             }
             else PurchaseSelectedCosmetic(selectedId, selectedScope, price);
         });
-    }
-
-    /// <summary>
-    /// The one line under the upgrade name: <c>RANK n / m   GENERAL</c> for a GENERAL node, else <c>RANK n / m</c>.
-    /// </summary>
-    private static void BindUpgradeRankStatus(int currentLevel, int maxLevel, Y4NGZSkillTreeNodeDefinition skillNode)
-    {
-        InspectorView inspector = _inspector;
-        if (inspector == null) return;
-
-        ShowInspectorLabel(inspector.RankStatus,
-            InspectorRequirements.StatusLine(InspectorKindOf(skillNode), currentLevel, maxLevel));
+        FinalizeInspectorLayout(InspectorLayoutMode.ExpandPreview);
     }
 
     // Which page a node's side panel belongs to: a flat-catalog node is the UPGRADES page, a General-tree
@@ -537,7 +736,9 @@ public partial class PurchaseMenu
 
         int  effectivePrice = ComputeEffectivePrice(currentUpgrade);
         bool maxed          = effectivePrice == int.MaxValue;
-        bool canAfford      = !maxed && CurrencyManager.Instance.CurrencyAmount >= effectivePrice;
+        int wallet = SafeCurrency();
+        _inspectorWallet = wallet;
+        int missingTokens   = maxed ? 0 : Mathf.Max(0, effectivePrice - Mathf.Max(0, wallet));
         int  currentLevel   = currentUpgrade.GetCurrentLevel();
         SkillTreeLockState lockState = GetSkillTreeLockState(skillNode, currentLevel);
         bool gateLocked = lockState.GateLocked;
@@ -550,13 +751,10 @@ public partial class PurchaseMenu
 
         Color detailTypeColor = Palette.Accent;
         SetInspectorName(displayName);
-        bool purchasable = !maxed && !waitingForHost && !gateLocked && !prerequisiteLocked;
-        BindUpgradeRankStatus(currentLevel, Mathf.Max(1, currentUpgrade.MaxUpgrade + 1), skillNode);
+        InspectorPurchaseState buttonState = InspectorRequirements.PurchaseState(
+            maxed, waitingForHost, gateLocked, prerequisiteLocked, skillNode != null, missingTokens);
+        bool purchasable = buttonState == InspectorPurchaseState.Buy;
 
-        // - Build description: stats + world-building -
-        string statsText  = "";
-        string loreText   = "";
-        BuildUpgradeDescription(currentUpgrade, out statsText, out loreText);
         List<UpgradeLevelDetail> levelDetails = BuildUpgradeLevelDetails(
             currentUpgrade,
             out string summaryText);
@@ -565,60 +763,33 @@ public partial class PurchaseMenu
         inspector.DescScroll.gameObject.SetActive(true);
 
         BindAbilityInspectorText(currentUpgrade.Id);
-        BindRequirementsBlock(skillNode);
+        BindRequirementsBlock(skillNode, lockState);
         if (levelDetails.Count > 0)
         {
             BindUpgradeLevelDetails(
                 levelDetails,
                 summaryText,
                 AbilityInspectorStatus.DescribeDormant(currentUpgrade.Id),
-                purchasable,
-                detailTypeColor);
+                detailTypeColor,
+                gateLocked || prerequisiteLocked,
+                missingTokens == 0,
+                waitingForHost,
+                currentUpgrade.Id,
+                effectivePrice);
         }
-        else if (!string.IsNullOrEmpty(statsText))
-        {
-            ShowInspectorLabel(inspector.Stats, statsText.TrimEnd());
-        }
-
-        // World-building text follows the mechanics.
-        if (!string.IsNullOrEmpty(loreText))
-            ShowInspectorLabel(inspector.Lore, loreText.Trim());
-
-        // If no generated text, fall back to original Description
-        if (string.IsNullOrEmpty(statsText) && string.IsNullOrEmpty(loreText))
-            ShowInspectorLabel(inspector.Desc, currentUpgrade.Description);
-
-        // The button (A9): LOCKED or OWNED on a dim plate, in Locked; otherwise BUY RANK n with its price, live
-        // when affordable and Warning text and frame when not. InspectorRequirements decides which. The REQUIRES
-        // block above names a missing perk; the tree's row plate shows the class-rank gate.
-        InspectorPurchaseState buttonState = InspectorRequirements.PurchaseState(
-            maxed, waitingForHost, gateLocked, prerequisiteLocked, skillNode != null);
+        // The action names its next rank and price, or the reason a purchase is unavailable.
+        string reason = buttonState == InspectorPurchaseState.Locked
+            ? DescribeSkillTreeLock(skillNode, lockState) : null;
         string btnLabel = InspectorRequirements.PurchaseLabel(buttonState, currentLevel + 1,
-            buttonState == InspectorPurchaseState.Buy ? FormatPurchasePrice(effectivePrice) : null);
-        Color  btnBg, btnTxt, btnFrame;
-        Color  dimPlate = Palette.Shade(Palette.BgInput, 0.45f, 0.94f);
-        Color  lockedFrame = Palette.Alpha(Palette.Locked, 0.60f);
-        if (buttonState != InspectorPurchaseState.Buy)
-        {
-            btnBg    = dimPlate;
-            btnTxt   = Palette.Locked;
-            btnFrame = lockedFrame;
-        }
-        else
-        {
-            btnBg    = canAfford ? Palette.BtnActive : dimPlate;
-            btnTxt   = canAfford ? Palette.RowButtonText : Palette.Warning;
-            btnFrame = canAfford ? Palette.BorderHot : Palette.Alpha(Palette.Warning, 0.70f);
-        }
+            purchasable ? FormatPurchasePrice(effectivePrice) : null, missingTokens, reason);
+        bool blocked = buttonState == InspectorPurchaseState.Shortfall || buttonState == InspectorPurchaseState.Locked;
+        Color btnBg = purchasable ? Palette.BtnActive : Palette.Shade(Palette.BgInput, 0.45f, 0.94f);
+        Color btnTxt = purchasable ? Palette.RowButtonText : blocked ? Palette.Warning : Palette.Locked;
+        Color btnFrame = purchasable ? Palette.BorderHot : Palette.Alpha(btnTxt, 0.65f);
 
         BindInspectorAction("PurchaseBtn", btnLabel, btnTxt, btnBg, purchasable, "upgrade", () =>
         {
-            if (gateLocked)
-            {
-                MenuAudio.PlayDeny();
-                return;
-            }
-            if (prerequisiteLocked)
+            if (!purchasable)
             {
                 MenuAudio.PlayDeny();
                 return;
@@ -628,7 +799,7 @@ public partial class PurchaseMenu
             // authorized for exactly that amount. If the live price has moved since (a save
             // re-point mid-menu), the manager refuses instead of charging a different number.
             int quotedPrice = effectivePrice;
-            if (quotedPrice == int.MaxValue || CurrencyManager.Instance.CurrencyAmount < quotedPrice)
+            if (quotedPrice == int.MaxValue || SafeCurrency() < quotedPrice)
             {
                 MenuAudio.PlayDeny();
                 // A rejected purchase is a real failure, so the flash keeps the
@@ -639,8 +810,7 @@ public partial class PurchaseMenu
                 return;
             }
 
-            // Read the tier at click time, like the price above, so the tier the sound announces
-            // is the tier actually bought. The jingle only plays once the purchase went through.
+            // Read the tier at click time, like the price above: a first rank bought queues the ability tips.
             int purchasedTier = currentUpgrade.GetCurrentLevel() + 1;
             int investmentBefore = skillNode == null ? 0 : Y4NGZUpgradeManager.GetTreeInvestment(skillNode.Tree);
             Plugin.ExtendedLogging($"Purchasing: {currentUpgrade.Name}");
@@ -663,7 +833,7 @@ public partial class PurchaseMenu
                 if (skillNode != null) RecordTierUnlocks(skillNode.Tree, investmentBefore);
                 if (purchasedTier == 1) AbilityControlTips.Queue(currentUpgrade.Id);
                 ClearPurchaseNotice();
-                MenuAudio.PlayPurchase(purchasedTier);
+                MenuAudio.PlayPurchase();
                 PulseCurrency(Palette.Gold);
             }
             else
@@ -683,8 +853,8 @@ public partial class PurchaseMenu
             if (refusal != null) ShowRefusalPopup(refusal);
         });
         inspector.PurchaseBtnRoundedBorder.color = btnFrame;
-        if (purchasable)
-            inspector.PurchaseBtnLabel.fontStyle = FontStyles.Bold;
+        inspector.PurchaseBtnLabel.fontStyle = FontStyles.Bold;
+        WriteFooterHint();
 
         // A refusal notice takes a line under the purchase button.
         if (hasNotice)
@@ -693,31 +863,28 @@ public partial class PurchaseMenu
             ShowInspectorLabel(inspector.PurchaseNotice, noticeText);
         }
 
-        // The description's height comes from its layout now: settle it before restoring the scroll.
-        LayoutRebuilder.ForceRebuildLayoutImmediate(inspector.Rect);
+        // Settle the balanced split between PlayerPreview and DescScroll before restoring scroll.
+        FinalizeInspectorLayout(InspectorLayoutMode.UpgradeSplit);
         RestoreScroll(inspector.DescScroll, _detailScrollOwner == currentUpgrade.Id ? _detailScrollPosition : 1f);
         _detailScrollOwner = currentUpgrade.Id;
     }
 
-    // The inspector's REQUIRES block (A9): one row per required upgrade of a class-tree node, told apart by
-    // colour and by the OWNED / NOT OWNED word. Owned is one rank, the rule GetUpgradeLock uses, and an owned
-    // node still lists what it needed. GENERAL and UPGRADES nodes and a node with nothing to list leave the
-    // block hidden. The block leads the description.
-    private static void BindRequirementsBlock(Y4NGZSkillTreeNodeDefinition skillNode)
+    // Requirements follow the summary; a tier gate names the lower-tier ranks still needed.
+    private static void BindRequirementsBlock(Y4NGZSkillTreeNodeDefinition skillNode, SkillTreeLockState lockState)
     {
         InspectorView inspector = _inspector;
         InspectorNodeKind kind = InspectorKindOf(skillNode);
-        if (inspector == null || kind != InspectorNodeKind.ClassTree)
-            return;
+        if (inspector == null || kind != InspectorNodeKind.ClassTree) return;
 
         IReadOnlyList<string> ids = skillNode.PrerequisiteUpgradeIds;
         var requirements = new List<InspectorRequirement>(ids.Count);
         for (int i = 0; i < ids.Count; i++)
             requirements.Add(new InspectorRequirement(Y4NGZUpgradeManager.GetUpgradeDisplayName(ids[i]), Y4NGZUpgradeManager.GetLevel(ids[i])));
 
-        IReadOnlyList<InspectorRequirementRow> rows = InspectorRequirements.Rows(kind, requirements);
-        if (rows.Count == 0)
-            return;
+        IReadOnlyList<InspectorRequirementRow> rows = InspectorRequirements.Rows(kind, requirements,
+            lockState.GateLocked ? skillNode.GateRequirement : 0, lockState.GateInvestment,
+            combinedTree: skillNode.Tree == UpgradeTree.Single);
+        if (rows.Count == 0) return;
 
         if (!ReferenceEquals(_requiresRowListOwner, inspector))
         {
@@ -725,103 +892,177 @@ public partial class PurchaseMenu
             _requiresRowListOwner = inspector;
         }
 
-        inspector.RequiresBlock.SetSiblingIndex(0);
         IReadOnlyList<RequiresRowView> views = _requiresRowList.Show(rows.Count, row => new RequiresRowView(row));
         for (int i = 0; i < views.Count; i++)
         {
             InspectorRequirementRow row = rows[i];
-            Color state = row.Met ? Palette.Gold : Palette.Locked;
             _requiresRowList.Name(i, (i + 1).ToString());
-            views[i].Diamond.color = state;
+            views[i].Diamond.color = row.Met ? Palette.Dim : Palette.Body;
             views[i].Name.text = row.Name;
-            views[i].Name.color = row.Met ? Palette.Body : Palette.Alpha(Palette.Body, 0.75f);
-            views[i].State.text = row.State;
-            views[i].State.color = state;
+            views[i].Name.color = row.Met ? Palette.Dim : Palette.Body;
         }
         inspector.RequiresBlock.gameObject.SetActive(true);
     }
 
-    // The authored summary leads (#435): the player reads what the file does before the rank
-    // ladder that sells it. A rank the catalog does not describe still gets a row, carrying its
-    // price and no sentence.
+    // The authored summary leads: the player reads what the file does before the ranks that
+    // sell it. The ranks take the form their lines give: a number upgrade shows its rank
+    // line and one line per stat, a mixed one its numbered ranks, a one-rank one UNLOCK. A rank the
+    // catalog does not describe still gets a row, carrying its price and no sentence.
     private static void BindUpgradeLevelDetails(
         List<UpgradeLevelDetail> levels,
         string summaryText,
         string footnote,
-        bool nextPurchasable,
-        Color accent)
+        Color accent,
+        bool locked,
+        bool canAfford,
+        bool waitingForHost,
+        string upgradeId,
+        int effectivePrice)
     {
         InspectorView inspector = _inspector;
         if (inspector == null || levels == null || levels.Count == 0)
             return;
 
         if (!string.IsNullOrWhiteSpace(summaryText))
-        {
-            ShowInspectorLabel(inspector.SummaryHeader, "DESCRIPTION");
-            ShowInspectorLabel(inspector.Summary, UpgradeLevelCopy.EnsurePeriod(summaryText));
-        }
+            ShowInspectorLabel(inspector.Summary, "<line-height=29>" + UpgradeLevelCopy.EnsurePeriod(summaryText));
 
         // A note about the file rather than a rank (the dormant-ownership sentence) closes
         // the description as a quiet footnote.
         if (!string.IsNullOrWhiteSpace(footnote))
             ShowInspectorLabel(inspector.DescriptionFootnote, "(i) " + footnote.Trim());
-
-        ShowInspectorLabel(inspector.LevelsHeader, "LEVELS");
-
         if (!ReferenceEquals(_levelRowListOwner, inspector))
         {
             _levelRowList = new TemplateList<LevelRowView>(inspector.LevelRowTemplate);
+            _rankPipList = new TemplateList<RankPipView>(inspector.RankPipTemplate);
             _levelRowListOwner = inspector;
         }
-        IReadOnlyList<LevelRowView> rows = _levelRowList.Show(levels.Count, row => new LevelRowView(row));
-        for (int i = 0; i < rows.Count; i++)
+
+        var effects = new string[levels.Count];
+        int owned = 0;
+        for (int i = 0; i < levels.Count; i++)
         {
-            _levelRowList.Name(i, levels[i].Tier.ToString());
-            BindUpgradeLevelRow(rows[i], levels[i], nextPurchasable, accent);
+            effects[i] = levels[i].Effect ?? string.Empty;
+            if (levels[i].Complete) owned++;
+        }
+        UpgradeRankFormKind form = UpgradeRankForm.Classify(effects, out IReadOnlyList<UpgradeRankStat> stats);
+        // The name and rank share the authored heading when its font has room for both.
+        // A longer name keeps the full width and moves the rank into the scrollable content.
+        string rankText = "RANK " + owned + "/" + levels.Count;
+        TextMeshProUGUI title = inspector.Name;
+        float available = title.rectTransform.rect.width;
+        if (title.richText && title.GetPreferredValues(title.text).x + 12f < available * .68f
+            && title.GetPreferredValues("<size=76%>" + rankText + "</size>").x <= available * .30f)
+            title.text += "<pos=69%><size=76%>" + rankText + "</size>";
+        else
+            BindRankLine(inspector, owned, levels.Count, accent);
+
+        // Use the inventory model for both native paths. Imported two-handed carry has a
+        // different ID and must never advertise extra hotbar slots.
+        bool slots = upgradeId == ExtraSlotUpgrade.UPGRADE_ID && levels.Count <= NativeInventoryModel.MaximumBonusSlots;
+        bool needsQuote = form == UpgradeRankFormKind.Number && (locked || !canAfford)
+            && !waitingForHost && effectivePrice != int.MaxValue;
+        if (slots || needsQuote)
+        {
+            BeginInspectorMetrics("UpgradeStatusBand");
+            if (slots)
+            {
+                string change = NativeInventoryModel.GetUnlockedSlotCount(owned).ToString();
+                if (owned < levels.Count) change += " -> " + NativeInventoryModel.GetUnlockedSlotCount(owned + 1);
+                AddInspectorMetric("HOTBAR", change, Palette.Body);
+            }
+            if (needsQuote)
+                AddInspectorMetric("COST", FormatPurchasePrice(effectivePrice), Palette.Body);
+            if (slots)
+                BindHotbarCells(inspector, owned, owned < levels.Count);
+        }
+        IReadOnlyList<LevelRowView> rows;
+        if (form == UpgradeRankFormKind.Number)
+        {
+            rows = _levelRowList.Show(stats.Count, row => new LevelRowView(row));
+            for (int i = 0; i < rows.Count; i++)
+            {
+                _levelRowList.Name(i, (i + 1).ToString());
+                BindStatRow(rows[i], stats[i], owned, accent, locked, upgradeId == "lethal_hands_training");
+            }
+        }
+        else
+        {
+            rows = _levelRowList.Show(levels.Count, row => new LevelRowView(row));
+            for (int i = 0; i < rows.Count; i++)
+            {
+                _levelRowList.Name(i, levels[i].Tier.ToString());
+                BindRankRow(rows[i], levels[i], form == UpgradeRankFormKind.Single, accent, locked, canAfford);
+                if (waitingForHost)
+                    rows[i].LevelCost.gameObject.SetActive(false);
+            }
         }
         inspector.LevelRows.gameObject.SetActive(true);
     }
 
-    private static void BindUpgradeLevelRow(
-        LevelRowView row,
-        UpgradeLevelDetail detail,
-        bool nextPurchasable,
-        Color accent)
+    // RANK n/m and one pip per rank, the owned ones filled in the accent.
+    private static void BindRankLine(InspectorView inspector, int owned, int ranks, Color accent)
     {
-        // A rank with no authored copy collapses to its price line rather than padding the row
-        // with an invented sentence (#435).
-        string effectText = UpgradeLevelCopy.EnsurePeriod(detail.Effect);
+        inspector.RankLabel.text = "RANK " + owned + "/" + ranks;
+        inspector.RankLabel.color = owned > 0 ? Palette.Body : Palette.Dim;
+        IReadOnlyList<RankPipView> pips = _rankPipList.Show(ranks, pip => new RankPipView(pip));
+        for (int i = 0; i < pips.Count; i++)
+        {
+            _rankPipList.Name(i, (i + 1).ToString());
+            bool filled = i < owned;
+            pips[i].RootImage.sprite = PlayerMenuBundle.Sprite(filled ? PlayerMenuPaths.Assets.PipFilled : PlayerMenuPaths.Assets.PipHollow);
+            pips[i].RootImage.color = filled ? accent : Palette.Dim;
+        }
+        inspector.RankLine.gameObject.SetActive(true);
+    }
 
-        bool emphasized = detail.Next;
-        bool future = !detail.Complete && !detail.Next;
-        row.RootImage.color = emphasized
-            ? Palette.Alpha(Palette.Gold, 0.10f)
-            : Palette.Alpha(Palette.BgRow, detail.Complete ? 0.16f : 0.05f);
-        row.LevelRowAccent.gameObject.SetActive(emphasized);
+    // One stat of a number upgrade: its label, the value owned, an arrow and the next rank's value (in the accent unless
+    // the upgrade is locked); MAX once maxed.
+    private static void BindStatRow(LevelRowView row, UpgradeRankStat stat, int owned, Color accent, bool locked, bool offBeforeUnlock)
+    {
+        int ranks = stat.Values.Length;
+        row.RootImage.color = Color.clear;
+        row.LevelEffect.text = "<line-height=21>" + stat.Label.ToUpperInvariant();
+        row.LevelEffect.color = Palette.Body;
+        bool hasValue = owned > 0 || offBeforeUnlock;
+        row.LevelValue.gameObject.SetActive(hasValue);
+        if (hasValue)
+        {
+            row.LevelValue.text = owned == 0 ? "OFF" : stat.Values[owned - 1].ToUpperInvariant();
+            row.LevelValue.color = Palette.RowButtonText;
+        }
+        row.LevelNext.gameObject.SetActive(true);
+        bool maxed = owned >= ranks;
+        // TMP has no </alpha>: </color> pops back to the text's own colour and alpha, which a theme may have set.
+        row.LevelNext.text = maxed ? "MAX" : "<alpha=#80>-></color> " + stat.Values[owned].ToUpperInvariant();
+        row.LevelNext.color = maxed || locked ? Palette.Dim : accent;
+        row.LevelCost.gameObject.SetActive(false);
+        row.LevelTick.gameObject.SetActive(false);
+    }
 
-        Color marker = emphasized
-            ? Palette.Gold
-            : detail.Complete
-                ? accent
-                : future
-                    ? Palette.Muted
-                    : Palette.Accent;
-        row.LevelDiamond.gameObject.name = "LevelDiamond_" + detail.Tier;
-        row.LevelDiamond.color = Palette.Alpha(marker, emphasized ? 0.94f : 0.76f);
-        row.LevelDiamondNumber.text = detail.Tier.ToString();
-        row.LevelDiamondNumber.color = marker;
-
-        // Owned ranks say so in Gold. The next rank keeps its plate and, when it can be bought,
-        // a NEXT tag ahead of its cost.
-        string status = detail.Complete
-            ? "OWNED"
-            : "COST: " + FormatBxpPrice(detail.Price);
-        if (emphasized && nextPurchasable)
-            status = $"<color=#{ColorUtility.ToHtmlStringRGBA(Palette.Accent)}>NEXT</color>  " + status;
-        row.LevelCost.text = status;
-        row.LevelCost.color = detail.Complete || emphasized ? Palette.Gold : Palette.Muted;
-
-        row.LevelEffect.text = effectText;
-        row.LevelEffect.color = future ? Palette.Muted : Palette.Body;
+    // A mixed upgrade's rank (number, effect, then its price or a tick once owned) or a one-rank upgrade's UNLOCK row.
+    // Owned ranks are lit, the next one is in the accent unless the upgrade is locked, later ones are dim.
+    private static void BindRankRow(LevelRowView row, UpgradeLevelDetail detail, bool single, Color accent, bool locked,
+        bool canAfford)
+    {
+        bool next = detail.Next && !locked;
+        Color ink = detail.Complete ? Palette.RowButtonText : next ? accent : Palette.Dim;
+        row.RootImage.color = Color.clear;
+        string effect = single ? "UNLOCK" : (detail.Effect ?? string.Empty).Trim().TrimEnd('.').ToUpperInvariant();
+        string number = single ? string.Empty
+            : (detail.Complete || next ? "<b>" + detail.Tier + "</b>" : detail.Tier.ToString())
+                + "<indent=" + UpgradeRankForm.NumberIndent + ">";
+        row.LevelEffect.text = "<line-height=21>" + number + effect;
+        row.LevelEffect.color = ink;
+        row.LevelValue.gameObject.SetActive(false);
+        row.LevelNext.gameObject.SetActive(false);
+        row.LevelCost.gameObject.SetActive(!detail.Complete);
+        row.LevelTick.gameObject.SetActive(detail.Complete);
+        if (detail.Complete)
+        {
+            row.LevelTick.color = ink;
+            return;
+        }
+        row.LevelCost.text = FormatBxpPrice(detail.Price);
+        row.LevelCost.color = next && !canAfford ? Palette.Warning : ink;
     }
 }

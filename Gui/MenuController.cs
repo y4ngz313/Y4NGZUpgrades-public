@@ -2,16 +2,13 @@ using System.Collections;
 using System.Reflection;
 using UnityEngine;
 using Y4NGZUpgrades.UITheme;
-using UnityEngine.InputSystem;
 using Object = UnityEngine.Object;
 
 namespace Y4NGZUpgrades.Gui;
 
-// Attached to the menu root canvas. Handles open/close, cursor restoration, and destruction of the
-// root. Restored from decompiled Y4NGZMenu.dll. #1614: the shell's Animator owns the open, close and
-// section-switch fades (contract: Animator parameters); this only fires its triggers, waits for the
-// Close clip and holds the root and the five view groups opaque once their layers rest (#1523).
-public class MenuController : MonoBehaviour
+// Owns root fade, cursor restoration and teardown. The Animator owns section fades; stock content
+// settles only when no theme attachment is bound.
+public partial class MenuController : MonoBehaviour
 {
     private GameObject    _root;
     private RectTransform _rootRt;
@@ -21,6 +18,10 @@ public class MenuController : MonoBehaviour
     // Panel/BodyShell's five view groups (EmployeeFile, List, Detail, Trade, PlayerLevel), keyed by SectionSwitch.
     private CanvasGroup[] _viewGroups;
     private bool          _closing;
+    private bool          _tearingDown;
+    private bool          _hudSurfaceThemed;
+    private Coroutine     _closeCoroutine;
+    private readonly PlayerMenuRootFade _rootFade = new PlayerMenuRootFade();
     private int           _frameOpenedOn = -1;
     // The local player's isPlayerDead as last seen; the menu closes only when it turns true.
     private bool          _playerWasDead;
@@ -28,12 +29,24 @@ public class MenuController : MonoBehaviour
     // Set while our menu is open so QuickMenuManager.OpenQuickMenu patch can
     // suppress the vanilla pause menu without affecting other callers.
     public static bool IsOpen;
+    private static TMPro.TextMeshProUGUI _heldCursorTip;
+    private static bool _cursorTipWasEnabled;
 
-    // The shell controller's Close clip and resting states (PlayerMenuShell: layer 0 Visibility, layer 1 Section).
-    private const string CloseClipName = "Close";
-    private const int VisibilityLayer = 0;
+    private static void HoldCursorTip()
+    {
+        var player = StartOfRound.Instance?.localPlayerController;
+        var tip = player != null ? player.cursorTip : null;
+        if (tip == null) return;
+        if (!ReferenceEquals(_heldCursorTip, tip))
+        {
+            _heldCursorTip = tip;
+            _cursorTipWasEnabled = tip.enabled;
+        }
+        tip.enabled = false;
+    }
+
+    // PlayerMenuShell's section layer remains independent of the code-driven root alpha.
     private const int SectionLayer = 1;
-    private static readonly int ShownHash = Animator.StringToHash("Shown");
     private static readonly int SectionIdleHash = Animator.StringToHash("SectionIdle");
 
     public void Init(GameObject root, Animator shellAnimator, RectTransform panel, CanvasGroup[] viewGroups)
@@ -41,26 +54,31 @@ public class MenuController : MonoBehaviour
         _root          = root;
         _rootRt        = root.GetComponent<RectTransform>();
         _rootGroup     = root.GetComponent<CanvasGroup>();
+        if (_rootGroup != null) _rootGroup.alpha = 0f;
         _panelRt       = panel;
         _shellAnimator = shellAnimator;
         _viewGroups    = viewGroups;
+        _hudSurfaceThemed = PurchaseMenu.IsHudSurfaceThemed;
 
         IsOpen         = true;
         _frameOpenedOn = Time.frameCount;
         var player     = StartOfRound.Instance?.localPlayerController;
         _playerWasDead = player != null && player.isPlayerDead;
+        HoldCursorTip();
     }
 
     /// <summary>
-    /// Fires the shell's Open, last, once the first section is built. A HUD theme with its own intro
-    /// owns the fade-in (#1523): the shell then snaps to shown, as the reduce-motion path does, and
-    /// Update puts ReduceMotion back to the setting once the Animator has taken the trigger.
+    /// Starts the root fade and content cue after the first section is built. The shell still takes
+    /// its Open trigger; LateUpdate owns alpha regardless of which Visibility key it samples.
     /// </summary>
     internal void PlayOpen()
     {
         if (_closing || _superseded) return;
-        if (PlayerMenuThemeMotion.PlayIntro(PurchaseMenu.PlayHudSurfaceCue))
-            PlayerMenuBinder.SetReduceMotion(_shellAnimator, true);
+        bool reduce = Plugin.ReduceMenuMotion?.Value ?? false;
+        _rootFade.Begin(true, _rootGroup != null ? _rootGroup.alpha : 0f, reduce, Time.frameCount);
+        if (_rootGroup != null) _rootGroup.alpha = _rootFade.Alpha;
+        PlayerMenuBinder.SetReduceMotion(_shellAnimator, reduce);
+        PlayerMenuThemeMotion.PlayIntro(PurchaseMenu.PlayHudSurfaceCue, reduce, () => BeginStockMotion(true));
         PlayerMenuBinder.FireOpen(_shellAnimator);
         ApplyMenuScale();
     }
@@ -71,7 +89,13 @@ public class MenuController : MonoBehaviour
     // inventory-style menus usually work. Bug #7.
     private void Update()
     {
-        if (_closing) return;
+        if (_superseded || _tearingDown) return;
+        if (_closing)
+        {
+            if (UpgradeInput.WasPressed(Plugin.Keybinds?.PurchaseMenu) && !SafeIsTextInputFocused())
+                CancelClose();
+            return;
+        }
 
         // Dying closes the menu at once, the same way ESC does. A menu opened while already dead
         // (spectating) stays usable, as it always was.
@@ -94,18 +118,13 @@ public class MenuController : MonoBehaviour
         // Close is a dedicated InputUtils action. The player-menu toggle only closes when a text
         // field does not own the press, matching the old P behavior while allowing both controls
         // to be rebound from the normal controls screen.
-        bool typing = false;
-        try { typing = PurchaseMenu.IsTextInputFocused(); }
-        catch (System.Exception e) { LogKeyboardFaultOnce(e); }
+        bool typing = SafeIsTextInputFocused();
 
         IngameKeybinds keybinds = Plugin.Keybinds;
         ApplyMenuScale();
-        // Follows the setting while open, and ends the snap a theme-owned intro asked for. Not on
-        // the frame after the open: an open made from OnGUI reaches the Animator only then.
-        if (Time.frameCount > _frameOpenedOn + 1)
-            PlayerMenuBinder.SetReduceMotion(_shellAnimator, Plugin.ReduceMenuMotion?.Value ?? false);
+        PlayerMenuBinder.SetReduceMotion(_shellAnimator, Plugin.ReduceMenuMotion?.Value ?? false);
         PurchaseMenu.TickAppearanceState();
-        // A tier-unlock notice leaves with any menu key; that key still does its job below.
+        // A perk-unlock notice leaves with any menu key; that key still does its job below.
         PurchaseMenu.TickNoticePopup();
         bool closePressed = UpgradeInput.WasPressed(keybinds?.PlayerMenuClose);
         // ESC order: an open theme dropdown, then a modal notice, then the menu itself.
@@ -125,7 +144,11 @@ public class MenuController : MonoBehaviour
         // Everything else the controls do inside the menu (#255). Gated on this component
         // existing at all, which is exactly "the menu is open", so chat and terminal input never
         // share a press with it. A persistent fault is logged once instead of flooding Update.
-        try { PurchaseMenu.HandleKeyboardNavigation(); }
+        try
+        {
+            PurchaseMenu.ObserveMouseActivity();
+            PurchaseMenu.HandleKeyboardNavigation();
+        }
         catch (System.Exception e) { LogKeyboardFaultOnce(e); }
     }
 
@@ -134,31 +157,28 @@ public class MenuController : MonoBehaviour
     // The shell follows its Panel's width after the catalog repaint, before the footer and the theme read it.
     private void LateUpdate()
     {
-        if (_closing || _superseded) return;
+        if (_superseded || _tearingDown) return;
+        HoldCursorTip();
+        _rootFade.Advance(Time.unscaledDeltaTime, Time.frameCount, Plugin.ReduceMenuMotion?.Value ?? false);
+        if (_rootGroup != null) _rootGroup.alpha = _rootFade.Alpha;
+        TickStockMotion();
+        if (_closing) return;
         RestAtAuthoredAlpha();
         // #1523 (S2): re-asserted every frame, after vanilla's HUDManager lerp in Update, so it wins the
         // frame; also follows Y4NGZUI's setting turning off while the menu is open.
         OptionalStationHudHold.Observe(true);
         PurchaseMenu.FlushCatalogRedraw();
+        PurchaseMenu.TickTierBarrier();
         PurchaseMenu.ReflowToPanelWidth();
         PurchaseMenu.RefreshFooterScroll();
         PurchaseMenu.FlushHudSurface();
     }
 
-    // The alphas code writes over a clip (#1523), each only once its layer rests outside a transition.
-    // The Shown clip's constant 1 never lands, so a first open whose long frame skips Opening rested at
-    // Hidden's 0 (menu invisible) and a later open froze at the last sampled Open frame (~0.86); a
-    // SectionSwitch likewise left the views at its first key (0.4). Layer 0 in Shown sets the root to
-    // 1, layer 1 in SectionIdle sets each view group to 1. A view ShowView hides is inactive, so it stays
-    // hidden at 1. LateUpdate runs after the Animator, so it wins the frame. Closing keeps the fade-out:
-    // a close returns above before this runs.
+    // SectionIdle's constant alpha may not land after a transition; restore the active views at rest.
     private void RestAtAuthoredAlpha()
     {
-        bool rootBelow = _rootGroup != null && _rootGroup.alpha < 1f;
         bool viewBelow = AnyViewBelowOpaque();
-        if (!(rootBelow || viewBelow) || !PlayerMenuBinder.CanDrive(_shellAnimator)) return;
-        if (rootBelow && RestsIn(VisibilityLayer, ShownHash))
-            _rootGroup.alpha = 1f;
+        if (!viewBelow || !PlayerMenuBinder.CanDrive(_shellAnimator)) return;
         if (!viewBelow || !RestsIn(SectionLayer, SectionIdleHash)) return;
         for (int i = 0; i < _viewGroups.Length; i++)
         {
@@ -187,6 +207,12 @@ public class MenuController : MonoBehaviour
     private static readonly System.Collections.Generic.HashSet<string> _loggedKeyboardFaults =
         new System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal);
 
+    private static bool SafeIsTextInputFocused()
+    {
+        try { return PurchaseMenu.IsTextInputFocused(); }
+        catch (System.Exception e) { LogKeyboardFaultOnce(e); return false; }
+    }
+
     private static void LogKeyboardFaultOnce(System.Exception e)
     {
         if (e == null) return;
@@ -202,6 +228,10 @@ public class MenuController : MonoBehaviour
     // clear stays, and clearing an already-clear flag is a no-op.
     private void OnDisable()
     {
+        _tearingDown = true;
+        StopAllCoroutines();
+        _closeCoroutine = null;
+        RestoreContent();
         if (_superseded) return;
         // A root destroyed without the close (teleport, scene unload) restores the
         // stock view first too; a root already unbound by the close is ignored.
@@ -210,22 +240,28 @@ public class MenuController : MonoBehaviour
         IsOpen = false;
         // Only this root's views: a newer menu may already own the statics.
         if (PurchaseMenu.IsShellRoot(_root))
+        {
+            PlayerMenuPrewarm.Forget();
+            PurchaseMenu.HideEmployeePreview();
             PurchaseMenu.ReleaseViews();
+        }
     }
 
     // A theme rebuild replaces this controller while the menu stays open, so the
     // replacement owns the vanilla latch and IsOpen; this teardown must not clear them.
     private bool _superseded;
 
-    internal void Supersede() { _superseded = true; }
+    internal void Supersede() { StopAllCoroutines(); _closeCoroutine = null; RestoreContent(); _superseded = true; }
 
-    private static void ReleaseVanillaMenuLatch()
+    private void ReleaseVanillaMenuLatch()
     {
         // #1523 (S2): the instant release of the station HUD hold rides the latch release, so every
         // teardown route (finished close, death, interrupted close, destroyed root) ends it; a no-op
         // unless the bridge holds. The superseded OnDisable never gets here: its replacement
         // re-claims the same holder in OpenCursor.
         OptionalStationHudHold.ReleaseNow();
+        if (_heldCursorTip != null) _heldCursorTip.enabled = _cursorTipWasEnabled && !_hudSurfaceThemed;
+        _heldCursorTip = null;
         var player = StartOfRound.Instance?.localPlayerController;
         if (player != null && player.quickMenuManager != null)
             player.quickMenuManager.isMenuOpen = false;
@@ -241,61 +277,70 @@ public class MenuController : MonoBehaviour
 
     public void CloseMenu()
     {
-        if (_closing) return;
+        if (_closing || _superseded || _tearingDown) return;
         _closing = true;
+        PurchaseMenu.CancelSuitComparison();
+        PurchaseMenu.SnapTierBarrier();
+        _rootFade.Begin(false, _rootGroup != null ? _rootGroup.alpha : 1f,
+            Plugin.ReduceMenuMotion?.Value ?? false, Time.frameCount);
+        if (_rootGroup != null) _rootGroup.alpha = _rootFade.Alpha;
         // Owned here rather than on the X button so ESC and P close with the
         // same sound, and so no path can play it twice.
         MenuAudio.PlayExit();
         // #1523 (S2): the close begins, so the HUD fades back with the close animation.
         OptionalStationHudHold.Observe(false);
         PurchaseMenu.HideTooltip();
-        StartCoroutine(AnimateClose());
+        _closeCoroutine = StartCoroutine(AnimateClose());
+    }
+
+    internal void CancelClose()
+    {
+        if (!_closing || _tearingDown || _superseded) return;
+        if (_closeCoroutine != null) StopCoroutine(_closeCoroutine);
+        _closeCoroutine = null;
+        _closing = false;
+        _frameOpenedOn = Time.frameCount;
+        OptionalStationHudHold.Observe(true);
+        PlayOpen();
     }
 
     // Hide cue, then the theme's wait or the shell's Close clip, then the theme restores the stock
-    // view before the teardown and the root's destruction (#1523).
+    // view before teardown. Reduce Motion skips the cue and snaps the shell.
     private IEnumerator AnimateClose()
     {
         return PlayerMenuThemeMotion.Close(
             PurchaseMenu.PlayHudSurfaceCue,
             PlayCloseClip,
             WaitRealtime,
-            () => PurchaseMenu.UnbindHudSurface(_root),
+            () => { _tearingDown = true; RestoreContent(); PurchaseMenu.UnbindHudSurface(_root); },
             FinishClose,
-            () => { if (_root != null) Object.Destroy(_root); });
+            () =>
+            {
+                if (_root != null) Object.Destroy(_root);
+                PlayerMenuPrewarm.AfterClose();
+            },
+            Plugin.ReduceMenuMotion?.Value ?? false,
+            () => BeginStockMotion(false));
     }
 
-    // Fires Close and waits out its clip in real time; reduce motion makes the clip a snap, so
-    // there is nothing to wait for.
+    // The Animator still takes its close trigger, but teardown waits for the code-driven alpha.
     private IEnumerator PlayCloseClip()
     {
         bool reduce = Plugin.ReduceMenuMotion?.Value ?? false;
         PlayerMenuBinder.SetReduceMotion(_shellAnimator, reduce);
         PlayerMenuBinder.FireClose(_shellAnimator);
-        return WaitRealtime(reduce ? 0f : CloseClipSeconds());
+        while (_rootFade.Running) yield return null;
     }
 
-    private float CloseClipSeconds()
+    private IEnumerator WaitRealtime(float seconds)
     {
-        RuntimeAnimatorController controller = _shellAnimator != null ? _shellAnimator.runtimeAnimatorController : null;
-        if (controller == null) return 0f;
-        AnimationClip[] clips = controller.animationClips;
-        for (int i = 0; i < clips.Length; i++)
-        {
-            if (clips[i] != null && clips[i].name == CloseClipName)
-                return clips[i].length;
-        }
-        return 0f;
-    }
-
-    private static IEnumerator WaitRealtime(float seconds)
-    {
-        for (float t = 0f; t < seconds; t += Time.unscaledDeltaTime)
+        for (float t = 0f; t < seconds || _rootFade.Running; t += Mathf.Min(Time.unscaledDeltaTime, PlayerMenuRootFade.MaxStepSeconds))
             yield return null;
     }
 
     private void FinishClose()
     {
+        PlayerMenuPrewarm.Forget();
         try
         {
             ReleaseVanillaMenuLatch();
@@ -308,8 +353,8 @@ public class MenuController : MonoBehaviour
         // If TooManyEmotes' preview rig was running for our PLAYER COSMETICS
         // emote tab, halt it so the camera doesn't keep rendering after close.
         InvokePurchaseMenuStatic("StopEmotePreview");
-        // Hide the persistent employee preview rig without destroying the
-        // render texture or clone; the next open reuses the same pipeline.
+        // Hide the persistent employee preview rig and release its render texture and the suit card
+        // pictures; the next open reuses the rig and its figure.
         InvokePurchaseMenuStatic("HideEmployeePreview");
         // The keyboard focus list is `readonly` and so invisible to the
         // reflective sweep below; it holds Buttons on the root about to be
@@ -318,6 +363,15 @@ public class MenuController : MonoBehaviour
         // The prefab views are plain C# objects, also invisible to the sweep.
         try { PurchaseMenu.ReleaseViews(); } catch { }
         ClearPurchaseMenuStatics();
+    }
+
+    internal void ReleaseForLobby()
+    {
+        _tearingDown = true;
+        StopAllCoroutines();
+        _closeCoroutine = null;
+        RestoreContent();
+        FinishClose();
     }
 
     private static readonly System.Collections.Generic.HashSet<string> _warnedPurchaseMenuCalls =
@@ -363,24 +417,16 @@ public class MenuController : MonoBehaviour
         "_selectedCosmeticTypeLabel",
     };
 
+    // The preview rig survives a close for the next open. Its figure lives in a readonly field, which
+    // the sweep below skips.
     private static readonly string[] _previewFieldsToPreserve = new[]
     {
         "_employeePreviewTexture",
         "_employeePreviewRoot",
         "_employeePreviewCamera",
+        "_employeePreviewSpotlight",
         "_employeePreviewTicker",
-        "_employeePreviewModel",
-        "_previewBodyMesh",
-        "_previewSourceMesh",
-        "_previewSourcePlayer",
-        "_previewSpineRoot",
-        // ModelReplacementAPI preview state. These pair with the bool
-        // _previewUsesReplacement, which is not an Object field and so is never
-        // cleared here; nulling only half the pair would leave the ticker
-        // believing it mirrors a replacement it can no longer identify, and it
-        // would stop noticing suits swapped while the menu was closed.
-        "_previewReplacementSource",
-        "_previewReplacementRejected",
+        "_employeePreviewBakeMesh",
     };
 
     private static bool ShouldPreservePurchaseMenuStatic(string fieldName)
@@ -400,7 +446,7 @@ public class MenuController : MonoBehaviour
     // registry (`Sections`) is immutable and must survive, and its parallel
     // `_railItems` views are dropped by ReleaseViews and refilled by
     // BuildModeRail on the next build.
-    private static void ClearPurchaseMenuStatics()
+    internal static void ClearPurchaseMenuStatics()
     {
         var fields = typeof(PurchaseMenu).GetFields(
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);

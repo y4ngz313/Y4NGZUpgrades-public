@@ -69,7 +69,7 @@ namespace Y4NGZUpgrades.Patches
             bool tier = inputs.Tier >= RequiredTier;
             bool alarmCooling = inputs.AlarmCooldownSeconds > 0f;
             bool lockdownCooling = inputs.LockdownCooldownSeconds > 0f;
-            rows.Add(Gated("STASH CODES", Number(CodeCounts, inputs.StashCodeCount, "", " CODES"), tier,
+            rows.Add(Gated("LOCKER CODES", Number(CodeCounts, inputs.StashCodeCount, "", " CODES"), tier,
                 true, true, FieldTabletRowAction.OpenStashCodes));
             rows.Add(Gated("CAMERAS", Number(CameraCounts, inputs.CamerasOnline, "", " ONLINE"), tier,
                 true, true, FieldTabletRowAction.OpenCameras));

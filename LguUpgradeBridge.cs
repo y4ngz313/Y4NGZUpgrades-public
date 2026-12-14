@@ -200,7 +200,8 @@ namespace Y4NGZUpgrades
                 object upgrade = Property(config.GetType(), binding.ConfigProperty).GetValue(config);
                 if (upgrade != null && Gui.LguLevelCopy.TryDescribe(id, levels, _quirkAccurateCopy,
                         ArmoryBridge.SupportsIncomingFirearmResistance,
-                        (string member, out object value) => TryReadConfigValue(upgrade, member, out value), out text))
+                        (string member, out object value) => TryReadConfigValue(upgrade, member, out value),
+                        out text))
                     return true;
                 reason = upgrade == null
                     ? $"its configuration '{binding.ConfigProperty}' is missing"
@@ -579,9 +580,23 @@ namespace Y4NGZUpgrades
             owned.Component = component;
             owned.Load = Method(component.GetType(), "Load");
             owned.Unwind = Method(component.GetType(), "Unwind");
-            owned.Increment = AccessTools.Method(component.GetType(), "Increment", Type.EmptyTypes);
+            owned.Increment = FindOptionalInstanceMethod(component.GetType(), "Increment", Type.EmptyTypes);
             if ((int)_maxRank.GetValue(owned.Node) > 0 && owned.Increment == null)
                 throw new MissingMethodException(component.GetType().FullName, "Increment");
+        }
+
+        private static MethodInfo FindOptionalInstanceMethod(Type type, string name, Type[] parameterTypes)
+        {
+            const BindingFlags flags =
+                BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            for (Type cursor = type; cursor != null; cursor = cursor.BaseType)
+            {
+                MethodInfo found = cursor.GetMethod(name, flags, null, parameterTypes, null);
+                if (found != null)
+                    return found;
+            }
+
+            return null;
         }
 
         private static void OnUpgradesChanged()

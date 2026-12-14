@@ -466,12 +466,6 @@ internal sealed class RowPlateView : PlayerMenuView
     internal readonly Image Frame;
     internal readonly GameObject Open;
     internal readonly TextMeshProUGUI OpenPrice;
-    internal readonly TextMeshProUGUI OpenUnit;
-    internal readonly GameObject Locked;
-    internal readonly TextMeshProUGUI LockedPrice;
-    internal readonly TextMeshProUGUI LockedUnit;
-    internal readonly Image LockGlyph;
-    internal readonly TextMeshProUGUI HaveGate;
 
     internal RowPlateView(Transform root)
         : base(root, PlayerMenuPaths.RowPlate.Address)
@@ -482,12 +476,6 @@ internal sealed class RowPlateView : PlayerMenuView
         Frame = r.Get<Image>(PlayerMenuPaths.RowPlate.Frame);
         Open = r.Go(PlayerMenuPaths.RowPlate.Open);
         OpenPrice = r.Get<TextMeshProUGUI>(PlayerMenuPaths.RowPlate.OpenPrice);
-        OpenUnit = r.Get<TextMeshProUGUI>(PlayerMenuPaths.RowPlate.OpenUnit);
-        Locked = r.Go(PlayerMenuPaths.RowPlate.Locked);
-        LockedPrice = r.Get<TextMeshProUGUI>(PlayerMenuPaths.RowPlate.LockedPrice);
-        LockedUnit = r.Get<TextMeshProUGUI>(PlayerMenuPaths.RowPlate.LockedUnit);
-        LockGlyph = r.Get<Image>(PlayerMenuPaths.RowPlate.LockGlyph);
-        HaveGate = r.Get<TextMeshProUGUI>(PlayerMenuPaths.RowPlate.HaveGate);
     }
 }
 
@@ -624,6 +612,7 @@ internal sealed class CosmeticCardView : PlayerMenuView
 internal sealed class InspectorView : PlayerMenuView
 {
     internal readonly Image PlayerPreview;
+    internal readonly LayoutElement PlayerPreviewLayout;
     internal readonly Image PreviewSurface;
     internal readonly RawImage PlayerPreviewTexture;
     internal readonly AspectRatioFitter PlayerPreviewTextureFitter;
@@ -631,26 +620,23 @@ internal sealed class InspectorView : PlayerMenuView
     internal readonly Image NameHdr;
     internal readonly Image NameAccent;
     internal readonly TextMeshProUGUI Name;
-    internal readonly TextMeshProUGUI RankStatus;
     internal readonly Image StatusBand;
     internal readonly TextMeshProUGUI MetricLine;
     internal readonly TextMeshProUGUI InspectorMessage;
     internal readonly ScrollRect DescScroll;
-    internal readonly TextMeshProUGUI SummaryHeader;
+    internal readonly LayoutElement DescScrollLayout;
     internal readonly TextMeshProUGUI Summary;
     internal readonly RectTransform RequiresBlock;
-    internal readonly TextMeshProUGUI RequiresHeading;
-    internal readonly TextMeshProUGUI Stats;
     internal readonly TextMeshProUGUI AbilityStatus;
     internal readonly TextMeshProUGUI AbilityControls;
-    internal readonly TextMeshProUGUI Desc;
-    internal readonly TextMeshProUGUI Lore;
     internal readonly TextMeshProUGUI DescriptionFootnote;
-    internal readonly TextMeshProUGUI LevelsHeader;
+    internal readonly RectTransform RankLine;
+    internal readonly TextMeshProUGUI RankLabel;
     internal readonly RectTransform LevelRows;
     internal readonly Image DescScrollVScrollbar;
     internal readonly Image DescScrollHandle;
     internal readonly ScrollRect EmployeeFileScroll;
+    internal readonly LayoutElement EmployeeFileScrollLayout;
     internal readonly Image CollectionPanel;
     internal readonly Image CollectionPanelBorderFrame;
     internal readonly TextMeshProUGUI CollectionTitle;
@@ -668,6 +654,7 @@ internal sealed class InspectorView : PlayerMenuView
     internal readonly Image KeyboardFocusRingRoundedBorder;
     internal readonly TextMeshProUGUI PurchaseNotice;
     internal readonly Transform LevelRowTemplate;
+    internal readonly Transform RankPipTemplate;
     internal readonly Transform CollectionRowTemplate;
     internal readonly Transform AmmoSummaryRowTemplate;
     internal readonly Transform RequiresRowTemplate;
@@ -677,6 +664,7 @@ internal sealed class InspectorView : PlayerMenuView
     {
         PlayerMenuResolver r = Resolver;
         PlayerPreview = r.Get<Image>(PlayerMenuPaths.Inspector.PlayerPreview);
+        PlayerPreviewLayout = r.Get<LayoutElement>(PlayerMenuPaths.Inspector.PlayerPreview);
         PreviewSurface = r.Get<Image>(PlayerMenuPaths.Inspector.PreviewSurface);
         PlayerPreviewTexture = r.Get<RawImage>(PlayerMenuPaths.Inspector.PlayerPreviewTexture);
         PlayerPreviewTextureFitter = r.Get<AspectRatioFitter>(PlayerMenuPaths.Inspector.PlayerPreviewTexture);
@@ -684,26 +672,23 @@ internal sealed class InspectorView : PlayerMenuView
         NameHdr = r.Get<Image>(PlayerMenuPaths.Inspector.NameHdr);
         NameAccent = r.Get<Image>(PlayerMenuPaths.Inspector.NameAccent);
         Name = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.Name);
-        RankStatus = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.RankStatus);
         StatusBand = r.Get<Image>(PlayerMenuPaths.Inspector.StatusBand);
         MetricLine = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.MetricLine);
         InspectorMessage = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.InspectorMessage);
         DescScroll = r.Get<ScrollRect>(PlayerMenuPaths.Inspector.DescScroll);
-        SummaryHeader = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.SummaryHeader);
+        DescScrollLayout = r.Get<LayoutElement>(PlayerMenuPaths.Inspector.DescScroll);
         Summary = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.Summary);
         RequiresBlock = r.Get<RectTransform>(PlayerMenuPaths.Inspector.RequiresBlock);
-        RequiresHeading = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.RequiresHeading);
-        Stats = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.Stats);
         AbilityStatus = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.AbilityStatus);
         AbilityControls = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.AbilityControls);
-        Desc = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.Desc);
-        Lore = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.Lore);
         DescriptionFootnote = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.DescriptionFootnote);
-        LevelsHeader = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.LevelsHeader);
+        RankLine = r.Get<RectTransform>(PlayerMenuPaths.Inspector.RankLine);
+        RankLabel = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.RankLabel);
         LevelRows = r.Get<RectTransform>(PlayerMenuPaths.Inspector.LevelRows);
         DescScrollVScrollbar = r.Get<Image>(PlayerMenuPaths.Inspector.DescScrollVScrollbar);
         DescScrollHandle = r.Get<Image>(PlayerMenuPaths.Inspector.DescScrollHandle);
         EmployeeFileScroll = r.Get<ScrollRect>(PlayerMenuPaths.Inspector.EmployeeFileScroll);
+        EmployeeFileScrollLayout = r.Get<LayoutElement>(PlayerMenuPaths.Inspector.EmployeeFileScroll);
         CollectionPanel = r.Get<Image>(PlayerMenuPaths.Inspector.CollectionPanel);
         CollectionPanelBorderFrame = r.Get<Image>(PlayerMenuPaths.Inspector.CollectionPanelBorderFrame);
         CollectionTitle = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.CollectionTitle);
@@ -721,6 +706,7 @@ internal sealed class InspectorView : PlayerMenuView
         KeyboardFocusRingRoundedBorder = r.Get<Image>(PlayerMenuPaths.Inspector.KeyboardFocusRingRoundedBorder);
         PurchaseNotice = r.Get<TextMeshProUGUI>(PlayerMenuPaths.Inspector.PurchaseNotice);
         LevelRowTemplate = r.Node(PlayerMenuPaths.LevelRow.Template);
+        RankPipTemplate = r.Node(PlayerMenuPaths.RankPip.Template);
         CollectionRowTemplate = r.Node(PlayerMenuPaths.CollectionRow.Template);
         AmmoSummaryRowTemplate = r.Node(PlayerMenuPaths.AmmoSummaryRow.Template);
         RequiresRowTemplate = r.Node(PlayerMenuPaths.RequiresRow.Template);
@@ -732,7 +718,6 @@ internal sealed class RequiresRowView : PlayerMenuView
 {
     internal readonly Image Diamond;
     internal readonly TextMeshProUGUI Name;
-    internal readonly TextMeshProUGUI State;
 
     internal RequiresRowView(Transform root)
         : base(root, PlayerMenuPaths.RequiresRow.Host, PlayerMenuPaths.RequiresRow.Template)
@@ -740,7 +725,18 @@ internal sealed class RequiresRowView : PlayerMenuView
         PlayerMenuResolver r = Resolver;
         Diamond = r.Get<Image>(PlayerMenuPaths.RequiresRow.Diamond);
         Name = r.Get<TextMeshProUGUI>(PlayerMenuPaths.RequiresRow.Name);
-        State = r.Get<TextMeshProUGUI>(PlayerMenuPaths.RequiresRow.State);
+    }
+}
+
+// Template DescScroll/Viewport/Content/RankLine/RankPips/Pip_ inside InspectorPanel; constructed on a clone (or the template).
+internal sealed class RankPipView : PlayerMenuView
+{
+    internal readonly Image RootImage;
+
+    internal RankPipView(Transform root)
+        : base(root, PlayerMenuPaths.RankPip.Host, PlayerMenuPaths.RankPip.Template)
+    {
+        RootImage = Resolver.Get<Image>(PlayerMenuPaths.RankPip.Root);
     }
 }
 
@@ -748,22 +744,22 @@ internal sealed class RequiresRowView : PlayerMenuView
 internal sealed class LevelRowView : PlayerMenuView
 {
     internal readonly Image RootImage;
-    internal readonly Image LevelRowAccent;
-    internal readonly Image LevelDiamond;
-    internal readonly TextMeshProUGUI LevelDiamondNumber;
-    internal readonly TextMeshProUGUI LevelCost;
     internal readonly TextMeshProUGUI LevelEffect;
+    internal readonly TextMeshProUGUI LevelValue;
+    internal readonly TextMeshProUGUI LevelNext;
+    internal readonly TextMeshProUGUI LevelCost;
+    internal readonly Image LevelTick;
 
     internal LevelRowView(Transform root)
         : base(root, PlayerMenuPaths.LevelRow.Host, PlayerMenuPaths.LevelRow.Template)
     {
         PlayerMenuResolver r = Resolver;
         RootImage = r.Get<Image>(PlayerMenuPaths.LevelRow.Root);
-        LevelRowAccent = r.Get<Image>(PlayerMenuPaths.LevelRow.LevelRowAccent);
-        LevelDiamond = r.Get<Image>(PlayerMenuPaths.LevelRow.LevelDiamond);
-        LevelDiamondNumber = r.Get<TextMeshProUGUI>(PlayerMenuPaths.LevelRow.LevelDiamondNumber);
-        LevelCost = r.Get<TextMeshProUGUI>(PlayerMenuPaths.LevelRow.LevelCost);
         LevelEffect = r.Get<TextMeshProUGUI>(PlayerMenuPaths.LevelRow.LevelEffect);
+        LevelValue = r.Get<TextMeshProUGUI>(PlayerMenuPaths.LevelRow.LevelValue);
+        LevelNext = r.Get<TextMeshProUGUI>(PlayerMenuPaths.LevelRow.LevelNext);
+        LevelCost = r.Get<TextMeshProUGUI>(PlayerMenuPaths.LevelRow.LevelCost);
+        LevelTick = r.Get<Image>(PlayerMenuPaths.LevelRow.LevelTick);
     }
 }
 
@@ -1043,6 +1039,8 @@ internal static class PlayerMenuViews
             errors.AddRange(inspector.Missing);
             if (inspector.LevelRowTemplate != null)
                 errors.AddRange(new LevelRowView(inspector.LevelRowTemplate).Missing);
+            if (inspector.RankPipTemplate != null)
+                errors.AddRange(new RankPipView(inspector.RankPipTemplate).Missing);
             if (inspector.RequiresRowTemplate != null)
                 errors.AddRange(new RequiresRowView(inspector.RequiresRowTemplate).Missing);
             if (inspector.CollectionRowTemplate != null)
